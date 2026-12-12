@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fully Homomorphic Encryption from the Ground Up</title>
+<style>
+  @page { size: Letter; margin: 0.9in 0.95in 0.95in 0.95in; }
+  body { font-family: "Charter", "Georgia", "DejaVu Serif", serif; font-size: 11pt; line-height: 1.5; color: #1a1a1a; }
+  h1 { font-size: 22pt; margin: 0 0 0.3em 0; page-break-before: always; color: #1d3557; }
+  h1.first { page-break-before: avoid; }
+  h2 { font-size: 14pt; margin: 1.3em 0 0.4em 0; color: #1d3557; page-break-after: avoid; }
+  h3 { font-size: 12pt; margin: 1.1em 0 0.3em 0; page-break-after: avoid; }
+  p { margin: 0.45em 0; text-align: left; }
+  .chapnum { font-size: 11pt; letter-spacing: 0.15em; text-transform: uppercase; color: #888; margin-top: 0; }
+  .box { border: 1px solid #b8c4d6; background: #f3f6fa; padding: 0.6em 0.9em; margin: 0.8em 0; border-radius: 4px; page-break-inside: avoid; }
+  .key { border-left: 4px solid #e76f51; background: #fdf3ef; padding: 0.5em 0.9em; margin: 0.8em 0; page-break-inside: avoid; }
+  .math { font-family: "DejaVu Sans Mono", "Menlo", monospace; font-size: 10.2pt; background: #f7f7f7; padding: 0.45em 0.8em; margin: 0.6em 0; border-radius: 3px; white-space: pre-wrap; page-break-inside: avoid; }
+  code { font-family: "DejaVu Sans Mono", monospace; font-size: 9.8pt; background: #f2f2f2; padding: 0 0.2em; }
+  table { border-collapse: collapse; margin: 0.8em 0; font-size: 10pt; width: 100%; page-break-inside: avoid; }
+  th, td { border: 1px solid #ccc; padding: 0.3em 0.5em; vertical-align: top; text-align: left; }
+  th { background: #e9eef5; }
+  ul, ol { margin: 0.3em 0 0.5em 0; padding-left: 1.5em; }
+  li { margin: 0.15em 0; }
+  .title-page { text-align: center; padding-top: 2.2in; }
+  .title-page h1 { font-size: 30pt; page-break-before: avoid; border: none; }
+  .subtitle { font-size: 14pt; color: #555; margin-top: 0.5em; }
+  .toc { page-break-before: always; }
+  .toc a { color: #1d3557; text-decoration: none; }
+  .toc li { margin: 0.25em 0; }
+  em.v { font-style: italic; }
+  .small { font-size: 9.5pt; color: #555; }
+</style>
+</head>
+<body>
+
+<div class="title-page">
+  <h1 class="first">Fully Homomorphic Encryption<br>from the Ground Up</h1>
+  <div class="subtitle">A book for software developers.<br>Every symbol spelled out. Every idea built from the one before it.</div>
+  <p style="margin-top:2in" class="small">Written for the fully-homomorphic-encryption research project · December 2026 · MIT License</p>
+</div>
+
+<div class="toc">
+<h2 style="font-size:18pt">Contents</h2>
+<ol start="0">
+  <li><a href="#c0">How to Read This Book</a></li>
+  <li><a href="#c1">What FHE Does, and the Shape of the Problem</a></li>
+  <li><a href="#c2">The Math Toolkit, One Symbol at a Time</a></li>
+  <li><a href="#c3">Learning With Errors: The Hard Problem Everything Rests On</a></li>
+  <li><a href="#c4">Building an Encryption Scheme from LWE</a></li>
+  <li><a href="#c5">Computing on Ciphertexts: Addition, and the Noise That Comes With It</a></li>
+  <li><a href="#c6">Multiplication, Key Switching, and Gadget Decomposition</a></li>
+  <li><a href="#c7">Polynomials: Ring-LWE, Packing, NTT, and RNS</a></li>
+  <li><a href="#c8">Bootstrapping: Resetting the Noise</a></li>
+  <li><a href="#c9">TFHE: Bootstrapping One Small Value at a Time</a></li>
+  <li><a href="#c10">BGV, BFV, and CKKS: Thousands of Values at Once</a></li>
+  <li><a href="#c11">From Programs to Circuits</a></li>
+  <li><a href="#c12">Where the Time Goes</a></li>
+  <li><a href="#c13">The Road to Near-Native FHE</a></li>
+  <li><a href="#c14">Symbol and Term Reference</a></li>
+</ol>
+</div>
+
+<!-- ============================================================ -->
+<h1 id="c0"><div class="chapnum">Chapter 0</div>How to Read This Book</h1>
+
+<p>You already know what fully homomorphic encryption (FHE) <em>does</em>: it lets a server compute on data it cannot read. This book explains <em>how</em>. Our goal is that by the end, you can look at any FHE paper's overview section, or at the main loop of a library like TFHE-rs or OpenFHE, and know what each piece is doing and why it costs what it costs.</p>
+
+<p>Assumptions: you write software. You know what an integer, an array, a loop, a function, and a bit are. You know that a 64-bit integer "wraps around" when it overflows. That is all.</p>
+
+<p>Rules this book follows:</p>
+<ul>
+  <li><b>Every mathematical symbol is spelled out in words the first time it appears</b>, and again in the reference at the end (Chapter 14).</li>
+  <li><b>Every idea is shown with tiny numbers</b> you can check by hand or in a few lines of code.</li>
+  <li><b>Code-like notation is used where it helps.</b> When we write <code>x mod q</code>, you can read it as the programming expression <code>x % q</code> (with one adjustment for negative numbers, explained in Chapter 2).</li>
+  <li><b>We skip formal proofs.</b> We explain <em>why</em> things work, not prove them.</li>
+</ul>
+
+<div class="key"><b>The one-sentence version of the whole book.</b> FHE hides each message by adding a secret-dependent pattern plus a little random noise. Arithmetic on the hidden messages works because everything is linear, but every operation makes the noise grow. When noise grows too big, decryption fails. So every so often you run the decryption procedure itself, encrypted, to wipe the noise. That step, called <em>bootstrapping</em>, is where almost all the time goes.</div>
+
+<!-- ============================================================ -->
+<h1 id="c1"><div class="chapnum">Chapter 1</div>What FHE Does, and the Shape of the Problem</h1>
+
+<h2>1.1 The cast</h2>
+<ul>
+  <li><b>The client</b> owns some data and a <b>secret key</b>. Only the secret key can decrypt.</li>
+  <li><b>The server</b> has computing power but must never learn the data.</li>
+</ul>
+
+<p>The flow:</p>
+<ol>
+  <li>The client generates keys: a <b>secret key</b> (kept) and some <b>evaluation keys</b> (sent to the server). Evaluation keys let the server do certain operations, but do not let it decrypt.</li>
+  <li>The client encrypts its data and sends the <b>ciphertexts</b> (encrypted values) to the server.</li>
+  <li>The server runs a program on the ciphertexts, producing encrypted results. It never sees any plaintext (unencrypted value).</li>
+  <li>The client receives the encrypted results and decrypts them.</li>
+</ol>
+
+<p>"Homomorphic" comes from Greek for "same shape". The operations on ciphertexts mirror operations on plaintexts: if you add two ciphertexts, you get a ciphertext of the sum.</p>
+
+<h2>1.2 What "fully" means</h2>
+<p>A scheme that can only add is <em>additively homomorphic</em>. One that can only multiply is <em>multiplicatively homomorphic</em>. Old schemes did one or the other (RSA can multiply; Paillier can add). A scheme that can do <b>both addition and multiplication, an unlimited number of times</b>, is <em>fully</em> homomorphic.</p>
+
+<p>Why do addition and multiplication suffice? Because with bits (0 and 1):</p>
+<ul>
+  <li><b>AND</b> of two bits <em>x</em> and <em>y</em> is <em>x</em> × <em>y</em> (multiply).</li>
+  <li><b>XOR</b> of two bits is <em>x</em> + <em>y</em> − 2 × <em>x</em> × <em>y</em> (or just <em>x</em> + <em>y</em> if you compute "mod 2", i.e., keep only the remainder after dividing by 2).</li>
+  <li><b>NOT</b> <em>x</em> is 1 − <em>x</em>.</li>
+</ul>
+<p>AND, XOR, and NOT can build any logic circuit, and any logic circuit can compute any program that runs for a bounded time. So "unlimited additions and multiplications" means "any program". Chapter 11 discusses the catches.</p>
+
+<h2>1.3 The shape of the difficulty</h2>
+<p>A first guess at an encryption scheme that lets you add: pick a secret number <em>k</em>, and encrypt <em>m</em> as <em>m</em> + <em>k</em>. Adding two ciphertexts gives <em>m</em><sub>1</sub> + <em>m</em><sub>2</sub> + 2<em>k</em>, which the client can decrypt by subtracting 2<em>k</em>. But this is trivially breakable: anyone who learns one plaintext-ciphertext pair learns <em>k</em>.</p>
+<p>Real FHE fixes this by (a) making the "mask" depend on fresh randomness every time and (b) adding a little random <b>noise</b> so that the masks can't be untangled by solving equations. The noise is what makes it secure. The noise is also what makes it slow. Keep that tension in mind; it is the theme of the whole book.</p>
+
+<!-- ============================================================ -->
+<h1 id="c2"><div class="chapnum">Chapter 2</div>The Math Toolkit, One Symbol at a Time</h1>
+
+<p>This chapter introduces every piece of notation the book uses. Nothing here is hard; it is mostly giving names to things programmers already do.</p>
+
+<h2>2.1 Integers and the symbol ℤ</h2>
+<p><b>ℤ</b> (a double-struck capital Z, from German <i>Zahlen</i>, "numbers") means "the set of all integers": …, −2, −1, 0, 1, 2, …. When we write <em>x</em> ∈ ℤ, the symbol <b>∈</b> means "is an element of", so this reads "<em>x</em> is an integer".</p>
+
+<h2>2.2 Modular arithmetic: "mod" and ℤ<sub>q</sub></h2>
+<p><b><em>x</em> mod <em>q</em></b> means "the remainder when <em>x</em> is divided by <em>q</em>". For example, 17 mod 5 = 2, because 17 = 3 × 5 + 2.</p>
+<p>Think of a clock with <em>q</em> positions, numbered 0 to <em>q</em> − 1. Counting past <em>q</em> − 1 wraps back to 0. This is exactly what an unsigned 64-bit integer does: arithmetic on <code>u64</code> is arithmetic mod 2<sup>64</sup>.</p>
+<p><b>ℤ<sub>q</sub></b> (read "Z mod q" or "Z sub q") means the set {0, 1, 2, …, <em>q</em> − 1} with addition, subtraction, and multiplication all done mod <em>q</em>. The small number written below and to the right (a <b>subscript</b>) is just a label.</p>
+<div class="math">Example in ℤ_16 (clock with 16 positions):
+  9 + 10 = 19 mod 16 = 3
+  3 − 5  = −2 mod 16 = 14       (wrap backward)
+  5 × 7  = 35 mod 16 = 3</div>
+<p><b>The negative-number adjustment.</b> In many languages, <code>-2 % 16</code> gives <code>-2</code>. Mathematicians instead always give an answer in {0, …, <em>q</em> − 1}, so −2 mod 16 = 14. In code: <code>((x % q) + q) % q</code>.</p>
+<p><b>≡ (congruent).</b> We write <em>a</em> ≡ <em>b</em> (mod <em>q</em>) to mean "<em>a</em> and <em>b</em> have the same remainder mod <em>q</em>": they land on the same clock position. For example, 19 ≡ 3 (mod 16).</p>
+
+<h2>2.3 Centered representatives: thinking of big numbers as negative</h2>
+<p>In FHE we usually think of ℤ<sub>q</sub> as running from about −<em>q</em>/2 to +<em>q</em>/2 instead of 0 to <em>q</em> − 1. Values near <em>q</em> are "slightly negative". In ℤ<sub>64</sub>, the number 63 is "−1" and 60 is "−4". This is exactly how two's-complement signed integers work: the bit pattern of <code>u64::MAX</code> is −1 as an <code>i64</code>.</p>
+<p>This matters because we will talk about "small" numbers mod <em>q</em>. A number is <b>small</b> if its centered value is close to zero: so in ℤ<sub>64</sub>, both 2 and 62 (= −2) are small, while 32 is as large as possible.</p>
+
+<h2>2.4 Vectors and the inner product ⟨a, s⟩</h2>
+<p>A <b>vector</b> is a list (array) of numbers, e.g., <b>a</b> = (5, 42, 17). Its <b>length</b> or <b>dimension</b> is how many entries it has, here 3. We usually call the dimension <em>n</em>. We write the <em>i</em>-th entry as <em>a</em><sub><em>i</em></sub> (so <em>a</em><sub>1</sub> = 5 here).</p>
+<p>The <b>inner product</b> (also called <b>dot product</b>) of two vectors of the same length is written <b>⟨a, s⟩</b> (angle brackets). It means: multiply entries position by position and add everything up.</p>
+<div class="math">⟨a, s⟩ = a_1·s_1 + a_2·s_2 + … + a_n·s_n
+
+In code:  sum = 0; for i in 0..n: sum += a[i] * s[i]
+
+Example: a = (5, 42, 17), s = (1, 0, 1)
+  ⟨a, s⟩ = 5·1 + 42·0 + 17·1 = 22</div>
+<p>The middle dot <b>·</b> just means multiplication, same as ×. The symbol <b>Σ</b> (capital Greek sigma) is shorthand for a sum: <b>Σ<sub><em>i</em>=1</sub><sup><em>n</em></sup></b> <em>a</em><sub><em>i</em></sub><em>s</em><sub><em>i</em></sub> means "add up <em>a</em><sub><em>i</em></sub> · <em>s</em><sub><em>i</em></sub> for <em>i</em> from 1 to <em>n</em>", which is exactly the loop above.</p>
+<p>ℤ<sub>q</sub><sup><em>n</em></sup> (with a superscript <em>n</em>) means "the set of vectors of length <em>n</em> whose entries are in ℤ<sub>q</sub>".</p>
+
+<h2>2.5 Rounding: ⌊x⌉, ⌊x⌋, ⌈x⌉</h2>
+<ul>
+  <li><b>⌊<em>x</em>⌋</b> ("floor of <em>x</em>"): round down to an integer. ⌊2.7⌋ = 2.</li>
+  <li><b>⌈<em>x</em>⌉</b> ("ceiling of <em>x</em>"): round up. ⌈2.1⌉ = 3.</li>
+  <li><b>⌊<em>x</em>⌉</b> ("round <em>x</em>"): round to the nearest integer. ⌊2.4⌉ = 2, ⌊2.6⌉ = 3.</li>
+</ul>
+<p>Rounding is the operation that removes noise during decryption. It is also, as we will see, the hardest operation to perform while encrypted.</p>
+
+<h2>2.6 Absolute value |x| and "small"</h2>
+<p><b>|<em>x</em>|</b> means the absolute value: the distance from zero, ignoring sign. |−3| = 3. For a number mod <em>q</em>, we mean the absolute value of its centered representative (Section 2.3). "Noise <em>e</em> is small" means |<em>e</em>| is much less than <em>q</em>. The symbol <b>≪</b> means "much less than", so |<em>e</em>| ≪ <em>q</em>.</p>
+<p>Also: <b>&lt;</b> less than, <b>≤</b> less than or equal, <b>&gt;</b> greater than, <b>≥</b> greater than or equal, <b>≈</b> approximately equal, <b>≠</b> not equal.</p>
+
+<h2>2.7 Randomness: "uniformly random" and "drawn from a distribution"</h2>
+<ul>
+  <li><b>Uniformly random in ℤ<sub>q</sub></b>: every value 0…<em>q</em> − 1 is equally likely. Like <code>rand() % q</code> with a perfect generator.</li>
+  <li><b>A distribution</b> is a rule for how likely each value is. A <b>Gaussian</b> (bell curve) distribution centered at 0 with a small <b>standard deviation</b> σ (Greek lowercase sigma, a measure of spread) produces values that are usually within a few σ of 0. FHE noise is drawn this way: small, centered at zero, random.</li>
+  <li><b>Binary</b> secret: each entry is 0 or 1. <b>Ternary</b>: each entry is −1, 0, or 1.</li>
+  <li>We write <em>x</em> ← <em>D</em> to mean "<em>x</em> is randomly sampled from distribution <em>D</em>". The arrow ← means "gets" or "is drawn from", like assignment.</li>
+</ul>
+
+<h2>2.8 Polynomials</h2>
+<p>A <b>polynomial</b> is an expression like 3 + 2<em>X</em> + 5<em>X</em><sup>2</sup>. For us, it is simply <b>an array of coefficients</b>: [3, 2, 5]. The letter <em>X</em> is a placeholder whose powers mark positions: <em>X</em><sup>0</sup> = 1 is position 0, <em>X</em><sup>1</sup> = <em>X</em> is position 1, <em>X</em><sup>2</sup> is position 2. The superscript (raised number) means "power" or "exponent": <em>X</em><sup>3</sup> = <em>X</em> · <em>X</em> · <em>X</em>.</p>
+<p>The <b>degree</b> is the highest position with a nonzero coefficient (here, 2).</p>
+<p><b>Adding</b> polynomials: add coefficient arrays position by position. <b>Multiplying</b> polynomials: every term times every term, adding exponents, then collect like powers. This is a <b>convolution</b> of the coefficient arrays:</p>
+<div class="math">(1 + 2X) · (3 + X) = 1·3 + 1·X + 2X·3 + 2X·X
+                    = 3 + X + 6X + 2X²
+                    = 3 + 7X + 2X²
+
+As arrays: [1,2] * [3,1] = [3, 7, 2]
+In code: c[i+j] += a[i]*b[j] for all i, j   — that's O(N²) work.</div>
+<p><b>O(·) notation</b> ("big-O") describes how cost grows with size. O(<em>N</em><sup>2</sup>) means roughly proportional to <em>N</em> × <em>N</em>; O(<em>N</em> log <em>N</em>) means proportional to <em>N</em> times the logarithm of <em>N</em>. <b>log</b> here means base-2 logarithm: log 1024 = 10 because 2<sup>10</sup> = 1024. It's "how many times you can halve <em>N</em> before reaching 1".</p>
+
+<h2>2.9 Polynomials "mod X<sup>N</sup> + 1": the negacyclic ring</h2>
+<p>FHE uses polynomials whose degree is capped below some <em>N</em> (a power of two, like 1024 or 65536). When multiplication produces a power <em>X</em><sup><em>N</em></sup> or higher, we reduce it using the rule:</p>
+<div class="math">X^N = −1     (this is what "mod X^N + 1" means: X^N + 1 is treated as 0)</div>
+<p>So an overflowing term wraps around to the start <b>with its sign flipped</b>. This is called <b>negacyclic</b> wrapping. Example with <em>N</em> = 4:</p>
+<div class="math">X³ · X²  = X⁵ = X⁴ · X = (−1) · X = −X
+(1 + X) · X³ = X³ + X⁴ = X³ − 1  =  −1 + 0X + 0X² + 1X³
+
+Multiplying by X shifts every coefficient up one slot; the top coefficient
+falls off the end and re-enters at position 0, negated:
+  [a0, a1, a2, a3] · X  =  [−a3, a0, a1, a2]</div>
+<p>So <b>multiplying by <em>X</em><sup><em>k</em></sup> is a rotation of the coefficient array by <em>k</em> positions</b> (with sign flips on the wrapped part). Remember this: it is the core trick of TFHE bootstrapping (Chapter 9).</p>
+<p>We write this set of polynomials as <b>ℤ<sub>q</sub>[<em>X</em>]/(<em>X</em><sup><em>N</em></sup> + 1)</b>: polynomials (the "[<em>X</em>]" part) with coefficients in ℤ<sub>q</sub>, reduced "mod <em>X</em><sup><em>N</em></sup> + 1" (the "/(…)" part, read "modulo"). Papers often call it <b><em>R</em><sub><em>q</em></sub></b>. A <b>ring</b> is just a mathematical name for "a set where you can add, subtract, and multiply, with the usual rules". ℤ<sub>q</sub> is a ring; <em>R</em><sub><em>q</em></sub> is a ring.</p>
+
+<h2>2.10 Matrices</h2>
+<p>A <b>matrix</b> is a 2D grid of numbers. Multiplying a matrix <em>A</em> by a vector <b>s</b> means: take the inner product of each row of <em>A</em> with <b>s</b>, producing a vector. If <em>A</em> has <em>m</em> rows, <em>A</em> · <b>s</b> has <em>m</em> entries. That's all we need.</p>
+
+<h2>2.11 Greek letters you'll see</h2>
+<table>
+<tr><th>Symbol</th><th>Name</th><th>Typical meaning in FHE</th></tr>
+<tr><td>Δ</td><td>capital delta</td><td>scaling factor that lifts the message into the high bits</td></tr>
+<tr><td>σ</td><td>lowercase sigma</td><td>standard deviation (spread) of the noise</td></tr>
+<tr><td>λ</td><td>lowercase lambda</td><td>security parameter: "λ = 128" means attacks take about 2<sup>128</sup> steps</td></tr>
+<tr><td>Σ</td><td>capital sigma</td><td>sum</td></tr>
+<tr><td>ε, e</td><td>epsilon, e</td><td>error / noise</td></tr>
+<tr><td>β</td><td>lowercase beta</td><td>a base, e.g., for digit decomposition (also written <em>B</em>)</td></tr>
+<tr><td>ℓ</td><td>script l</td><td>number of digits ("levels") in a decomposition</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h1 id="c3"><div class="chapnum">Chapter 3</div>Learning With Errors: The Hard Problem Everything Rests On</h1>
+
+<h2>3.1 Equations without noise are easy</h2>
+<p>Suppose I pick a secret vector <b>s</b> of length <em>n</em>, and give you many pairs (<b>a</b>, <em>b</em>) where <b>a</b> is random and <em>b</em> = ⟨<b>a</b>, <b>s</b>⟩ mod <em>q</em>. Can you find <b>s</b>?</p>
+<p>Yes, easily. Each pair is a linear equation in the unknowns <em>s</em><sub>1</sub>, …, <em>s</em><sub><em>n</em></sub>. With <em>n</em> equations you can solve the system by <b>Gaussian elimination</b> (the high-school method of combining equations to eliminate unknowns one at a time). It takes about <em>n</em><sup>3</sup> steps.</p>
+
+<h2>3.2 Add a little noise and it becomes hard</h2>
+<p>Now I give you pairs (<b>a</b>, <em>b</em>) with</p>
+<div class="math">b = ⟨a, s⟩ + e   (mod q)
+
+where e is a small random number (say, between −3 and 3) that is fresh for each pair.</div>
+<p>This is the <b>Learning With Errors (LWE)</b> problem, introduced by Oded Regev in 2005. The noise ("error") <em>e</em> ruins Gaussian elimination: combining equations also combines (and amplifies) the errors, so after a few elimination steps, the accumulated error is as big as <em>q</em> and the equations tell you nothing.</p>
+<p>The best known attacks (classical <em>or</em> quantum) use <b>lattice reduction</b> algorithms whose running time grows exponentially in <em>n</em> once the parameters are right. With <em>n</em> around 600–1000 (for small <em>q</em>) or larger <em>n</em> for larger <em>q</em>, the best attacks need about 2<sup>128</sup> operations. That's the "128-bit security" target.</p>
+
+<div class="box"><b>Two versions of the problem.</b>
+<ul>
+<li><b>Search LWE:</b> given many (<b>a</b>, <em>b</em>) pairs, find <b>s</b>.</li>
+<li><b>Decision LWE:</b> given many (<b>a</b>, <em>b</em>) pairs, tell whether they came from the LWE formula or whether <em>b</em> was just a uniformly random number. LWE says you <em>can't tell</em>: LWE samples look completely random.</li>
+</ul>
+The decision version is what makes encryption work: <em>b</em> looks random, so anything we hide inside it is hidden.</div>
+
+<h2>3.3 Why is it called "lattice-based"?</h2>
+<p>A <b>lattice</b> is a regular grid of points in <em>n</em>-dimensional space, like the corners of graph paper but in many dimensions and skewed. The set of all possible "noiseless" <em>b</em> values forms a lattice; LWE samples are lattice points nudged slightly off-grid by the noise. Recovering <b>s</b> amounts to finding the nearest lattice point to a given point (the "closest vector problem"), which is believed to be hard in high dimension. Regev proved that solving LWE on <em>average</em> is at least as hard as solving certain lattice problems in the <em>worst case</em>, which is unusually strong evidence of hardness. You do not need lattice geometry to understand FHE; just remember: <b>noisy linear equations are hard to solve</b>.</p>
+
+<h2>3.4 The parameters</h2>
+<table>
+<tr><th>Symbol</th><th>Name</th><th>Typical values</th><th>Effect</th></tr>
+<tr><td><em>n</em></td><td>dimension (length of <b>s</b>)</td><td>600–1000 (LWE); 1024–65536 (Ring-LWE)</td><td>Bigger = more secure, slower</td></tr>
+<tr><td><em>q</em></td><td>ciphertext modulus</td><td>2<sup>32</sup>, 2<sup>64</sup>; up to 2<sup>1500+</sup> in CKKS</td><td>Bigger = more room for noise, but <em>less</em> secure at fixed <em>n</em></td></tr>
+<tr><td>σ</td><td>noise size</td><td>a few units to ~2<sup>10</sup>·(scale)</td><td>Bigger = more secure, less room</td></tr>
+</table>
+<p><b>The fundamental trade-off:</b> security depends roughly on <em>n</em> and on the ratio <em>q</em> / σ. A larger <em>q</em> gives more room for noise to grow (more computation before bootstrapping), but forces a larger <em>n</em> to stay secure, which makes everything slower. Parameter selection is a balancing act along this line.</p>
+
+<!-- ============================================================ -->
+<h1 id="c4"><div class="chapnum">Chapter 4</div>Building an Encryption Scheme from LWE</h1>
+
+<h2>4.1 The idea: put the message in the high bits, noise in the low bits</h2>
+<p>We want to hide a small message <em>m</em> (say, 0–3, so 2 bits) inside an LWE sample. We scale the message up by a factor <b>Δ</b> so it lives in the "top" of the number, far above the noise:</p>
+<div class="math">plaintext modulus t   = number of possible messages (here 4)
+scaling factor    Δ   = q / t
+
+Number line mod q, split into t equal regions:
+   0 ...... Δ ...... 2Δ ...... 3Δ ...... q (= 0 again)
+   message 0  message 1  message 2  message 3
+Δ·m is the center of the region; noise moves you a little off-center.</div>
+<p>Think of it in bits: if <em>q</em> = 2<sup>64</sup> and <em>t</em> = 2<sup>2</sup>, then Δ = 2<sup>62</sup>, and Δ · <em>m</em> puts the 2-bit message in the top 2 bits of a 64-bit word. The noise lives in the bottom bits. Decryption just reads the top bits (with rounding).</p>
+
+<h2>4.2 The scheme (secret-key LWE encryption)</h2>
+<div class="box">
+<b>Key generation.</b> Pick a secret vector <b>s</b> of length <em>n</em> with small entries (often binary: each 0 or 1).<br><br>
+<b>Encrypt</b> message <em>m</em> ∈ {0, …, <em>t</em> − 1}:
+<ol>
+<li>Pick <b>a</b> uniformly at random from ℤ<sub>q</sub><sup><em>n</em></sup> (a random vector).</li>
+<li>Pick a small noise <em>e</em> (from a narrow Gaussian).</li>
+<li>Compute <em>b</em> = ⟨<b>a</b>, <b>s</b>⟩ + Δ · <em>m</em> + <em>e</em> (mod <em>q</em>).</li>
+<li>The ciphertext is the pair (<b>a</b>, <em>b</em>): <em>n</em> + 1 numbers.</li>
+</ol>
+<b>Decrypt</b> ciphertext (<b>a</b>, <em>b</em>):
+<ol>
+<li>Compute the <b>phase</b>: φ = <em>b</em> − ⟨<b>a</b>, <b>s</b>⟩ (mod <em>q</em>). This equals Δ · <em>m</em> + <em>e</em>. (φ is the Greek letter phi.)</li>
+<li>Round to the nearest multiple of Δ and divide: <em>m</em> = ⌊φ / Δ⌉ mod <em>t</em>.</li>
+</ol>
+</div>
+<p><b>Why it's secure:</b> by decision-LWE, ⟨<b>a</b>, <b>s</b>⟩ + <em>e</em> looks uniformly random. Adding Δ · <em>m</em> to something uniformly random gives something uniformly random. So <em>b</em> reveals nothing about <em>m</em>.</p>
+<p><b>Why it's correct:</b> decryption gives Δ · <em>m</em> + <em>e</em>. Rounding to the nearest multiple of Δ recovers Δ · <em>m</em> exactly <b>as long as |<em>e</em>| &lt; Δ / 2</b>, i.e., the noise doesn't push you past the halfway line into a neighboring message's region.</p>
+
+<h2>4.3 A worked example you can check by hand</h2>
+<div class="math">Parameters: q = 64, t = 4, Δ = 64/4 = 16, n = 3
+Secret:     s = (1, 0, 1)
+
+Encrypt m = 2:
+  a = (5, 42, 17)            (random)
+  ⟨a, s⟩ = 5 + 0 + 17 = 22
+  e = 1                      (small random noise)
+  b = 22 + 16·2 + 1 = 55     (mod 64)
+  ciphertext = ((5, 42, 17), 55)
+
+Decrypt:
+  φ = 55 − 22 = 33
+  33 / 16 = 2.06  →  round  →  2   ✓
+
+Encrypt m = 1:
+  a = (30, 9, 50)
+  ⟨a, s⟩ = 30 + 50 = 80 mod 64 = 16
+  e = −2
+  b = 16 + 16 − 2 = 30
+  ciphertext = ((30, 9, 50), 30)
+Decrypt: φ = 30 − 16 = 14,  14/16 = 0.875 → 1   ✓</div>
+<p>Notice that the ciphertext is 4 numbers of 6 bits each (24 bits) to carry a 2-bit message. In real parameters (<em>n</em> ≈ 800, <em>q</em> = 2<sup>64</sup>), it is about 800 × 64 bits ≈ <b>6.4 kilobytes for 2–4 bits of message</b>. This expansion is a first source of cost.</p>
+
+<h2>4.4 Public-key encryption (briefly)</h2>
+<p>The scheme above needs <b>s</b> to encrypt. To let anyone encrypt, publish many encryptions of zero as a "public key"; to encrypt <em>m</em>, add up a random subset of them and add Δ · <em>m</em>. The sum is still an encryption of 0 (with slightly bigger noise), plus Δ · <em>m</em>. For our single-user setting the client holds <b>s</b> anyway, so the secret-key version is all we need.</p>
+
+<!-- ============================================================ -->
+<h1 id="c5"><div class="chapnum">Chapter 5</div>Computing on Ciphertexts: Addition, and the Noise That Comes With It</h1>
+
+<h2>5.1 Adding two ciphertexts</h2>
+<p>Take two ciphertexts (<b>a</b><sub>1</sub>, <em>b</em><sub>1</sub>) and (<b>a</b><sub>2</sub>, <em>b</em><sub>2</sub>) under the same secret <b>s</b>. Add them entry by entry:</p>
+<div class="math">(a_1 + a_2,  b_1 + b_2)
+
+Phase:  (b_1 + b_2) − ⟨a_1 + a_2, s⟩
+      = (b_1 − ⟨a_1, s⟩) + (b_2 − ⟨a_2, s⟩)       (inner product is linear)
+      = (Δ·m_1 + e_1) + (Δ·m_2 + e_2)
+      = Δ·(m_1 + m_2) + (e_1 + e_2)</div>
+<p>It's an encryption of <em>m</em><sub>1</sub> + <em>m</em><sub>2</sub> (mod <em>t</em>), with noise <b><em>e</em><sub>1</sub> + <em>e</em><sub>2</sub></b>. Addition is almost free: <em>n</em> + 1 integer additions. But <b>the noise grew</b>.</p>
+<div class="math">Example (from Chapter 4):
+  ((5,42,17), 55) + ((30,9,50), 30) = ((35, 51, 3), 21)        (all mod 64)
+  ⟨(35,51,3), s⟩ = 35 + 3 = 38
+  φ = 21 − 38 = −17 mod 64 = 47
+  47/16 = 2.94 → 3           and indeed 2 + 1 = 3  ✓
+  noise = 47 − 48 = −1 = 1 + (−2)   ✓</div>
+
+<h2>5.2 Multiplying by a known constant</h2>
+<p>Multiply every entry of the ciphertext by a public integer <em>k</em>. The phase becomes <em>k</em> · Δ · <em>m</em> + <em>k</em> · <em>e</em>. It encrypts <em>k</em> · <em>m</em>, and <b>the noise is multiplied by <em>k</em></b>.</p>
+
+<h2>5.3 Watching it break</h2>
+<div class="math">Take the encryption of m = 1 above (noise −2), multiply by k = 5:
+  phase = 5 · 14 = 70 mod 64 = 6
+  6/16 = 0.375 → round → 0
+  But 5·1 mod 4 = 1.   ✗  WRONG.
+Noise became 5 · (−2) = −10, and |−10| > Δ/2 = 8.
+The phase crossed into the neighboring message's region.</div>
+<div class="key"><b>The noise budget.</b> A ciphertext decrypts correctly only while |noise| &lt; Δ / 2. Every operation grows the noise. Additions add noises; multiplying by <em>k</em> scales noise by <em>k</em>. The amount of room left before failure is called the <b>noise budget</b>. Once it's used up, the ciphertext is garbage. Everything else in FHE is about managing this budget.</div>
+
+<h2>5.4 Linear operations are cheap; the problem is nonlinearity</h2>
+<p>Any <b>linear</b> function (sums of inputs multiplied by public constants) can be computed this way, cheaply. Linear algebra on encrypted data (matrix-vector products with a public matrix) is fast-ish. The trouble is <b>multiplying two ciphertexts together</b>, and anything nonlinear: comparisons, branches, max, ReLU, lookups. Those need the machinery of the next chapters.</p>
+
+<!-- ============================================================ -->
+<h1 id="c6"><div class="chapnum">Chapter 6</div>Multiplication, Key Switching, and Gadget Decomposition</h1>
+
+<h2>6.1 Why multiplying two ciphertexts is hard</h2>
+<p>The phase of a ciphertext is <em>b</em> − ⟨<b>a</b>, <b>s</b>⟩, which is "degree 1" in the secret (each term has at most one <em>s</em><sub><em>i</em></sub>). If you multiply two phases together:</p>
+<div class="math">(b_1 − ⟨a_1,s⟩)·(b_2 − ⟨a_2,s⟩)
+  = b_1·b_2 − b_1·⟨a_2,s⟩ − b_2·⟨a_1,s⟩ + ⟨a_1,s⟩·⟨a_2,s⟩
+                                            ↑ contains products s_i · s_j</div>
+<p>The last term contains products of <em>pairs</em> of secret entries: <em>s</em><sub><em>i</em></sub> · <em>s</em><sub><em>j</em></sub>. The server can compute the coefficients of all of these (they only involve public <b>a</b>'s and <em>b</em>'s), but the result is a ciphertext <b>under the "squared" secret</b>, a vector containing all <em>n</em><sup>2</sup> products <em>s</em><sub><em>i</em></sub><em>s</em><sub><em>j</em></sub>. That ciphertext has about <em>n</em><sup>2</sup> entries instead of <em>n</em>. Multiply again and it becomes <em>n</em><sup>3</sup>. This blows up immediately.</p>
+<p>Also, the message part becomes Δ<sup>2</sup> · <em>m</em><sub>1</sub><em>m</em><sub>2</sub>, so we have to divide by Δ (scale back down), and the noise picks up cross terms like Δ · <em>m</em><sub>1</sub> · <em>e</em><sub>2</sub>, which is <b>much</b> larger than additive noise growth. Multiplication is where noise explodes.</p>
+
+<h2>6.2 Key switching: changing which secret a ciphertext is under</h2>
+<p><b>Key switching</b> converts a ciphertext under secret <b>s'</b> into a ciphertext of the same message under a different secret <b>s</b>, without decrypting. It's the second most important operation in FHE (after the multiplication of polynomials it's built from). After a multiplication, we key-switch from the "squared" secret back to <b>s</b>; this is called <b>relinearization</b>. Key switching is also used to rotate packed data (Chapter 10) and inside bootstrapping (Chapter 9).</p>
+<p><b>The naive idea.</b> The phase under <b>s'</b> is <em>b</em> − Σ <em>a</em><sub><em>i</em></sub> · <em>s'</em><sub><em>i</em></sub>. If the server had encryptions of each <em>s'</em><sub><em>i</em></sub> under <b>s</b>, call them <em>K</em><sub><em>i</em></sub>, it could compute <em>b</em> − Σ <em>a</em><sub><em>i</em></sub> · <em>K</em><sub><em>i</em></sub> homomorphically (just additions and multiplications by public constants <em>a</em><sub><em>i</em></sub>). But the <em>a</em><sub><em>i</em></sub> are huge (uniformly random mod <em>q</em>), so multiplying the noise in <em>K</em><sub><em>i</em></sub> by <em>a</em><sub><em>i</em></sub> destroys the ciphertext (Section 5.2).</p>
+
+<h2>6.3 Gadget decomposition: the fix for big multipliers</h2>
+<p>The fix is to break each big <em>a</em><sub><em>i</em></sub> into <b>small digits</b>, exactly like writing a number in base 10 or base 16. Choose a base <em>B</em> (e.g., <em>B</em> = 2<sup>8</sup> = 256) and a number of digits ℓ such that <em>B</em><sup>ℓ</sup> ≥ <em>q</em>:</p>
+<div class="math">a = d_0 + d_1·B + d_2·B² + … + d_(ℓ−1)·B^(ℓ−1)     each digit 0 ≤ d_j < B
+
+Example, B = 4, a = 27:
+  27 = 3 + 2·4 + 1·16   →  digits (3, 2, 1)</div>
+<p>Now the evaluation key holds encryptions of <em>s'</em><sub><em>i</em></sub>, <em>s'</em><sub><em>i</em></sub> · <em>B</em>, <em>s'</em><sub><em>i</em></sub> · <em>B</em><sup>2</sup>, …, i.e., ℓ encryptions per secret entry. To compute <em>a</em><sub><em>i</em></sub> · <em>s'</em><sub><em>i</em></sub>, the server multiplies each digit <em>d</em><sub><em>j</em></sub> by the encryption of <em>s'</em><sub><em>i</em></sub> · <em>B</em><sup><em>j</em></sup> and adds them up. Each multiplier is a small digit (&lt; <em>B</em>), so noise grows only by about ℓ · <em>B</em> instead of <em>q</em>.</p>
+<p>The vector (1, <em>B</em>, <em>B</em><sup>2</sup>, …) is called the <b>gadget vector</b>, and splitting a number into its digits is <b>gadget decomposition</b>. This pattern, "decompose into small digits, multiply each digit by a precomputed encryption, sum", is everywhere in FHE.</p>
+
+<div class="key"><b>The cost.</b> Key switching needs an evaluation key of size roughly (secret length) × ℓ × (ciphertext size). These keys are <b>large</b>: tens of megabytes to gigabytes. Every key switch reads through a big key. This is why FHE is often limited by <b>memory bandwidth</b> rather than arithmetic speed. Choosing <em>B</em> bigger means fewer digits (smaller key, less work) but more noise; smaller <em>B</em> is the reverse. Another balancing act.</div>
+
+<h2>6.4 The GSW trick (multiplication that keeps noise tame)</h2>
+<p>There is a second way to multiply, used heavily in TFHE. Instead of encrypting a message <em>m</em> as one LWE ciphertext, encrypt it as a whole stack of ciphertexts: encryptions of <em>m</em>, <em>m</em> · <em>B</em>, <em>m</em> · <em>B</em><sup>2</sup>, … (times each component of the secret). This "gadget" encoding is called <b>GSW</b> (after Gentry, Sahai, and Waters, 2013) and in the ring setting <b>GGSW</b>.</p>
+<p>To multiply a GSW encryption of <em>m</em><sub>1</sub> by an ordinary ciphertext of <em>m</em><sub>2</sub>: decompose the ordinary ciphertext into small digits and take a combination of the GSW stack using those digits. The result is an ordinary ciphertext of <em>m</em><sub>1</sub> · <em>m</em><sub>2</sub>. The great property: the new noise is roughly <b>(noise of the ordinary ciphertext) + (small factor) × (noise of the GSW ciphertext)</b>. It grows additively, not multiplicatively, as long as <em>m</em><sub>1</sub> is small (like 0 or 1). This is called the <b>external product</b>, and it's the engine inside TFHE bootstrapping.</p>
+
+<!-- ============================================================ -->
+<h1 id="c7"><div class="chapnum">Chapter 7</div>Polynomials: Ring-LWE, Packing, NTT, and RNS</h1>
+
+<h2>7.1 Why move from vectors to polynomials?</h2>
+<p>Plain LWE is wasteful: each ciphertext carries a tiny message in <em>n</em> + 1 numbers, and the vector <b>a</b> is <em>n</em> random numbers that carry no information. <b>Ring-LWE</b> (Lyubashevsky, Peikert, Regev, 2010) replaces vectors with polynomials in <em>R</em><sub><em>q</em></sub> = ℤ<sub><em>q</em></sub>[<em>X</em>]/(<em>X</em><sup><em>N</em></sup> + 1) (Section 2.9):</p>
+<div class="math">Secret:      s(X), a polynomial with small coefficients
+Ciphertext:  (a(X), b(X))  where  b = a·s + Δ·m + e
+             a  uniformly random polynomial
+             e  polynomial with small random coefficients
+             m  message polynomial: N coefficients, each a message!</div>
+<p>One ciphertext is now 2 polynomials (2<em>N</em> numbers) and carries a <b>message polynomial with <em>N</em> coefficients</b>: one message per coefficient. That's up to <em>N</em> messages for the price of 2<em>N</em> numbers, instead of 1 message for <em>n</em> + 1 numbers. This structure is what allows "packing" (Chapter 10).</p>
+<p>Security rests on the <b>Ring-LWE</b> assumption: <em>a</em> · <em>s</em> + <em>e</em> looks random. Ring-LWE is believed nearly as hard as plain LWE for comparable dimensions. A middle ground, <b>Module-LWE / GLWE</b> (General LWE), uses a short vector of <em>k</em> polynomials; TFHE uses this, often with <em>k</em> = 1.</p>
+
+<h2>7.2 The NTT: fast polynomial multiplication</h2>
+<p>Every operation now involves multiplying polynomials of degree up to <em>N</em> (1024 to 65536). Schoolbook multiplication is O(<em>N</em><sup>2</sup>): for <em>N</em> = 65536 that's 4 billion multiply-adds. Too slow.</p>
+<p>The fix is the same trick as the <b>Fast Fourier Transform (FFT)</b>, used in signal processing. The idea:</p>
+<ol>
+<li>A polynomial of degree &lt; <em>N</em> is completely determined by its values at <em>N</em> distinct points.</li>
+<li>If you know two polynomials' values at the same <em>N</em> points, the product's values at those points are just the <b>pointwise products</b>: <em>N</em> multiplications.</li>
+<li>Converting from "coefficients" to "values at special points" (and back) can be done in O(<em>N</em> log <em>N</em>) operations if the points are cleverly chosen (roots of unity), using a divide-and-conquer "butterfly" algorithm.</li>
+</ol>
+<p>Over complex numbers this is the FFT. Over integers mod a prime <em>q</em>, it's called the <b>Number Theoretic Transform (NTT)</b>: same algorithm, exact integer arithmetic, no rounding errors. With the negacyclic rule <em>X</em><sup><em>N</em></sup> = −1, a small twist ("negacyclic NTT") handles the wrap-around automatically.</p>
+<div class="math">Multiply a(X)·b(X) in R_q:
+  A = NTT(a)          O(N log N)
+  B = NTT(b)          O(N log N)
+  C = A ⊙ B           O(N)       (⊙ means pointwise multiply: C[i] = A[i]·B[i])
+  c = InverseNTT(C)   O(N log N)</div>
+<p>In practice, libraries keep data in "NTT form" as long as possible to avoid conversions. The NTT is the <b>innermost hot loop</b> of most FHE schemes; TFHE-rs uses a floating-point FFT for the same purpose.</p>
+<p>For the NTT, <em>q</em> should be a prime with <em>q</em> ≡ 1 (mod 2<em>N</em>) ("<em>q</em> leaves remainder 1 when divided by 2<em>N</em>"), which guarantees the needed special points exist.</p>
+
+<h2>7.3 RNS: handling huge moduli with 64-bit words</h2>
+<p>Some schemes (CKKS, BGV) need a modulus <em>q</em> of hundreds or thousands of bits, because they want room for many multiplications before bootstrapping. CPUs work with 64-bit words. The solution is the <b>Residue Number System (RNS)</b>, based on the <b>Chinese Remainder Theorem (CRT)</b>:</p>
+<ul>
+<li>Choose <em>q</em> = <em>q</em><sub>1</sub> × <em>q</em><sub>2</sub> × … × <em>q</em><sub><em>L</em></sub>, a product of distinct primes that each fit in a machine word (~50–60 bits).</li>
+<li>CRT says: a number mod <em>q</em> is uniquely determined by its remainders mod each <em>q</em><sub><em>i</em></sub>. So store each big number as <em>L</em> small numbers ("residues").</li>
+<li>Addition and multiplication work independently on each residue, with no carries between them. That's perfectly parallel and fits SIMD instructions.</li>
+</ul>
+<div class="math">Small example: q = 3 × 5 = 15.  Store x mod 15 as (x mod 3, x mod 5).
+  7  → (1, 2)        8 → (2, 3)
+  7·8 = 56 → 56 mod 15 = 11 → (2, 1)
+  Check residue-wise: (1·2 mod 3, 2·3 mod 5) = (2, 1)  ✓</div>
+<p>A CKKS ciphertext is thus a 3D array: 2 polynomials × <em>L</em> residues × <em>N</em> coefficients, each a 64-bit word. With <em>N</em> = 2<sup>16</sup> and <em>L</em> ≈ 25, that's around 25 megabytes per ciphertext. The <b>operations that mix residues</b> (needed when changing the modulus, and inside key switching) are called <b>basis conversion</b>; they are expensive and memory-heavy.</p>
+
+<!-- ============================================================ -->
+<h1 id="c8"><div class="chapnum">Chapter 8</div>Bootstrapping: Resetting the Noise</h1>
+
+<h2>8.1 The problem</h2>
+<p>Every operation grows noise. After some number of operations (more precisely, after some <b>multiplicative depth</b>: the longest chain of multiplications from input to output), the noise budget is gone. A scheme that supports only a bounded depth is called <b>leveled</b> (or <b>somewhat homomorphic</b>). General programs need unbounded depth. We need a way to take a noisy ciphertext and produce a fresh one with small noise, encrypting the same message, <b>without the secret key</b>.</p>
+
+<h2>8.2 Gentry's idea (2009)</h2>
+<p>Decryption removes noise: it takes (<b>a</b>, <em>b</em>) and computes ⌊(<em>b</em> − ⟨<b>a</b>, <b>s</b>⟩) / Δ⌉. That's a function of two inputs: the ciphertext and the secret key. Craig Gentry's insight:</p>
+<ol>
+<li>Give the server an encryption of the secret key: <b>Enc(<b>s</b>)</b>, the <b>bootstrapping key</b>.</li>
+<li>The ciphertext (<b>a</b>, <em>b</em>) itself is public to the server. Treat its numbers as <b>public constants</b>.</li>
+<li>Run the decryption function <b>homomorphically</b>: compute "Dec(<b>a</b>, <em>b</em>, ·)" on the encrypted key Enc(<b>s</b>).</li>
+<li>The output is an <b>encryption</b> of Dec(<b>a</b>, <em>b</em>, <b>s</b>) = <em>m</em>, and its noise comes only from evaluating the decryption circuit on the fresh-ish Enc(<b>s</b>), <b>not</b> from the old ciphertext's noise. The old noise was "decrypted away" inside the encryption.</li>
+</ol>
+<div class="key"><b>Bootstrapping = homomorphically evaluating the decryption function on an encrypted copy of the secret key.</b> If the decryption circuit uses less noise budget than the scheme provides, you have budget left over for at least one more real operation, then you bootstrap again, forever. That makes the scheme <em>fully</em> homomorphic.</div>
+<p>(Security of giving out Enc(<b>s</b>) under <b>s</b> itself needs an extra assumption called <b>circular security</b>. Nobody has broken it for these schemes; everyone assumes it.)</p>
+
+<h2>8.3 Why bootstrapping is expensive: the rounding</h2>
+<p>Decryption has two steps:</p>
+<ol>
+<li><b>The inner product</b> <em>b</em> − ⟨<b>a</b>, <b>s</b>⟩. Since <b>a</b> and <em>b</em> are public constants and we have Enc(<b>s</b>), this is a linear function of encrypted values: cheap-ish (Chapter 5). But note the <em>a</em><sub><em>i</em></sub> are huge, so we need gadget tricks, and the result "wraps around" mod <em>q</em>.</li>
+<li><b>Rounding</b> to the nearest multiple of Δ, after reducing mod <em>q</em>. This is a <b>nonlinear</b> function, and nonlinear functions are hard in FHE. With only additions and multiplications, you must either build it as a big Boolean circuit or approximate it by a high-degree polynomial. Either way, it's deep and costly.</li>
+</ol>
+<p>Different FHE families differ mainly in <b>how they make the rounding step cheap</b>:</p>
+<ul>
+<li><b>TFHE/FHEW</b> (Chapter 9): makes rounding happen as a side effect of "rotating" a polynomial, one ciphertext at a time.</li>
+<li><b>BGV/BFV/CKKS</b> (Chapter 10): approximate the mod-and-round function by polynomials, applied to thousands of packed values at once.</li>
+</ul>
+
+<h2>8.4 A key preliminary: modulus switching</h2>
+<p>Before bootstrapping, it helps to make the numbers in the ciphertext smaller. <b>Modulus switching</b> scales a ciphertext from modulus <em>q</em> to a smaller modulus <em>q'</em>: multiply every entry by <em>q'</em>/<em>q</em> and round to integers. The phase scales the same way, so the message survives; rounding adds a little noise. TFHE switches all the way down to <em>q'</em> = 2<em>N</em> (e.g., 4096), so that each <em>a</em><sub><em>i</em></sub> becomes a small number that can serve as an exponent of <em>X</em>. You'll see why next.</p>
+
+<!-- ============================================================ -->
+<h1 id="c9"><div class="chapnum">Chapter 9</div>TFHE: Bootstrapping One Small Value at a Time</h1>
+
+<p>TFHE (Chillotti, Gama, Georgieva, Izabachène, 2016) and its predecessor FHEW (Ducas and Micciancio, 2015) bootstrap a single small LWE ciphertext very quickly, and as a bonus, apply any function you like to the message during the bootstrap. This is the scheme behind TFHE-rs (Zama), which is what we'll benchmark against.</p>
+
+<h2>9.1 The ingredients</h2>
+<table>
+<tr><th>Object</th><th>What it is</th><th>Size (typical)</th></tr>
+<tr><td><b>LWE ciphertext</b></td><td>(<b>a</b>, <em>b</em>) with <b>a</b> of length <em>n</em> ≈ 600–900. Holds one small message (1–4 bits).</td><td>~5–7 KB</td></tr>
+<tr><td><b>GLWE ciphertext</b></td><td>Ring version: (<em>A</em>(<em>X</em>), <em>B</em>(<em>X</em>)) polynomials of degree &lt; <em>N</em> ≈ 1024–4096 (with <em>k</em> = 1). Holds a whole polynomial.</td><td>~16–64 KB</td></tr>
+<tr><td><b>GGSW ciphertext</b></td><td>The gadget/GSW version (Section 6.4): (<em>k</em>+1) × ℓ GLWE ciphertexts. Encrypts a small value (a key bit) so it can multiply others with low noise.</td><td>~64–256 KB</td></tr>
+<tr><td><b>Bootstrapping key</b></td><td>One GGSW encryption of each secret-key bit <em>s</em><sub>1</sub> … <em>s</em><sub><em>n</em></sub> under a ring secret.</td><td>~30–150 MB</td></tr>
+<tr><td><b>Key-switching key</b></td><td>To convert results back from the ring secret to the original LWE secret.</td><td>tens of MB</td></tr>
+</table>
+
+<h2>9.2 The test polynomial: encoding a function as an array</h2>
+<p>We want to compute <em>f</em>(<em>m</em>) for some function <em>f</em> (identity, if we just want to reduce noise; anything else for "free" computation). Build a polynomial <b>TV(<em>X</em>)</b>, the <b>test vector</b> or <b>lookup table polynomial</b>, whose coefficient array is a lookup table: the block of coefficients that corresponds to phase values near Δ · <em>m</em> are all set to Δ · <em>f</em>(<em>m</em>).</p>
+<div class="math">Example idea with N = 8, messages 0..3 (only using half the circle, see 9.6):
+  coefficient index:  0  1  2  3  4  5  6  7
+  value:             f0 f0 f1 f1 f2 f2 f3 f3     (each times Δ)
+"If the rotated phase lands in positions 2–3, the answer is f(1)."
+Copies of each value give tolerance for noise: landing a bit off still
+reads the right block.</div>
+
+<h2>9.3 Blind rotation: rotating by a secret amount</h2>
+<p>Recall (Section 2.9): multiplying a polynomial by <em>X</em><sup><em>k</em></sup> rotates its coefficients by <em>k</em> positions. If we could compute <em>X</em><sup>−φ</sup> · TV(<em>X</em>), where φ is the (switched-down) phase, then the coefficient at <b>position 0</b> would be the table entry for φ, which is Δ · <em>f</em>(<em>m</em>). Rounding happens automatically: all phases in the same block land on the same value.</p>
+<p>But φ = <em>b</em> − Σ <em>a</em><sub><em>i</em></sub><em>s</em><sub><em>i</em></sub> depends on the secret bits <em>s</em><sub><em>i</em></sub>. The server only has encryptions of them. Solution, one key bit at a time:</p>
+<div class="math">After modulus switching to 2N, the numbers a_i and b are in {0, …, 2N−1}.
+
+ACC ← X^(−b) · TV(X)               (a trivial, noiseless GLWE "encryption")
+for i = 1 to n:                     ← n sequential steps, n ≈ 600–900
+    ACC ← CMux( GGSW(s_i),  ACC,  X^(a_i) · ACC )
+       meaning: if s_i = 1, multiply ACC by X^(a_i); else leave ACC alone.
+end
+Now ACC encrypts  X^(−b + Σ a_i·s_i) · TV(X)  =  X^(−φ) · TV(X)</div>
+<p><b>CMux</b> ("controlled multiplexer") is an encrypted if-then-else. It's computed as:</p>
+<div class="math">CMux(GGSW(bit), x, y) = x + ExternalProduct( GGSW(bit), y − x )
+   if bit = 0:  x + 0·(y − x) = x
+   if bit = 1:  x + 1·(y − x) = y</div>
+<p>The server never learns which branch happened: it computes the formula, and the encrypted bit "chooses". Each CMux is one external product (Section 6.4): decompose (<em>y</em> − <em>x</em>) into ℓ digit-polynomials per component, multiply each by the matching polynomial of the GGSW key, sum. That's a handful of FFTs of size <em>N</em> and some pointwise multiplications.</p>
+<p>This is called <b>blind rotation</b> because the server rotates the polynomial by an amount it cannot see.</p>
+
+<h2>9.4 Sample extraction and key switching</h2>
+<p>After blind rotation, ACC is a GLWE ciphertext whose message polynomial has Δ · <em>f</em>(<em>m</em>) at position 0. <b>Sample extraction</b> reads off the position-0 coefficient as an LWE ciphertext (just rearranging numbers, essentially free). But it's under the ring secret, which has dimension <em>N</em> (e.g., 2048) instead of <em>n</em> (e.g., 800). A final <b>key switch</b> (Section 6.2) converts it back to an <em>n</em>-dimensional LWE ciphertext under the original secret, ready for the next operation.</p>
+
+<h2>9.5 The full programmable bootstrap (PBS)</h2>
+<div class="box">
+<ol>
+<li><b>Modulus switch</b> the input LWE ciphertext from <em>q</em> (e.g., 2<sup>64</sup>) to 2<em>N</em>. (Adds a bit of noise; cheap.)</li>
+<li><b>Blind rotate</b> the test polynomial by the encrypted phase: <em>n</em> sequential CMux steps. (<b>~95% of the cost.</b>)</li>
+<li><b>Sample extract</b> the constant coefficient. (Free.)</li>
+<li><b>Key switch</b> back to the small LWE key. (Second biggest cost.)</li>
+</ol>
+Output: a fresh, low-noise LWE encryption of <em>f</em>(<em>m</em>), for any function <em>f</em> on the small message space.
+</div>
+<p>Cost estimate per PBS: <em>n</em> ≈ 800 steps, each doing about 4–8 FFTs of size <em>N</em> = 2048 plus pointwise products: on the order of <b>10<sup>8</sup>–10<sup>9</sup> arithmetic operations</b>, reading the full ~100 MB bootstrapping key. On one CPU core, that's several milliseconds; on a whole multi-core server, many bootstraps run in parallel.</p>
+
+<h2>9.6 Details that matter</h2>
+<ul>
+<li><b>The padding bit.</b> Because of the negacyclic sign flip (<em>X</em><sup><em>N</em></sup> = −1), rotating past the end negates values. So TFHE usually keeps the top bit of the message space empty ("padding bit"), using only half the circle, or uses tricks to handle the full circle.</li>
+<li><b>Failure probability.</b> Noise is random, so there's a tiny chance it exceeds the bound and a bootstrap gives a wrong answer. Parameters are chosen so this is astronomically unlikely (e.g., 2<sup>−64</sup> or 2<sup>−128</sup> per operation). Lower failure probability costs larger parameters.</li>
+<li><b>Message size.</b> The test polynomial has <em>N</em> slots and must cover all messages with noise margin, so a PBS handles only small messages (about 1–8 bits). Larger <em>N</em> allows more bits but costs more (roughly doubling <em>N</em> doubles cost per step).</li>
+<li><b>Big integers.</b> TFHE-rs represents a 64-bit integer as ~32 blocks of 2 bits each ("radix" representation), and does carries with PBS lookups. A 64-bit add or multiply therefore takes many PBS, some sequential.</li>
+<li><b>Multi-bit bootstrapping.</b> Processing 2–4 key bits per step (with more key material) cuts the number of sequential steps, trading memory for latency.</li>
+</ul>
+
+<div class="key"><b>Why TFHE is both brilliant and wasteful.</b> It turns the hard rounding step into a rotation, and gives you arbitrary lookup tables for free. But every PBS spends ~10<sup>8</sup>+ operations and reads ~100 MB of keys to refresh <b>one message of a few bits</b>. Nothing is shared between ciphertexts. That waste is the opportunity this project is aimed at.</div>
+
+<!-- ============================================================ -->
+<h1 id="c10"><div class="chapnum">Chapter 10</div>BGV, BFV, and CKKS: Thousands of Values at Once</h1>
+
+<h2>10.1 Packing (SIMD)</h2>
+<p>In Ring-LWE, the message is a polynomial. With a clever encoding, a polynomial mod (<em>X</em><sup><em>N</em></sup> + 1) can represent a <b>vector of many independent values</b>, called <b>slots</b>, such that multiplying two polynomials multiplies the slot vectors <b>element by element</b>. This is the CRT again (Section 7.3), applied to polynomials: when <em>X</em><sup><em>N</em></sup> + 1 factors into many small pieces mod the plaintext modulus, each piece is a slot. It's like SIMD (single instruction, multiple data) vector instructions: one homomorphic operation acts on thousands of values.</p>
+<ul>
+<li><b>BGV</b> (Brakerski, Gentry, Vaikuntanathan, 2012) and <b>BFV</b> (Brakerski; Fan, Vercauteren, 2012): <b>exact</b> integer arithmetic mod a plaintext modulus <em>t</em>, in up to <em>N</em> slots (when <em>t</em> is a prime with <em>t</em> ≡ 1 mod 2<em>N</em>). They differ in where they put the message (BFV: top bits, like our Chapter 4 scheme; BGV: bottom bits, noise above in multiples of <em>t</em>).</li>
+<li><b>CKKS</b> (Cheon, Kim, Kim, Song, 2017): <b>approximate</b> arithmetic on real or complex numbers in <em>N</em>/2 slots. The noise is treated as part of the rounding error of the computation, like floating point. Great for machine learning and statistics.</li>
+</ul>
+
+<h2>10.2 Operations</h2>
+<table>
+<tr><th>Operation</th><th>Effect on slots</th><th>Cost</th></tr>
+<tr><td>Add</td><td>slotwise add</td><td>very cheap</td></tr>
+<tr><td>Multiply by plaintext</td><td>slotwise multiply</td><td>cheap</td></tr>
+<tr><td>Multiply ciphertexts</td><td>slotwise multiply</td><td>expensive: tensor + <b>relinearization</b> (key switching)</td></tr>
+<tr><td>Rotate</td><td>cyclic shift of the slot vector</td><td>expensive: <b>key switching</b> with a separate key per rotation amount</td></tr>
+<tr><td>Rescale / modulus switch</td><td>drops one RNS prime to control noise/scale</td><td>moderate; each multiplication "uses up" one level</td></tr>
+</table>
+<p>The <b>level</b> concept: a fresh ciphertext starts with <em>L</em> primes in its modulus. Each multiplication consumes one (dividing out the scale growth). When levels run out, you must bootstrap.</p>
+
+<h2>10.3 Bootstrapping packed ciphertexts</h2>
+<p>The decryption function here is "compute <em>b</em> − <em>a</em> · <em>s</em> (polynomials), then reduce mod <em>q</em> and round". Bootstrapping a packed ciphertext refreshes <b>all slots at once</b>, which is how the cost is shared. The standard steps (for CKKS):</p>
+<ol>
+<li><b>ModRaise:</b> reinterpret the exhausted ciphertext under a big modulus. Its phase is now "message + <em>q</em> · (unknown small integer)" per coefficient.</li>
+<li><b>CoeffToSlot:</b> a big homomorphic linear transform (like an encrypted FFT) that moves the polynomial's coefficients into slots, so the next step can act on each separately. Needs many <b>rotations</b>, i.e., many key switches.</li>
+<li><b>EvalMod:</b> remove the "<em>q</em> · (integer)" part: evaluate the "mod <em>q</em>" function on every slot. It's nonlinear, so it's approximated by a high-degree polynomial (often via a sine/cosine approximation, since sin is periodic like mod). This consumes many levels.</li>
+<li><b>SlotToCoeff:</b> the inverse linear transform, again with many rotations.</li>
+</ol>
+<p>A CKKS bootstrap on a full ciphertext (e.g., 2<sup>15</sup> slots) takes on the order of a second on a CPU core and tens of milliseconds on a GPU, but refreshes thousands of values. <b>Per value it's much cheaper than TFHE.</b> But:</p>
+<ul>
+<li>CKKS is approximate: exact computation (integers, bits, comparisons) needs extra precision margin and care.</li>
+<li><b>Nonlinear functions</b> (comparison, max, sign, lookup tables) must be approximated by polynomials, which is costly in depth. In BGV/BFV a lookup table on ℤ<sub><em>t</em></sub> needs a polynomial of degree up to <em>t</em>.</li>
+<li>Moving data <b>between</b> slots (needed by most real programs) means rotations, which means key switching with large keys.</li>
+<li>Keys total hundreds of MB to several GB. Memory bandwidth dominates.</li>
+</ul>
+
+<h2>10.4 The central tension</h2>
+<table>
+<tr><th></th><th>TFHE / FHEW</th><th>BGV / BFV / CKKS</th></tr>
+<tr><td>Values per bootstrap</td><td>1</td><td>thousands</td></tr>
+<tr><td>Nonlinear functions</td><td>free (lookup table in PBS)</td><td>expensive (polynomial approximation)</td></tr>
+<tr><td>Exactness</td><td>exact</td><td>exact (BGV/BFV) or approximate (CKKS)</td></tr>
+<tr><td>Bootstrap latency</td><td>milliseconds</td><td>~1 second CPU</td></tr>
+<tr><td>Per-value amortized cost</td><td>high</td><td>low (for linear-heavy work)</td></tr>
+</table>
+<p>General-purpose programs need both: lots of exact, nonlinear, bit-level logic, at a low cost per bit. <b>Getting TFHE's flexibility at the packed schemes' amortized cost</b> is the central open problem for practical general-purpose FHE. Active work includes <b>scheme switching</b> (convert between CKKS and TFHE as needed), <b>bit bootstrapping with CKKS</b>, and <b>functional bootstrapping of packed ciphertexts</b> (evaluating lookup tables on all slots at once).</p>
+
+<!-- ============================================================ -->
+<h1 id="c11"><div class="chapnum">Chapter 11</div>From Programs to Circuits</h1>
+
+<h2>11.1 FHE computes circuits, not programs</h2>
+<p>The server sees only ciphertexts, so it can't make decisions based on their contents. Any program must be turned into a fixed sequence of operations that doesn't depend on secret values: a <b>circuit</b> (also called a <b>data-oblivious</b> computation).</p>
+
+<h2>11.2 Branches become selects</h2>
+<div class="math">Program:   if (c) { r = x } else { r = y }
+Circuit:   r = c·x + (1 − c)·y          (c is an encrypted 0 or 1)
+Cost: both x and y are always computed.</div>
+<p>Nested branches compute every path. A <code>switch</code> with 100 cases computes all 100.</p>
+
+<h2>11.3 Loops</h2>
+<p>A loop with a public bound runs normally. A loop whose number of iterations depends on secret data must run to the <b>maximum possible</b> count, with each iteration guarded by an encrypted "still active?" bit. The running time also must not reveal secrets, so worst-case is the only case.</p>
+
+<h2>11.4 Memory access with a secret index</h2>
+<p>Reading <code>array[i]</code> where <em>i</em> is encrypted: the server can't know which element to read, so it must touch <b>every</b> element:</p>
+<div class="math">result = Σ_j  (i == j) · array[j]        for every j in 0..len</div>
+<p>That's <b>O(size of array)</b> per access instead of O(1). Writes are the same. This is not just a weakness of current techniques: for a single server with no preprocessing, a proven lower bound (from private information retrieval) says you <b>must</b> touch essentially all of the data, or the access pattern leaks information. Escaping it requires preprocessing structures like <b>doubly-efficient PIR</b> or <b>oblivious RAM</b> adapted to FHE, which are known in theory but not yet practical.</p>
+
+<h2>11.5 Inputs, outputs, and side effects</h2>
+<p>The server can't branch on encrypted data to decide which network call to make, which file to open, or how much output to send. Real systems therefore split programs into a <b>public part</b> (control flow, I/O, scheduling on non-secret data) and an <b>encrypted part</b> (computation on secret data). Compilers and frameworks (Zama's TFHE-rs high-level API and fhEVM, Google's HEIR, and others) give the programmer <b>encrypted types</b> (like <code>FheUint64</code>) and automatically convert operations on them into FHE operations, with <code>select</code> in place of secret <code>if</code>.</p>
+
+<h2>11.6 What this means for "near-native general-purpose FHE"</h2>
+<p>Three separate costs stack up:</p>
+<ol>
+<li><b>The cost per encrypted operation</b> (bootstrapping and key switching): today ~10<sup>6</sup>–10<sup>7</sup>× native even at hardware limits. This is the main target.</li>
+<li><b>The circuit overhead</b> (both branches, worst-case loops): depends on the program; good compilers and data-oblivious algorithm design reduce it.</li>
+<li><b>Secret-indexed memory</b>: linear cost, with a lower bound, unless a preprocessing breakthrough becomes practical.</li>
+</ol>
+
+<!-- ============================================================ -->
+<h1 id="c12"><div class="chapnum">Chapter 12</div>Where the Time Goes</h1>
+
+<h2>12.1 The cost stack</h2>
+<table>
+<tr><th>Layer</th><th>What happens</th><th>Main bottleneck</th></tr>
+<tr><td>Polynomial multiplication</td><td>NTT/FFT, O(<em>N</em> log <em>N</em>), the innermost loop of everything</td><td>Arithmetic throughput; on CPUs, SIMD width (AVX-512, IFMA instructions for 52-bit integer multiply)</td></tr>
+<tr><td>Key switching</td><td>Decompose into digits, multiply by large evaluation keys, sum</td><td><b>Memory bandwidth</b>: keys are tens of MB to GB, streamed repeatedly</td></tr>
+<tr><td>Blind rotation (TFHE)</td><td><em>n</em> ≈ 600–900 <b>sequential</b> CMux steps</td><td><b>Latency</b>: steps depend on each other</td></tr>
+<tr><td>Packed bootstrapping (CKKS etc.)</td><td>Big linear transforms (many rotations) + polynomial approximation of mod</td><td>Key switching volume; depth</td></tr>
+<tr><td>Bootstrapping, overall</td><td>All of the above</td><td><b>90–99% of total runtime</b></td></tr>
+<tr><td>Ciphertext expansion</td><td>A few bits become KBs (TFHE) or values become ~8+ bytes each when fully packed</td><td>Memory capacity, cache, bandwidth</td></tr>
+<tr><td>Program structure</td><td>Both branches, worst-case loops, linear-scan memory</td><td>Algorithmic</td></tr>
+</table>
+
+<h2>12.2 Back-of-envelope: the gap to native</h2>
+<div class="math">Native CPU: one 64-bit add ≈ 1 cycle ≈ 0.3 nanoseconds per core.
+
+TFHE (current methods, at hardware limits on a ~96-core server):
+  ~10^8 operations per PBS, ~5×10^12 operations/second peak
+  → ~30,000–50,000 PBS per second, ~20–30 µs per PBS amortized
+  64-bit add ≈ ~100 PBS  →  ~2–3 ms amortized
+  Ratio vs native: ~10^6–10^7 ×</div>
+<p>These are rough estimates; real implementations are slower than peak. The point is the <b>order of magnitude</b>: even perfect engineering on current methods leaves FHE about a million times slower than native for bit-level general computation. <b>Engineering alone can't reach near-native. The work per bootstrapped bit must fall by orders of magnitude.</b></p>
+
+<h2>12.3 Where the waste is</h2>
+<ul>
+<li>A TFHE bootstrap uses polynomials of size <em>N</em> ≈ 2048 to carry <b>one</b> message of a few bits. Most of that capacity is spent on noise tolerance and the lookup table, not useful data.</li>
+<li>The ~100 MB bootstrapping key is read in full for every few bits refreshed.</li>
+<li>The <em>n</em> sequential steps each touch full-size polynomials.</li>
+<li>Packed schemes share the cost, but pay heavily for nonlinear operations and data movement between slots.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h1 id="c13"><div class="chapnum">Chapter 13</div>The Road to Near-Native FHE</h1>
+
+<h2>13.1 What theory says</h2>
+<ul>
+<li><b>Polylogarithmic overhead is possible in principle.</b> Gentry, Halevi, and Smart (2012) showed FHE can evaluate circuits with overhead only <b>polylogarithmic</b> in the security parameter λ (i.e., growing like a power of log λ) per gate, using packing and batched bootstrapping. Asymptotically, that's dramatically less than today's practice.</li>
+<li><b>Amortized bootstrapping for FHEW-style schemes</b> (Micciancio and Sorrell, 2018, and follow-ups): bootstrapping many ciphertexts together at a cost per bit that is <b>polylogarithmic</b>, instead of the large per-ciphertext cost of TFHE. The constants in these constructions are currently impractical.</li>
+<li><b>Caveat:</b> "polylog(λ)" is not constant. With λ = 128, a polylog factor could still be hundreds or thousands. Whether any approach can reach <em>constant</em> overhead (truly near-native) is an open question.</li>
+</ul>
+<p class="small">(Paper attributions in this chapter are from memory; verify against the papers before citing.)</p>
+
+<h2>13.2 The gap as a research target</h2>
+<div class="math">Today (practice):   ~10^8 operations to refresh ~2–4 bits
+Theory (asymptotic): polylog(λ) overhead per bit
+Gap: several orders of magnitude, with no known lower bound in between.</div>
+<p>No one has proven that bootstrapping must cost what it costs today. That's the opening.</p>
+
+<h2>13.3 Directions that attack the per-bit cost</h2>
+<ol>
+<li><b>Practical amortized bootstrapping for exact, bit-level computation</b>: refresh many small exact values at once, at a per-bit cost far below a TFHE PBS, while still allowing arbitrary lookup tables.</li>
+<li><b>Functional bootstrapping of packed ciphertexts</b>: lookup tables applied to all slots at once, without the high polynomial degree cost.</li>
+<li><b>Cheaper decryption circuits</b>: anything that makes the "mod and round" step shallower makes every bootstrap cheaper. Includes better modulus switching, sparse secrets, and new encodings.</li>
+<li><b>Restructuring for the hardware</b>: algorithms that read keys once and reuse them many times (turning memory-bound work into compute-bound work), keys regenerated from seeds on the fly, keeping keys in cache. Large-cache server CPUs (some with &gt;1 GB of L3) can hold entire bootstrapping keys on-chip.</li>
+<li><b>Fewer bootstraps per useful operation</b>: wider lookup tables, multiple outputs per bootstrap, encodings that let a 64-bit operation need far fewer than ~100 bootstraps.</li>
+</ol>
+
+<h2>13.4 How we'll measure progress</h2>
+<p>The fair yardstick: <b>amortized time per exactly-bootstrapped bit</b> (and per real operation, like a 64-bit add or multiply), at equal security (λ = 128), equal failure probability (e.g., 2<sup>−128</sup>), on the same CPU. Compare against the latest TFHE-rs. Milestones: 10× fewer operations per bit, then 100×, then 1000×, while keeping the north star: near-native.</p>
+
+<!-- ============================================================ -->
+<h1 id="c14"><div class="chapnum">Chapter 14</div>Symbol and Term Reference</h1>
+
+<h2>Symbols</h2>
+<table>
+<tr><th>Symbol</th><th>Read as</th><th>Meaning</th></tr>
+<tr><td>ℤ</td><td>"Z", the integers</td><td>All whole numbers …, −1, 0, 1, …</td></tr>
+<tr><td>ℤ<sub>q</sub></td><td>"Z mod q"</td><td>{0, …, <em>q</em> − 1} with arithmetic mod <em>q</em> (wrap-around)</td></tr>
+<tr><td>ℤ<sub>q</sub><sup>n</sup></td><td>"Z mod q to the n"</td><td>Vectors of length <em>n</em> with entries in ℤ<sub>q</sub></td></tr>
+<tr><td><em>x</em> mod <em>q</em></td><td>"x mod q"</td><td>Remainder of <em>x</em> divided by <em>q</em>, in {0, …, <em>q</em> − 1}</td></tr>
+<tr><td><em>a</em> ≡ <em>b</em> (mod <em>q</em>)</td><td>"a is congruent to b mod q"</td><td><em>a</em> and <em>b</em> have the same remainder mod <em>q</em></td></tr>
+<tr><td>∈</td><td>"is in"</td><td>Membership: <em>x</em> ∈ ℤ means <em>x</em> is an integer</td></tr>
+<tr><td>←</td><td>"gets / is drawn from"</td><td>Assignment, or random sampling</td></tr>
+<tr><td>⟨<b>a</b>, <b>s</b>⟩</td><td>"inner product of a and s"</td><td>Σ <em>a</em><sub><em>i</em></sub> · <em>s</em><sub><em>i</em></sub></td></tr>
+<tr><td>Σ</td><td>"sum"</td><td>Add up a series of terms (a loop with +=)</td></tr>
+<tr><td>·, ×</td><td>"times"</td><td>Multiplication</td></tr>
+<tr><td>⊙</td><td>"pointwise times"</td><td>Multiply arrays entry by entry</td></tr>
+<tr><td>⌊<em>x</em>⌋, ⌈<em>x</em>⌉, ⌊<em>x</em>⌉</td><td>floor, ceiling, round</td><td>Round down, up, to nearest</td></tr>
+<tr><td>|<em>x</em>|</td><td>"absolute value of x"</td><td>Distance from zero (centered, for mod <em>q</em> values)</td></tr>
+<tr><td>≪</td><td>"much less than"</td><td>Smaller by a large factor</td></tr>
+<tr><td>≈</td><td>"approximately"</td><td>Close in value</td></tr>
+<tr><td><em>x</em><sup><em>k</em></sup></td><td>"x to the k"</td><td>Power; for <em>X</em><sup><em>k</em></sup> in polynomials, "position <em>k</em>"</td></tr>
+<tr><td><em>a</em><sub><em>i</em></sub></td><td>"a sub i"</td><td>The <em>i</em>-th entry of <b>a</b> (a label)</td></tr>
+<tr><td>log</td><td>"log base 2"</td><td>Number of halvings: log 1024 = 10</td></tr>
+<tr><td>O(<em>f</em>)</td><td>"big-O of f"</td><td>Grows at most proportionally to <em>f</em></td></tr>
+<tr><td>polylog(λ)</td><td>"polylog of lambda"</td><td>(log λ)<sup>c</sup> for some constant <em>c</em></td></tr>
+<tr><td>ℤ<sub>q</sub>[<em>X</em>]/(<em>X</em><sup>N</sup>+1), <em>R</em><sub><em>q</em></sub></td><td>"the polynomial ring mod X to the N plus 1"</td><td>Polynomials of degree &lt; <em>N</em>, coefficients mod <em>q</em>, with <em>X</em><sup><em>N</em></sup> = −1</td></tr>
+<tr><td>Δ</td><td>delta</td><td>Scaling factor <em>q</em>/<em>t</em></td></tr>
+<tr><td>φ</td><td>phi</td><td>The phase <em>b</em> − ⟨<b>a</b>, <b>s</b>⟩ = Δ<em>m</em> + <em>e</em></td></tr>
+<tr><td>σ</td><td>sigma</td><td>Noise standard deviation</td></tr>
+<tr><td>λ</td><td>lambda</td><td>Security parameter (bits of security)</td></tr>
+<tr><td><em>n</em>, <em>N</em>, <em>q</em>, <em>t</em>, <em>B</em>, ℓ, <em>k</em>, <em>L</em></td><td></td><td>LWE dimension, ring degree, ciphertext modulus, plaintext modulus, gadget base, number of digits, GLWE polynomial count, number of RNS primes</td></tr>
+</table>
+
+<h2>Terms</h2>
+<table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Plaintext / ciphertext</td><td>Unencrypted / encrypted value</td></tr>
+<tr><td>Noise (error)</td><td>Small random value added during encryption; grows with each operation</td></tr>
+<tr><td>Noise budget</td><td>Remaining room before noise exceeds Δ/2 and decryption fails</td></tr>
+<tr><td>LWE / Ring-LWE / GLWE</td><td>The hard problems (and ciphertext formats) based on noisy linear equations over integers / polynomials / vectors of polynomials</td></tr>
+<tr><td>GSW / GGSW</td><td>Gadget-style encryption of a small value, enabling low-noise multiplication (external product)</td></tr>
+<tr><td>Gadget decomposition</td><td>Splitting a number into small base-<em>B</em> digits to keep noise growth small</td></tr>
+<tr><td>Key switching</td><td>Converting a ciphertext from one secret key to another, using an evaluation key</td></tr>
+<tr><td>Relinearization</td><td>Key switching after multiplication to shrink the ciphertext back to normal size</td></tr>
+<tr><td>Modulus switching / rescaling</td><td>Scaling a ciphertext to a smaller modulus</td></tr>
+<tr><td>Multiplicative depth</td><td>Longest chain of sequential multiplications in a circuit</td></tr>
+<tr><td>Leveled FHE</td><td>FHE without bootstrapping, supporting only a fixed depth</td></tr>
+<tr><td>Bootstrapping</td><td>Evaluating decryption homomorphically to refresh noise</td></tr>
+<tr><td>PBS</td><td>Programmable bootstrapping (TFHE): refresh plus arbitrary lookup table</td></tr>
+<tr><td>Blind rotation</td><td>Rotating a test polynomial by an encrypted amount, via <em>n</em> CMux steps</td></tr>
+<tr><td>CMux</td><td>Encrypted if-then-else selecting between two ciphertexts by an encrypted bit</td></tr>
+<tr><td>Test vector / LUT polynomial</td><td>Polynomial whose coefficients encode a lookup table for PBS</td></tr>
+<tr><td>Sample extraction</td><td>Reading one coefficient of a GLWE ciphertext as an LWE ciphertext</td></tr>
+<tr><td>Slots / packing / SIMD</td><td>Many values encoded in one ciphertext, operated on in parallel</td></tr>
+<tr><td>Rotation</td><td>Cyclic shift of slots (requires key switching)</td></tr>
+<tr><td>NTT / FFT</td><td>Fast transform for O(<em>N</em> log <em>N</em>) polynomial multiplication</td></tr>
+<tr><td>RNS / CRT</td><td>Representing a huge modulus as a product of word-sized primes, computing on residues</td></tr>
+<tr><td>Circular security</td><td>Assumption that encrypting the secret key under itself is safe</td></tr>
+<tr><td>Data-oblivious</td><td>A computation whose sequence of operations doesn't depend on secret data</td></tr>
+<tr><td>Amortized bootstrapping</td><td>Bootstrapping many values together so the cost per value is low</td></tr>
+</table>
+
+</body>
+</html>
