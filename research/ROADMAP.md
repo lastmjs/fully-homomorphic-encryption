@@ -1,0 +1,18 @@
+# Roadmap toward near-native general FHE (updated 2026-12-14)
+
+## Measured position (this machine, 1 core, vs plain Node.js)
+| Program feature | Today | Gap to ≤ 10× | Door |
+|---|---|---|---|
+| Sums and dot products with plaintext weights | 5–8× | **done** | — |
+| Encrypted · encrypted dot products (lazy relin, tuned) | 2× streaming, 5–12× total | **done / close** | — |
+| Elementwise encrypted × encrypted (relin) | ≈ 42× (tuned) | ≈ 4× | engineering + compiler (lazy relin) |
+| Deep multiplicative chains | + refresh ≈ 10³–10⁴ | 10²–10³ | **2** (cheap refresh) or **1** (noise-free ×) |
+| Data-dependent branches and comparisons | ≈ 10⁴–10⁶ | 10³–10⁵ | **2** (cheap selector conversion / LUT) |
+| Random memory access (heap) | ≈ 10⁵ at 2^20 | 10⁴ | **3** (sublinear oblivious access) |
+
+## Ranked next steps
+1. **Engineering track (reachable):** a purpose-built BGV runtime from the measured kernels (lazy relinearization, 31-bit RNS, hoisting) plus a compiler that schedules relinearization and vectorizes loops. Target: arithmetic workloads at ≤ 10–20× vs Node.
+2. **Door 2 research:** a refresh or selector conversion ≥ 100× cheaper than today's CKKS bootstrapping (12 s per 4096 slots measured). Candidates: batched LWE refresh with small q (note 02), StC-first and small-ℓ variants (measured 2×), and new ideas.
+3. **Door 1 research (noise-free ×):** equivalent to a self-bilinear map or a Verheul isomorphism at composite order (notes 03, 16, 19). Open even under iO. 19 candidate families checked; none survives.
+4. **Door 3 research:** sublinear oblivious access. The fixed-T HPN candidate is broken (door3/01); random-subset permuted puzzles are open. Interactive ORAM is no better than a scan at 2^20.
+5. **Milestone design:** client-aided refresh (≈ 10³× cheaper, needs an online key holder) can serve as an interim "real-time" product.
