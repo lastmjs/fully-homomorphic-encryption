@@ -141,3 +141,11 @@ Cost: 30 ms per ciphertext at L = 3 and 67 ms at L = 6, against about 1 µs for 
 - Sweeping α ∈ {2, 3, 4, 5, 7} changes nothing measurable: relin stays at about 4 ms. The rest of the relin time is accumulator memory traffic and conversions, spread thin.
 - Constant `add_plain` now skips its transforms (`add_const`): 4.4 → 4.1 µs per element in the comparison example.
 - **Conclusion:** leveled logic costs about 4·10³× native. That is a structural cost of RLWE products, not a micro-optimization gap. Door 2 remains the lever for logic.
+
+## Merged mod-down, centered conversion, threads (2026-12-14)
+- **Merged mod-down.** After a product, `relin_sw` divides the key-switch output (plus P·c) by P·q_last in a single basis conversion. Before, it ran `mod_down_p` and then a separate `mod_switch`. This removes the switch's 2(l−1)+2 NTTs.
+  - Measured (one core): relin plus switch costs what relin alone did (L=3: 2.0 ms against 2.1 + 0.4; L=5: 3.4 against 3.3 + 0.8; L=8: 6.5 against 6.3 + 1.3). That is **15–20% off each product**.
+- **Negative result first: the uncentered conversion breaks at depth.** The conversion gives r̃ in [0, (α+1)·D), and the rounding term t·r̃/D then carries a bias up to t·(α+1). A later centered switch divides that bias away, but when this division is the last one, it stays. Fresh-ciphertext noise looked identical, yet a degree-18 polynomial failed deterministically.
+  - **Fix:** v = round(Σ r_d/d) in f64 per coefficient, as in HPS exact conversion, subtracted as v·D before the forward NTT. It costs one scalar MAC per limb, and noise matches the separate path exactly (log2 |phase| 23.0 against 23.0).
+- **Threads** (`FHE_THREADS`, rayon, default 1): limbs in parallel in key switching, conversion, dot tensors and scalar combinations. Relin at L=5 takes 3.4 ms on 1 thread and 1.8 ms on 4. Whole programs gain little (24-bit compare: 12.9 µs per element on 1 thread, 10.9 on 4), because each op is only a few limbs and about 1 ms. Parallelism has to come **across** independent ops and blocks instead: async native calls, or batched entry points.
+- **Where a compare's time goes** (per 16384-element block, L=5): 15 dots 82 ms, 120 scalar combinations 59 ms (now fewer: a lone-1 table row is the indicator itself), input deserialization 47 ms, 11 products 42 ms.

@@ -21,6 +21,7 @@ tbig2 = []
 tfhe-ntt = { path = "../../external/tfhe-rs/tfhe-ntt" }
 getrandom = "0.2"
 libc = "0.2"
+rayon = "1.12"
 
 [profile.release]
 codegen-units = 1

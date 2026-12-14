@@ -229,7 +229,8 @@ class LServer {
   // sum_p [x = p] * (sum_q vals[p][q] [y = q]) for block i: one lazy-relin dot
   #dotTable(xo, yo, i, ka, kb, vals, rowSwitch) { const c = this.ctx, xs = [], gs = [];
     for (let p = 0; p < ka; p++) { const row = vals.subarray(p * kb, (p + 1) * kb); if (!row.some((v) => v !== 0)) continue;
-      xs.push(xo[p][i]); gs.push(n.lLinComb(c, yo.map((q) => q[i]), row, 0, rowSwitch)); }
+      const nz = []; for (let q = 0; q < kb; q++) if (row[q] !== 0) nz.push(q);
+      xs.push(xo[p][i]); gs.push(nz.length === 1 && row[nz[0]] === 1 ? yo[nz[0]][i] : n.lLinComb(c, yo.map((q) => q[i]), row, 0, rowSwitch)); } // a lone 1 is the indicator itself
     if (!xs.length) return n.lModSwitch(c, n.lMulScalar(c, xo[0][i], 0)); // f == 0 everywhere (same level as a product)
     return n.lDot(c, xs, gs, this.evk); }
   #const(v) { if (!this.full.has(v)) this.full.set(v, new Int32Array(S).fill(v)); return this.full.get(v); }
