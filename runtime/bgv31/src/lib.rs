@@ -60,6 +60,7 @@ pub struct Ctx {
     spow: Vec<Vec<Vec<u32>>>,
     shared: Vec<Vec<Vec<u32>>>, // SK independent secrets for the shared-mask format, NTT form
     sk_coeffs: Vec<Vec<i8>>,    // secret and shared-mask secrets in coefficient form (for export_key)
+    pub key_id: u64,            // random, not derived from the secret; stored with the key
  // s^k for k = 0..=12, NTT form per limb (spow[1] = s)
     rng: Rng,
 }
@@ -69,31 +70,35 @@ pub struct Ctx {
 pub struct PVec { pub len: usize, pub blocks: Vec<Vec<Vec<u32>>> }
 pub struct EVec { pub len: usize, pub cts: Vec<Vec<Vec<Vec<u32>>>>,
     /// For fresh ordinary encryptions only: the 32-byte ChaCha20 seed each block's mask c1 was expanded from.
-    pub seeds: Option<Vec<[u8; 32]>> }
+    pub seeds: Option<Vec<[u8; 32]>>,
+    /// Random id of the key this vector is encrypted under (0 inside pure-Rust ops; set and checked at the C ABI).
+    pub key_id: u64 }
 
 impl Ctx {
     /// Fresh random key.
     pub fn new() -> Ctx {
         let mut rng = Rng::new();
         let secrets: Vec<Vec<i8>> = (0..=SK).map(|_| (0..N).map(|_| rng.ternary() as i8).collect()).collect();
-        Self::from_secrets(secrets, rng)
+        let id = loop { let id = (rng.u32() as u64) << 32 | rng.u32() as u64; if id != 0 { break id } };
+        Self::from_secrets(secrets, rng, id)
     }
-    /// Key export: "BGK1", T, ELL, N (u32 LE), then (1 + SK) * N ternary coefficients as i8. KEEP SECRET.
+    /// Key export: "BGK2", T, ELL, N (u32 LE), key id (u64 LE), then (1 + SK) * N ternary coefficients as i8. KEEP SECRET.
     pub fn export_key(&self) -> Vec<u8> {
-        let mut o = Vec::with_capacity(16 + (1 + SK) * N); o.extend_from_slice(b"BGK1");
-        for v in [T, ELL as u32, N as u32] { o.extend_from_slice(&v.to_le_bytes()) }
+        let mut o = Vec::with_capacity(24 + (1 + SK) * N); o.extend_from_slice(b"BGK2");
+        for v in [T, ELL as u32, N as u32] { o.extend_from_slice(&v.to_le_bytes()) } o.extend_from_slice(&self.key_id.to_le_bytes());
         for sv in &self.sk_coeffs { o.extend(sv.iter().map(|&x| x as u8)) } o
     }
     /// Key import (validated: parameters must match this build; coefficients must be ternary).
     pub fn import_key(b: &[u8]) -> Option<Ctx> {
-        if b.len() != 16 + (1 + SK) * N || &b[0..4] != b"BGK1" { return None }
+        if b.len() != 24 + (1 + SK) * N || &b[0..4] != b"BGK2" { return None }
         let rd = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
         if rd(4) != T || rd(8) as usize != ELL || rd(12) as usize != N { return None }
-        let secrets: Vec<Vec<i8>> = b[16..].chunks(N).map(|c| c.iter().map(|&x| x as i8).collect()).collect();
+        let id = u64::from_le_bytes(b[16..24].try_into().unwrap()); if id == 0 { return None }
+        let secrets: Vec<Vec<i8>> = b[24..].chunks(N).map(|c| c.iter().map(|&x| x as i8).collect()).collect();
         if secrets.iter().flatten().any(|&x| !(-1..=1).contains(&x)) { return None }
-        Some(Self::from_secrets(secrets, Rng::new()))
+        Some(Self::from_secrets(secrets, Rng::new(), id))
     }
-    fn from_secrets(secrets: Vec<Vec<i8>>, rng: Rng) -> Ctx {
+    fn from_secrets(secrets: Vec<Vec<i8>>, rng: Rng, key_id: u64) -> Ctx {
         let step = 2 * N as u64; let mut qs = [0u32; ELL]; let mut p = ((1u64 << 31) / step) * step + 1; let mut k = 0;
         while k < ELL { p -= step; if is_prime(p) { qs[k] = p as u32; k += 1 } }
         assert!(qs.iter().all(|&q| q > (1 << 30)), "Garner fast path assumes 31-bit primes");
@@ -102,7 +107,7 @@ impl Ctx {
         let mut qinv_neg = [0u32; ELL]; let mut r_mod = [0u64; ELL]; let mut r2_mont = [0u64; ELL];
         for i in 0..ELL { let q = qs[i]; let mut x: u32 = 1; for _ in 0..5 { x = x.wrapping_mul(2u32.wrapping_sub(q.wrapping_mul(x))) } qinv_neg[i] = x.wrapping_neg(); r_mod[i] = (1u64 << 32) % q as u64; r2_mont[i] = ((1u128 << 64) % q as u128) as u64; }
         let sc: Vec<i64> = secrets[0].iter().map(|&x| x as i64).collect();
-        let mut c = Ctx { qs, plans, tplan, qinv_neg, r_mod, r2_mont, s: vec![], s2: vec![], spow: vec![], shared: vec![], rng, sk_coeffs: vec![] };
+        let mut c = Ctx { qs, plans, tplan, qinv_neg, r_mod, r2_mont, s: vec![], s2: vec![], spow: vec![], shared: vec![], rng, sk_coeffs: vec![], key_id };
         c.s = c.lift_ntt(&sc);
         c.s2 = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &c.s[l], &c.s[l]); o }).collect();
         let mut spow = vec![c.lift_ntt(&{ let mut one = vec![0i64; N]; one[0] = 1; one })];
@@ -161,7 +166,7 @@ impl Ctx {
     pub fn encrypt(&mut self, m: &[i64]) -> EVec {
         let blocks: Vec<&[i64]> = if m.is_empty() { vec![&[][..]] } else { m.chunks(N).collect() };
         let (cts, seeds): (Vec<_>, Vec<_>) = blocks.into_iter().map(|c| self.encrypt_block_seeded(c)).unzip();
-        EVec { len: m.len(), cts, seeds: Some(seeds) }
+        EVec { len: m.len(), cts, seeds: Some(seeds), key_id: self.key_id }
     }
     /// Shared-mask encryption: SK*N slots per block in SK+1 polynomials (part 0 = a, parts 1..=SK = b_i).
     /// Linear ops (add, sum) act part-wise exactly as for ordinary ciphertexts.
@@ -178,7 +183,7 @@ impl Ctx {
             }
             cts.push(parts);
         }
-        EVec { len: m.len(), cts, seeds: None }
+        EVec { len: m.len(), cts, seeds: None, key_id: self.key_id }
     }
     /// Dot product of two shared-mask vectors. Output (one block): parts [aa', d_1..d_SK, e_1..e_SK] where block i
     /// decrypts as d_i + e_i s_i + (aa') s_i^2; slots of all blocks sum to <x, y>. The aa' term is shared by all i.
@@ -211,7 +216,7 @@ impl Ctx {
                 out[1 + i].push(d.iter().map(|&z| (z * r % qq) as u32).collect()); out[1 + SK + i].push(e.iter().map(|&z| (z * r % qq) as u32).collect());
             }
         }
-        EVec { len: SK * N, cts: vec![out], seeds: None }
+        EVec { len: SK * N, cts: vec![out], seeds: None, key_id: 0 }
     }
     /// Decrypt a dot_shared result and sum all slots (centered mod t).
     pub fn decrypt_total_dot_shared(&self, v: &EVec) -> i64 {
@@ -221,7 +226,7 @@ impl Ctx {
             let sk = &self.shared[i];
             let s2: Vec<Vec<u32>> = (0..ELL).map(|l| { let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &sk[l], &sk[l]); for z in o.iter_mut() { *z %= self.qs[l] } o }).collect();
             let tmp = Ctx { qs: self.qs, plans: self.plans.clone(), tplan: self.tplan.clone(), qinv_neg: self.qinv_neg, r_mod: self.r_mod, r2_mont: self.r2_mont,
-                s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone(), s2], shared: vec![], rng: Rng::new(), sk_coeffs: vec![] };
+                s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone(), s2], shared: vec![], rng: Rng::new(), sk_coeffs: vec![], key_id: self.key_id };
             tot += tmp.decrypt_block(&blk).iter().sum::<i64>();
         }
         let r = tot.rem_euclid(T as i64); if r > T as i64 / 2 { r - T as i64 } else { r }
@@ -236,7 +241,7 @@ impl Ctx {
     }
     fn decrypt_block_with(&self, ct: &Vec<Vec<Vec<u32>>>, sk: &Vec<Vec<u32>>) -> Vec<i64> {
         let tmp = Ctx { qs: self.qs, plans: self.plans.clone(), tplan: self.tplan.clone(), qinv_neg: self.qinv_neg, r_mod: self.r_mod, r2_mont: self.r2_mont,
-            s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone()], shared: vec![], rng: Rng::new(), sk_coeffs: vec![] };
+            s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone()], shared: vec![], rng: Rng::new(), sk_coeffs: vec![], key_id: self.key_id };
         tmp.decrypt_block(ct)
     }
     /// Decrypt one ciphertext to slot values.
@@ -292,7 +297,7 @@ impl Ctx {
                 match (a.get(p), b.get(p)) {
                     (Some(u), Some(v)) => u[l].iter().zip(&v[l]).map(|(&u, &v)| { let s = u + v; if s >= q { s - q } else { s } }).collect(),
                     (Some(u), None) => u[l].clone(), (None, Some(v)) => v[l].clone(), _ => unreachable!() } }).collect()).collect() }).collect();
-        EVec { len: x.len, cts, seeds: None }
+        EVec { len: x.len, cts, seeds: None, key_id: 0 }
     }
     /// Elementwise product of two degree-1 vectors -> degree-2 vector (no relinearization; key holder decrypts with s^2).
     pub fn mul(&self, x: &EVec, y: &EVec) -> Option<EVec> {
@@ -309,7 +314,7 @@ impl Ctx {
                 mul_row(a0, a1, b0, b1, o0, o1, o2, q, qn, r);
             }
             o }).collect();
-        Some(EVec { len: x.len, cts, seeds: None })
+        Some(EVec { len: x.len, cts, seeds: None, key_id: 0 })
     }
     /// Product of ciphertexts of any degrees (schoolbook tensor; degree adds). No relinearization:
     /// the key holder decrypts with powers of s. Correct while total noise < Q/2 (degree <= ~3 at ell = 3).
@@ -332,7 +337,7 @@ impl Ctx {
                         let f = mont(z * r, q, qn); dst[t] = (if f >= qq { f - qq } else { f }) as u32; } }
             }
             o }).collect();
-        EVec { len: x.len, cts, seeds: None }
+        EVec { len: x.len, cts, seeds: None, key_id: 0 }
     }
     /// Multiply by a plaintext vector (slotwise). Works for any degree.
     pub fn mul_plain(&self, x: &EVec, p: &[i64]) -> EVec {
@@ -341,7 +346,7 @@ impl Ctx {
             let pt = self.lift_ntt(&self.encode(&block));
             ct.iter().map(|part| (0..ELL).map(|l| { let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &part[l], &pt[l]); let q = self.qs[l]; for z in o.iter_mut() { *z %= q } o }).collect()).collect()
         }).collect();
-        EVec { len: x.len, cts, seeds: None }
+        EVec { len: x.len, cts, seeds: None, key_id: 0 }
     }
     /// Encode a plaintext vector once (NTT form per block and limb) for reuse across many plain ops.
     pub fn encode_plain(&self, p: &[i64]) -> PVec {
@@ -353,21 +358,21 @@ impl Ctx {
         if p.len != x.len || p.blocks.len() != x.cts.len() { return None }
         let cts = x.cts.iter().zip(&p.blocks).map(|(ct, pt)| ct.iter().map(|part| (0..ELL).map(|l| {
             let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &part[l], &pt[l]); o }).collect()).collect()).collect();
-        Some(EVec { len: x.len, cts, seeds: None })
+        Some(EVec { len: x.len, cts, seeds: None, key_id: 0 })
     }
     /// x + p for an encoded plaintext of the same length. Any degree (adds to part 0).
     pub fn add_plain_enc(&self, x: &EVec, p: &PVec) -> Option<EVec> {
         if p.len != x.len || p.blocks.len() != x.cts.len() { return None }
         let cts = x.cts.iter().zip(&p.blocks).map(|(ct, pt)| { let mut c = ct.clone();
             for l in 0..ELL { let q = self.qs[l]; for (z, &v) in c[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } c }).collect();
-        Some(EVec { len: x.len, cts, seeds: None })
+        Some(EVec { len: x.len, cts, seeds: None, key_id: 0 })
     }
     /// Multiply every slot by a constant c (the constant polynomial c: scale all coefficients). Any degree.
     pub fn mul_scalar(&self, x: &EVec, c: i64) -> EVec {
         let c = Self::reduce_t(c);
         let cts = x.cts.iter().map(|ct| ct.iter().map(|part| (0..ELL).map(|l| { let q = self.qs[l] as u64; let cm = c.rem_euclid(q as i64) as u64; let sh = (cm << 32) / q; // Shoup
             part[l].iter().map(|&z| { let z = z as u64; let r = z * cm - ((z * sh) >> 32) * q; (if r >= q { r - q } else { r }) as u32 }).collect::<Vec<u32>>() }).collect()).collect()).collect();
-        EVec { len: x.len, cts, seeds: None }
+        EVec { len: x.len, cts, seeds: None, key_id: 0 }
     }
     /// Fused a*x + b with scalar a, b: one pass, Shoup multiply; b added to c0 only.
     pub fn affine_scalar(&self, x: &EVec, a: i64, b: i64) -> EVec {
@@ -382,7 +387,7 @@ impl Ctx {
             o }).collect()).collect();
           if let Some(pt) = pc { for l in 0..ELL { let q = self.qs[l]; for (z, &v) in out[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } }
           out }).collect();
-        EVec { len: x.len, cts, seeds: None }
+        EVec { len: x.len, cts, seeds: None, key_id: 0 }
     }
     /// Add a constant c to every slot (NTT of the constant polynomial c is c in every position).
     pub fn add_scalar(&self, x: &EVec, c: i64) -> EVec {
@@ -391,7 +396,7 @@ impl Ctx {
             for l in 0..ELL { let q = self.qs[l];
                 match &pc { None => { let cm = c.rem_euclid(q as i64) as u32; for z in ct[0][l].iter_mut() { let s = *z + cm; *z = if s >= q { s - q } else { s } } }
                             Some(pt) => for (z, &v) in ct[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } } ct }).collect();
-        EVec { len: x.len, cts, seeds: None }
+        EVec { len: x.len, cts, seeds: None, key_id: 0 }
     }
     /// Add a plaintext vector (slotwise) to c0.
     pub fn add_plain(&self, x: &EVec, p: &[i64]) -> EVec {
@@ -400,7 +405,7 @@ impl Ctx {
             let pt = self.lift_ntt(&self.encode(&block));
             let mut c = ct.clone(); for l in 0..ELL { let q = self.qs[l]; for (z, &v) in c[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } c
         }).collect();
-        EVec { len: x.len, cts, seeds: None }
+        EVec { len: x.len, cts, seeds: None, key_id: 0 }
     }
     /// Sum of all elements, as one ciphertext whose *slots* sum to the answer (client finishes with decrypt_total).
     pub fn sum(&self, x: &EVec) -> EVec {
@@ -415,7 +420,7 @@ impl Ctx {
         let ct = acc.into_iter().map(|part| part.into_iter().enumerate().map(|(l, v)| { let (q, qn) = (self.qs[l], self.qinv_neg[l]); let qq = q as u64; let r2 = self.r2_mont[l] % qq;
             let red = |z: u64| { let m = mont(z, q, qn); if m >= qq { m - qq } else { m } };
             v.into_iter().map(|z| red(red(z) * r2) as u32).collect() }).collect()).collect();
-        EVec { len: N, cts: vec![ct], seeds: None }
+        EVec { len: N, cts: vec![ct], seeds: None, key_id: 0 }
     }
     /// <x, y>: fused Karatsuba tensor, Montgomery products, lazy u64 accumulators. Returns one degree-2
     /// ciphertext whose slots sum to the dot product (no relinearization; client decrypts with s^2).
@@ -450,7 +455,7 @@ impl Ctx {
             }
             out[0].push(o0); out[1].push(o1); out[2].push(o2);
         }
-        EVec { len: N, cts: vec![out], seeds: None }
+        EVec { len: N, cts: vec![out], seeds: None, key_id: 0 }
     }
 }
 
@@ -551,14 +556,14 @@ mod dot_simd {
 }
 
 // ---------------- serialization ----------------
-// Format (little-endian): magic "BGV1", T u32, ELL u32, N u32, len u64, nblocks u64,
+// Format (little-endian): magic "BGV2", T u32, ELL u32, N u32, len u64, nblocks u64, key id u64,
 // then per block: nparts u32, then nparts * ELL * N u32 coefficients (NTT form).
-const MAGIC: &[u8; 4] = b"BGV1";
+const MAGIC: &[u8; 4] = b"BGV2";
 impl EVec {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut o = Vec::with_capacity(32 + self.cts.iter().map(|c| 4 + c.len() * ELL * N * 4).sum::<usize>());
         o.extend_from_slice(MAGIC); for v in [T, ELL as u32, N as u32] { o.extend_from_slice(&v.to_le_bytes()) }
-        o.extend_from_slice(&(self.len as u64).to_le_bytes()); o.extend_from_slice(&(self.cts.len() as u64).to_le_bytes());
+        o.extend_from_slice(&(self.len as u64).to_le_bytes()); o.extend_from_slice(&(self.cts.len() as u64).to_le_bytes()); o.extend_from_slice(&self.key_id.to_le_bytes());
         for ct in &self.cts { o.extend_from_slice(&(ct.len() as u32).to_le_bytes());
             for part in ct { for limb in part { for &z in limb { o.extend_from_slice(&z.to_le_bytes()) } } } }
         o
@@ -567,8 +572,8 @@ impl EVec {
     pub fn to_bytes_seeded(&self) -> Option<Vec<u8>> {
         let seeds = self.seeds.as_ref()?;
         let mut o = Vec::with_capacity(32 + self.cts.len() * (32 + ELL * N * 4));
-        o.extend_from_slice(b"BGS1"); for v in [T, ELL as u32, N as u32] { o.extend_from_slice(&v.to_le_bytes()) }
-        o.extend_from_slice(&(self.len as u64).to_le_bytes()); o.extend_from_slice(&(self.cts.len() as u64).to_le_bytes());
+        o.extend_from_slice(b"BGS2"); for v in [T, ELL as u32, N as u32] { o.extend_from_slice(&v.to_le_bytes()) }
+        o.extend_from_slice(&(self.len as u64).to_le_bytes()); o.extend_from_slice(&(self.cts.len() as u64).to_le_bytes()); o.extend_from_slice(&self.key_id.to_le_bytes());
         for (ct, sd) in self.cts.iter().zip(seeds) { o.extend_from_slice(sd); for limb in &ct[0] { for &z in limb { o.extend_from_slice(&z.to_le_bytes()) } } }
         Some(o)
     }
@@ -576,9 +581,9 @@ impl EVec {
     pub fn from_bytes_seeded(b: &[u8], ctx: &Ctx) -> Option<EVec> {
         let rd4 = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
         let rd8 = |i: usize| -> Option<u64> { Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?)) };
-        if b.get(0..4)? != b"BGS1" || rd4(4)? != T || rd4(8)? as usize != ELL || rd4(12)? as usize != N { return None }
-        let len = rd8(16)? as usize; let nb = rd8(24)? as usize; let mut pos = 32;
-        if nb == 0 || nb > (1 << 20) || len > nb * N || b.len() != 32 + nb * (32 + ELL * N * 4) { return None }
+        if b.get(0..4)? != b"BGS2" || rd4(4)? != T || rd4(8)? as usize != ELL || rd4(12)? as usize != N { return None }
+        let len = rd8(16)? as usize; let nb = rd8(24)? as usize; let key_id = rd8(32)?; let mut pos = 40;
+        if nb == 0 || nb > (1 << 20) || len > nb * N || b.len() != 40 + nb * (32 + ELL * N * 4) { return None }
         let mut cts = Vec::with_capacity(nb); let mut seeds = Vec::with_capacity(nb);
         for _ in 0..nb {
             let seed: [u8; 32] = b.get(pos..pos + 32)?.try_into().ok()?; pos += 32;
@@ -589,14 +594,14 @@ impl EVec {
             cts.push(vec![c0, ctx.expand_mask(&seed)]); seeds.push(seed);
         }
         if pos != b.len() { return None }
-        Some(EVec { len, cts, seeds: Some(seeds) })
+        Some(EVec { len, cts, seeds: Some(seeds), key_id })
     }
     pub fn from_bytes(b: &[u8], qs: &[u32; ELL]) -> Option<EVec> {
         let rd4 = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
         let rd8 = |i: usize| -> Option<u64> { Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?)) };
         if b.get(0..4)? != MAGIC || rd4(4)? != T || rd4(8)? as usize != ELL || rd4(12)? as usize != N { return None }
-        let len = rd8(16)? as usize; let nb = rd8(24)? as usize; let mut pos = 32;
-        if nb == 0 || nb > (1 << 20) || len > nb * N * SK || b.len() < 32 + nb * (4 + 2 * ELL * N * 4) { return None }
+        let len = rd8(16)? as usize; let nb = rd8(24)? as usize; let key_id = rd8(32)?; let mut pos = 40;
+        if nb == 0 || nb > (1 << 20) || len > nb * N * SK || b.len() < 40 + nb * (4 + 2 * ELL * N * 4) { return None }
         let mut cts = Vec::with_capacity(nb);
         for _ in 0..nb {
             let np = rd4(pos)? as usize; pos += 4; if np < 2 || np > Ctx::MAX_PARTS { return None }
@@ -609,7 +614,7 @@ impl EVec {
             cts.push(ct);
         }
         if pos != b.len() { return None }
-        Some(EVec { len, cts, seeds: None })
+        Some(EVec { len, cts, seeds: None, key_id })
     }
 }
 
@@ -618,10 +623,15 @@ impl EVec {
 unsafe fn sl<'a, X>(p: *const X, len: usize) -> &'a [X] { if p.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(p, len) } }
 fn guard<R>(fail: R, f: impl FnOnce() -> R) -> R { std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fail) }
 fn boxed(v: Option<EVec>) -> *mut EVec { match v { Some(v) => Box::into_raw(Box::new(v)), None => std::ptr::null_mut() } }
+/// Results of server-side ops are under the same key as their (first) operand.
+fn with_id(id: u64, v: Option<EVec>) -> *mut EVec { boxed(v.map(|mut v| { v.key_id = id; v })) }
 fn parts(v: &EVec) -> usize { v.cts.iter().map(|c| c.len()).max().unwrap_or(0) }
 /// Two operands of an elementwise op must have the same length (padding stays zero) and block count.
-fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.cts.len() }
-#[no_mangle] pub extern "C" fn bgv_new() -> *mut Ctx { Box::into_raw(Box::new(Ctx::new())) }
+fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.cts.len() && x.key_id == y.key_id }
+#[no_mangle] pub extern "C" fn bgv_new() -> *mut Ctx { guard(std::ptr::null_mut(), || Box::into_raw(Box::new(Ctx::new()))) }
+/// Build parameters (for the planner's noise model): plaintext modulus and number of limbs.
+#[no_mangle] pub extern "C" fn bgv_param_t() -> u32 { T }
+#[no_mangle] pub extern "C" fn bgv_param_ell() -> u32 { ELL as u32 }
 /// Import a key exported by bgv_export_key; null if invalid or for different parameters.
 #[no_mangle] pub unsafe extern "C" fn bgv_new_from_key(p: *const u8, len: usize) -> *mut Ctx {
     let b = sl(p, len); guard(std::ptr::null_mut(), || match Ctx::import_key(b) { Some(c) => Box::into_raw(Box::new(c)), None => std::ptr::null_mut() }) }
@@ -637,33 +647,33 @@ fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.c
 #[no_mangle] pub unsafe extern "C" fn bgv_bytes(v: *const EVec) -> usize { if v.is_null() { 0 } else { (*v).cts.iter().map(|ct| ct.len() * ELL * N * 4).sum() } }
 #[no_mangle] pub unsafe extern "C" fn bgv_nblocks(v: *const EVec) -> usize { if v.is_null() { 0 } else { (*v).cts.len() } }
 #[no_mangle] pub unsafe extern "C" fn bgv_add(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
-    if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).add(&*x, &*y)))) }
-#[no_mangle] pub unsafe extern "C" fn bgv_sum(c: *const Ctx, x: *const EVec) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).sum(&*x)))) }
+    if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || with_id((*x).key_id, Some((*c).add(&*x, &*y)))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_sum(c: *const Ctx, x: *const EVec) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || with_id((*x).key_id, Some((*c).sum(&*x)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_dot(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
     if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) { return std::ptr::null_mut() }
     if (*x).cts.iter().chain(&(*y).cts).any(|ct| ct.len() != 2) { return std::ptr::null_mut() } // fused kernel is degree-1 x degree-1 only
-    guard(std::ptr::null_mut(), || boxed(Some((*c).dot(&*x, &*y)))) }
+    guard(std::ptr::null_mut(), || with_id((*x).key_id, Some((*c).dot(&*x, &*y)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_mul(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
-    if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed((*c).mul(&*x, &*y))) }
+    if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || with_id((*x).key_id, (*c).mul(&*x, &*y))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_mul_plain(c: *const Ctx, x: *const EVec, p: *const i32, len: usize) -> *mut EVec {
-    if c.is_null() || x.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).mul_plain(&*x, &p)))) }
+    if c.is_null() || x.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect(); guard(std::ptr::null_mut(), || with_id((*x).key_id, Some((*c).mul_plain(&*x, &p)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_add_plain(c: *const Ctx, x: *const EVec, p: *const i32, len: usize) -> *mut EVec {
-    if c.is_null() || x.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).add_plain(&*x, &p)))) }
+    if c.is_null() || x.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect(); guard(std::ptr::null_mut(), || with_id((*x).key_id, Some((*c).add_plain(&*x, &p)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_encode_plain(c: *const Ctx, p: *const i32, len: usize) -> *mut PVec {
     if c.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect();
     guard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).encode_plain(&p)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_free_plain(p: *mut PVec) { if !p.is_null() { drop(Box::from_raw(p)) } }
 #[no_mangle] pub unsafe extern "C" fn bgv_plain_bytes(p: *const PVec) -> usize { if p.is_null() { 0 } else { (*p).blocks.len() * ELL * N * 4 } }
 #[no_mangle] pub unsafe extern "C" fn bgv_mul_plain_enc(c: *const Ctx, x: *const EVec, p: *const PVec) -> *mut EVec {
-    if c.is_null() || x.is_null() || p.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed((*c).mul_plain_enc(&*x, &*p))) }
+    if c.is_null() || x.is_null() || p.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || with_id((*x).key_id, (*c).mul_plain_enc(&*x, &*p))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_add_plain_enc(c: *const Ctx, x: *const EVec, p: *const PVec) -> *mut EVec {
-    if c.is_null() || x.is_null() || p.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed((*c).add_plain_enc(&*x, &*p))) }
-#[no_mangle] pub unsafe extern "C" fn bgv_mul_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).mul_scalar(&*x, k)))) }
-#[no_mangle] pub unsafe extern "C" fn bgv_add_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).add_scalar(&*x, k)))) }
-#[no_mangle] pub unsafe extern "C" fn bgv_affine_scalar(c: *const Ctx, x: *const EVec, a: i64, b: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).affine_scalar(&*x, a, b)))) }
+    if c.is_null() || x.is_null() || p.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || with_id((*x).key_id, (*c).add_plain_enc(&*x, &*p))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_mul_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || with_id((*x).key_id, Some((*c).mul_scalar(&*x, k)))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_add_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || with_id((*x).key_id, Some((*c).add_scalar(&*x, k)))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_affine_scalar(c: *const Ctx, x: *const EVec, a: i64, b: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || with_id((*x).key_id, Some((*c).affine_scalar(&*x, a, b)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_mul_any(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
     if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) || parts(&*x) + parts(&*y) - 1 > Ctx::MAX_PARTS { return std::ptr::null_mut() }
-    guard(std::ptr::null_mut(), || boxed(Some((*c).mul_any(&*x, &*y)))) }
+    guard(std::ptr::null_mut(), || with_id((*x).key_id, Some((*c).mul_any(&*x, &*y)))) }
 /// Serialize: returns a heap buffer (free with bgv_free_bytes) and writes its length.
 #[no_mangle] pub unsafe extern "C" fn bgv_serialize(v: *const EVec, out_len: *mut usize) -> *mut u8 {
     if v.is_null() || out_len.is_null() { return std::ptr::null_mut() } let b = (*v).to_bytes().into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 }
@@ -679,12 +689,12 @@ fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.c
     if c.is_null() { return std::ptr::null_mut() } let b = sl(p, len); guard(std::ptr::null_mut(), || boxed(EVec::from_bytes(b, &(*c).qs))) }
 /// Decrypt into out[0..len) (values centered mod t).
 #[no_mangle] pub unsafe extern "C" fn bgv_decrypt(c: *const Ctx, v: *const EVec, out: *mut i32) -> bool {
-    if c.is_null() || v.is_null() || parts(&*v) > Ctx::MAX_PARTS { return false }
+    if c.is_null() || v.is_null() || parts(&*v) > Ctx::MAX_PARTS || (*v).key_id != (*c).key_id { return false }
     let Some(d) = guard(None, || Some((*c).decrypt(&*v))) else { return false };
     if d.is_empty() { return true } if out.is_null() { return false }
     let o = std::slice::from_raw_parts_mut(out, d.len()); for (a, b) in o.iter_mut().zip(d) { *a = b as i32 } true }
 #[no_mangle] pub unsafe extern "C" fn bgv_decrypt_total(c: *const Ctx, v: *const EVec, ok: *mut bool) -> i64 {
-    let good = !c.is_null() && !v.is_null() && parts(&*v) <= Ctx::MAX_PARTS;
+    let good = !c.is_null() && !v.is_null() && parts(&*v) <= Ctx::MAX_PARTS && (*v).key_id == (*c).key_id;
     let r = if good { guard(None, || Some((*c).decrypt_total(&*v))) } else { None };
     if !ok.is_null() { *ok = r.is_some() } r.unwrap_or(0) }
 
@@ -718,8 +728,16 @@ mod tests {
         let bytes = ex.to_bytes_seeded().unwrap(); let key = a.export_key();
         let b = Ctx::import_key(&key).unwrap(); assert_eq!(b.decrypt(&EVec::from_bytes_seeded(&bytes, &b).unwrap()), x);
         assert_eq!(b.decrypt_shared(&a.encrypt_shared(&x)), x);
-        let mut bad = key.clone(); bad[20] = 2; assert!(Ctx::import_key(&bad).is_none()); assert!(Ctx::import_key(&key[..100]).is_none());
+        let mut bad = key.clone(); bad[30] = 2; assert!(Ctx::import_key(&bad).is_none()); assert!(Ctx::import_key(&key[..100]).is_none());
         assert_ne!(Ctx::new().export_key(), key);
+        // ciphertexts under another key are refused (not silently decrypted to garbage)
+        unsafe { let other = Ctx::new(); let mut out = vec![0i32; 300];
+            let ea = bgv_encrypt(&mut a, x.iter().map(|&v| v as i32).collect::<Vec<_>>().as_ptr(), 300);
+            assert!(!bgv_decrypt(&other, ea, out.as_mut_ptr()));
+            let eo = bgv_encrypt(&other as *const Ctx as *mut Ctx, out.as_ptr(), 300);
+            assert!(bgv_add(&a, ea, eo).is_null());
+            let s = bgv_add(&a, ea, ea); assert!(bgv_decrypt(&b, s, out.as_mut_ptr())); assert_eq!(out[5], 2 * x[5] as i32);
+            bgv_free(ea); bgv_free(eo); bgv_free(s); }
     }
     #[test] fn encoded_plain() {
         let mut c = Ctx::new(); let n = N + 77; let x: Vec<i64> = (0..n as i64).map(|i| i % 300 - 150).collect(); let p: Vec<i64> = (0..n as i64).map(|i| (i * 7) % 90 - 45).collect();
@@ -767,7 +785,7 @@ mod tests {
         let dot: i64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
         assert_eq!(c.decrypt_total(&c.dot(&ex, &ey)), center(dot));
         let rt = EVec::from_bytes(&ex.to_bytes(), &c.qs).unwrap(); assert_eq!(c.decrypt(&rt), x);
-        let sb = ex.to_bytes_seeded().unwrap(); let nb = ex.cts.len(); assert_eq!(sb.len(), 32 + nb * (32 + ELL * N * 4)); assert_eq!(ex.to_bytes().len(), 32 + nb * (4 + 2 * ELL * N * 4));
+        let sb = ex.to_bytes_seeded().unwrap(); let nb = ex.cts.len(); assert_eq!(sb.len(), 40 + nb * (32 + ELL * N * 4)); assert_eq!(ex.to_bytes().len(), 40 + nb * (4 + 2 * ELL * N * 4));
         let rs = EVec::from_bytes_seeded(&sb, &c).unwrap(); assert_eq!(c.decrypt(&rs), x);
         let dsum = c.decrypt_total(&c.dot(&rs, &ey)); assert_eq!(dsum, center(x.iter().zip(&y).map(|(a, b)| a * b).sum()));
         assert!(c.add(&ex, &ey).to_bytes_seeded().is_none());

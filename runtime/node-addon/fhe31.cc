@@ -3,14 +3,15 @@
 // result; decryptTotal() finishes on the key holder's side (no relinearization or rotations needed).
 // NAPI_EXPERIMENTAL: lets the ciphertext finalizer be a "basic" finalizer (no JS calls) that Node runs
 // synchronously during GC, instead of deferring it to the event loop; otherwise a synchronous loop of
-// operations never frees native memory. Falls back to the deferred kind when unavailable.
+// operations never frees native memory. Consequence: the binary targets the Node release it was built with
+// (experimental Node-API version), so rebuild per Node version (build31.sh does).
 #define NAPI_EXPERIMENTAL
 #include <node_api.h>
 #include <cstdint>
 #include <cstddef>
 extern "C" {
 struct Ctx; struct EVec;
-Ctx* bgv_new(); Ctx* bgv_new_from_key(const uint8_t*, size_t); uint8_t* bgv_export_key(const Ctx*, size_t*); void bgv_free_ctx(Ctx*); EVec* bgv_encrypt(Ctx*, const int32_t*, size_t); void bgv_free(EVec*); size_t bgv_len(const EVec*); size_t bgv_bytes(const EVec*);
+Ctx* bgv_new(); uint32_t bgv_param_t(); uint32_t bgv_param_ell(); Ctx* bgv_new_from_key(const uint8_t*, size_t); uint8_t* bgv_export_key(const Ctx*, size_t*); void bgv_free_ctx(Ctx*); EVec* bgv_encrypt(Ctx*, const int32_t*, size_t); void bgv_free(EVec*); size_t bgv_len(const EVec*); size_t bgv_bytes(const EVec*); size_t bgv_nblocks(const EVec*);
 EVec* bgv_add(const Ctx*, const EVec*, const EVec*); EVec* bgv_sum(const Ctx*, const EVec*); EVec* bgv_dot(const Ctx*, const EVec*, const EVec*);
 EVec* bgv_mul(const Ctx*, const EVec*, const EVec*); EVec* bgv_mul_plain(const Ctx*, const EVec*, const int32_t*, size_t); EVec* bgv_add_plain(const Ctx*, const EVec*, const int32_t*, size_t);
 EVec* bgv_mul_scalar(const Ctx*, const EVec*, int64_t); EVec* bgv_add_scalar(const Ctx*, const EVec*, int64_t);
@@ -57,6 +58,20 @@ static napi_value ExportKey(napi_env env, napi_callback_info) {
     napi_value buf; void* d; napi_status st = napi_create_buffer_copy(env, n, p, &d, &buf);
     for (size_t i = 0; i < n; i++) reinterpret_cast<volatile uint8_t*>(p)[i] = 0; bgv_free_bytes(p, n);
     if (st != napi_ok) return err(env, "buffer"); return buf;
+}
+static napi_value Info(napi_env env, napi_callback_info info) {
+    napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "info(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "info expects an encrypted vector");
+    napi_value o, v; napi_create_object(env, &o);
+    napi_create_double(env, static_cast<double>(bgv_len(x)), &v); napi_set_named_property(env, o, "length", v);
+    napi_create_double(env, static_cast<double>(bgv_nblocks(x)), &v); napi_set_named_property(env, o, "blocks", v);
+    return o;
+}
+static napi_value Params(napi_env env, napi_callback_info) {
+    napi_value o, v; napi_create_object(env, &o);
+    napi_create_uint32(env, 16384, &v); napi_set_named_property(env, o, "slots", v);
+    napi_create_uint32(env, bgv_param_t(), &v); napi_set_named_property(env, o, "t", v);
+    napi_create_uint32(env, bgv_param_ell(), &v); napi_set_named_property(env, o, "ell", v);
+    return o;
 }
 static napi_value Encrypt(napi_env env, napi_callback_info info) {
     if (!G) return err(env, "call init first"); napi_value a[1];
@@ -124,12 +139,12 @@ static napi_value Decrypt(napi_env env, napi_callback_info info) {
     if (!G) return err(env, "call init first");
     size_t n = bgv_len(x); napi_value ab, out; void* data = nullptr;
     if (napi_create_arraybuffer(env, n * 4, &data, &ab) != napi_ok || napi_create_typedarray(env, napi_int32_array, n, ab, 0, &out) != napi_ok) return err(env, "allocation failed");
-    if (!bgv_decrypt(G, x, static_cast<int32_t*>(data))) return err(env, "cannot decrypt (degree too high or malformed)"); return out;
+    if (!bgv_decrypt(G, x, static_cast<int32_t*>(data))) return err(env, "cannot decrypt (encrypted under a different key, degree too high, or malformed)"); return out;
 }
 static napi_value DecryptTotal(napi_env env, napi_callback_info info) {
     napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "decryptTotal(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "decryptTotal expects an encrypted vector");
     if (!G) return err(env, "call init first");
-    bool ok = false; int64_t t = bgv_decrypt_total(G, x, &ok); if (!ok) return err(env, "cannot decrypt (degree too high or malformed)");
+    bool ok = false; int64_t t = bgv_decrypt_total(G, x, &ok); if (!ok) return err(env, "cannot decrypt (encrypted under a different key, degree too high, or malformed)");
     napi_value r; napi_create_int64(env, t, &r); return r;
 }
 static napi_value Module(napi_env env, napi_value exports) {
@@ -138,7 +153,7 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"dot", 0, Dot, 0, 0, 0, napi_default, 0}, {"sum", 0, Sum, 0, 0, 0, napi_default, 0}, {"decrypt", 0, Decrypt, 0, 0, 0, napi_default, 0},
         {"decryptTotal", 0, DecryptTotal, 0, 0, 0, napi_default, 0}, {"mul", 0, Mul, 0, 0, 0, napi_default, 0},
         {"mulPlain", 0, MulPlain, 0, 0, 0, napi_default, 0}, {"addPlain", 0, AddPlain, 0, 0, 0, napi_default, 0},
-        {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0}, {"mulAny", 0, MulAny, 0, 0, 0, napi_default, 0}, {"encodePlain", 0, EncodePlain, 0, 0, 0, napi_default, 0}, {"exportKey", 0, ExportKey, 0, 0, 0, napi_default, 0},
+        {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0}, {"mulAny", 0, MulAny, 0, 0, 0, napi_default, 0}, {"encodePlain", 0, EncodePlain, 0, 0, 0, napi_default, 0}, {"exportKey", 0, ExportKey, 0, 0, 0, napi_default, 0}, {"params", 0, Params, 0, 0, 0, napi_default, 0}, {"info", 0, Info, 0, 0, 0, napi_default, 0},
         {"serialize", 0, SerializeT<false>, 0, 0, 0, napi_default, 0}, {"deserialize", 0, DeserializeT<false>, 0, 0, 0, napi_default, 0},
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;

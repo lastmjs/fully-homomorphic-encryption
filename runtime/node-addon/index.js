@@ -18,14 +18,20 @@ class EncryptedArray {
   toBytes() { return this.fresh ? native.serializeSeeded(this.handle) : native.serialize(this.handle); }
   static fromBytes(buf, seeded) {
     init(); const h = seeded ? native.deserializeSeeded(buf) : native.deserialize(buf);
-    return new EncryptedArray(h, undefined, false);
+    return new EncryptedArray(h, native.info(h).length, false);
   }
+  /** { length, blocks } as recorded in the ciphertext. */
+  info() { return native.info(this.handle); }
 }
 /** A plaintext vector encoded once for reuse in mulPlain/addPlain (keyless; server-side). */
 class EncodedPlain { constructor(handle, length) { this.handle = handle; this.length = length; } }
 class EncryptedScalar { constructor(handle) { this.handle = handle; } toBytes() { return native.serialize(this.handle); } }
 
-const toInt32 = (v) => (v instanceof Int32Array ? v : Int32Array.from(v));
+const toInt32 = (v) => {
+  if (v instanceof Int32Array) return v;
+  if (Array.isArray(v) || ArrayBuffer.isView(v)) return Int32Array.from(v);
+  throw new TypeError('expected an array of integers or an EncodedPlain');
+};
 
 class Client {
   /** new Client() uses a fresh key (or this thread's existing one); new Client({ key }) loads an exported key
@@ -50,6 +56,8 @@ class Client {
 
 class Server {
   constructor() { init(); }
+  /** Build parameters { slots, t, ell } (for planning). */
+  params() { return native.params(); }
   add(a, b) { return new EncryptedArray(native.add(a.handle, b.handle), a.length); }
   mul(a, b) { return new EncryptedArray(native.mul(a.handle, b.handle), a.length); }
   scale(a, k) { return new EncryptedArray(native.mulScalar(a.handle, k), a.length); }
