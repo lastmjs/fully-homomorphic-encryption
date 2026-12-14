@@ -115,3 +115,19 @@ Route B (noise-free FHE from a self-bilinear map on an unknown-order group) is g
 In every known group, easy CDH comes from easy DL, which needs a known, smooth order. That is the opposite of a hidden order.
 
 This doesn't close Route B. It identifies it precisely: **Route B = an efficient self-bilinear map without auxiliary input on a hidden-order group with a hidden index-2 subgroup.** A breakthrough there would be a breakthrough in its own right.
+
+## 7. Route B′: known composite order suffices (2026-12-14)
+Instead of hidden order, use a cyclic G of **known** order N = q₁·q₂ with hidden factorization, BGN-style:
+- the exponent x ∈ Z_N ≅ Z_{q₁} × Z_{q₂};
+- **plaintext** = x mod q₂ ∈ {0, 1}; randomness = x mod q₁, uniform;
+- **Dec(c):** compare c^{q₁} with 1 and with g^{q₁};
+- **AND** = self-bilinear map e(gˣ, gʸ) = g^{xy}; **XOR** = x + y − 2xy (two maps and products); **NOT** = g · c⁻¹.
+
+**Generic security.** As in §1, a generic ring attacker over Z_N (N known) must produce a polynomial vanishing on a noticeable part of Z_{q₂} but not of Z_{q₁}. For straight-line programs of polynomial size, that needs a multiple of q₂ that is not a multiple of q₁, i.e., a nontrivial factor of N (or a multiple of q₂ − 1, which the safe-prime choice prevents). Cf. Aggarwal–Maurer (EUROCRYPT 2009): generic ring algorithms over Z_N vs factoring.
+
+**So Route B′ needs: a group of known composite order N with hard DL and an efficient self-bilinear map.** This is weaker than YYHK's unknown-order requirement. Cheon–Lee's objection (a self-bilinear map makes CDH easy) is harmless here, since we never need CDH to be hard.
+
+**Natural attempts:**
+- (a) composite-order pairing groups have e: G × G → G_T ≅ μ_N ⊂ F_{p^k}^*. The missing piece is an efficient isomorphism μ_N → G, i.e., pairing inversion or a DL-type map. Believed hard.
+- (b) Orlandi-type square-zero extensions are ruled out by L6.
+- (c) Open: structures of known composite order where multiplication of exponents is *native*. In additive Z_N it is native but DL is trivial. Can DL be made hard in a ring of known order through an encoding that keeps both + and × public? That is exactly a **"ring with hard DL and known characteristic N"**: a one-way encoding of the ring Z_N with public ring operations. Generic hardness then rests on factoring.

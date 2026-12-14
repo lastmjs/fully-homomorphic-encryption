@@ -21,9 +21,9 @@ Proof:
 
 **Corollaries.**
 - **Explains lattice noise.** LWE-type schemes live in Z_q^k with public q, so unbounded additions without refreshing are *impossible to make secure*. Noise growth is not an artifact; it is forced. Bootstrapping, or some other refresh, is unavoidable for public-order groups.
-- **Escape 1, hidden order.** If the group order is hidden, as in class groups or RSA groups, then H is not computable by Smith normal form: the subgroup-membership problem is hard. This is the Goldwasser–Micali / Paillier / class-group family, which allows unbounded XOR, noise-free. This is Route B's starting point.
+- **Escape 1, hidden subgroup structure.** If the attacker can't express ciphertexts as explicit vectors (DL is hard), and the **subgroup structure** is hidden (unknown order, *or* known order with hidden factorization), then H is not computable by Smith normal form: the subgroup-membership problem is hard. This covers Goldwasser–Micali, Paillier, class groups (unknown order) and **BGN-style composite-order groups (known order N = q₁q₂, hidden factors)**. *(Correction 2026-12-14: an earlier draft said "hidden order"; BGN shows a known order is fine. What matters is the hypothesis "explicit Z_q^k encoding", i.e., DL easy.)*
 - **Escape 2, refresh.** A randomized refresh that maps V₀ to fresh samples, without the class being a subgroup. That is bootstrapping (the CPRG of note 06).
-- Nothing else. **Unbounded noise-free XOR requires a hidden-order group, or a refresh.**
+- Nothing else. **Unbounded noise-free XOR requires a group with hidden subgroup structure and hard DL, or a refresh.**
 
 ## Theorem 12 (Weil obstruction: character decryption allows only group gates)
 *Let decryption be D(c) = χ(c mod p) for a nontrivial multiplicative character χ of F_p of order ℓ (quadratic residuosity for ℓ = 2), with p a hidden prime factor of public N. Let a gate be a polynomial f(x, y) over Z_N of degree ≪ √p. If χ(f(x, y)) is determined by χ(x) and χ(y) for all x, y, then f ≡ c·x^a·y^b·g(x, y)^ℓ (mod p) for some polynomial g. So every such gate acts on plaintexts by the group law of Z_ℓ only (for ℓ = 2: XOR and constants; no AND).*
