@@ -33,3 +33,14 @@ Note 07 §7: the composition-form obstruction (Prop. 9) needs the homomorphism i
 - In lattice schemes the analogous E is "small noise", and it is **not** closed under P: that is the growth.
 - So the target is **E closed under P exactly, while E stays hidden.**
 - If E is an algebraic variety, the attacker learns its equations by linearization from samples (if low degree), and the problem reverts to a hidden-ideal scheme over the coordinate ring (B2). So E must be non-algebraic or of very high degree.
+
+### R4 analysis: hidden embeddings fail by dimension counting
+Take E = Im ψ for a secret low-degree embedding ψ: F₂^m → F₂^n, carrying an inner gate algebra (F₂^m, P_S, D_S). Then P must satisfy P(ψ(a), ψ(b)) = ψ(P_S(a, b)).
+
+- **E small** (|E| poly): the attacker enumerates E by closure, and Theorem 7 plus brute force over congruences of an explicit small algebra breaks it.
+- **E large and ψ quadratic:** given ψ and P_S, the condition on P is a **linear system** in P's ≈ n·2n² coefficients, with ≈ n·C(2m, ≤4) constraints. Solutions need roughly n ≳ m²/1.7.
+  - In the same range, E has **quadratic equations**: n²/2 quadratic monomials in c versus about m⁴/24 quartic monomials in a. So relations exist once n ≳ m²/3.5.
+  - Those equations are found by linearization from about n² samples. That reveals E's ideal, and the problem reverts to a hidden-ideal scheme, which is B2.
+- **Cost:** the attack costs about (n²)^ω. It exceeds 2^128 only for n ≳ 2^23, i.e., 1 MB ciphertexts and about 2^71 bit-operations per gate.
+
+**Verdict:** R4 with algebraic embeddings is dead for practical sizes. The solvability of P and the learnability of E's equations come from the same dimension count. **R4 needs non-algebraic E**, which brings us back to obfuscation.
