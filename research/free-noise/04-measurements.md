@@ -217,3 +217,29 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - **A Boolean LUT pays the full EvalMod machinery.** The polynomial phase is sized for precision the output doesn't need.
 - Key generation (EvalBootstrapKeyGen) is 56% of total process time. It is one-time, but at ≈ 10 s it matters for a server's cold start.
 - Level-budget sweep (Boolean FBT, N = 2^15, fully packed): {2,2} → 8.5 s, {3,3} → 6.4 s, {4,4} → 6.5 s, {1,1} → killed (rotation-key memory). **OpenFHE's default is already optimal here.**
+
+## CORRECTION (2026-12-14): the Node baselines above were too slow
+- A re-measurement with proper warm-up (20 warm-up calls, 200 timed reps, n = 2^20, Node v24): **for-loops run at 1.05–1.8 ns per element** for sum, dot and mul, on Int32Array, Float64Array and plain Array alike. Only `Array.reduce` (9.4 ns) and `Array.map` (17 ns) are slow.
+- The earlier baselines (sum 3.7 ms, dot 8.9 ms) were under-warmed by ≈ 3–6×. **Corrected ratios vs an idiomatic, warmed for-loop:**
+
+| Workload (n = 2^20, 1 core) | FHE | Node for-loop | **vs Node (corrected)** | Earlier claim |
+|---|---|---|---|---|
+| sum (OpenFHE BFV) | 29.8 ms | 1.1 ms | **≈ 27×** | 8× |
+| dot, plaintext weights (BFV) | 47.9 ms | 1.5 ms | **≈ 32×** | 5× |
+| enc·enc dot, tuned kernel, streaming only | 17.8 ms | 1.5 ms | **≈ 12×** | 2× |
+| enc·enc dot, tuned + OpenFHE fixed cost | ≈ 106 ms | 1.5 ms | **≈ 70×** | 12× |
+| enc·enc dot, tuned + estimated tuned fixed cost | ≈ 44 ms | 1.5 ms | **≈ 30×** (est.) | 5× |
+| ct×ct elementwise + relin, tuned kernel | ≈ 102 ms | 1.6 ms | **≈ 60×** | 42× |
+
+- Against `reduce`/`map`-style JS the old ratios roughly hold (≈ 3–10×). **The "≤ 10× vs Node reached for linear workloads" milestone is withdrawn.** It holds only against slow JS idioms.
+- Corrected position: linear workloads ≈ 12–30× vs warmed Node loops with tuned kernels, and the per-element streaming rate (≈ 12×) is the asymptote.
+
+## Node addon prototype (`runtime/node-addon/`, OpenFHE BGV via N-API, correct results verified in JS)
+| n = 2^20 | Encrypted | Plain JS loop | Ratio |
+|---|---|---|---|
+| sum | 94 ms | 1.1 ms | 85× |
+| dot (enc·enc, lazy relin) | 422 ms | 1.6 ms | 268× |
+| add (elementwise) | 39 ms | 1.5 ms | 25× |
+| mul (elementwise) | 782 ms | 1.5 ms | 520× |
+
+- This is library speed (OpenFHE). The tuned kernels are 3–8× faster per operation; wiring them into the addon is the next engineering step.
