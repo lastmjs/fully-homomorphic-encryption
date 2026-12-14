@@ -39,6 +39,18 @@ Two Node.js N-API addons. They have the same API shape, except that `fhe31` retu
 
 All results are verified equal to plain JS (mod t). Tests: `cargo test --release --offline` in `bgv31/`.
 
+**Against optimized native code, not just JS** (C, `gcc -O3 -march=native`, auto-vectorized, n = 2^22, same machine; `research/free-noise/native_baseline.c`). Warmed JS loops are scalar (≈ 1.1–2 ns per element), while SIMD C is memory-bound, so the honest native ratios are higher:
+
+| Op (ℓ = 2) | Encrypted | C -O3 AVX2 | vs C | vs warmed JS |
+|---|---|---|---|---|
+| sum | 4.9 ms | 0.89 ms | **5.5×** | 1.0× |
+| enc·enc dot | 12.3 ms | 1.59 ms | **7.8×** | 1.9× |
+| add | 18.3 ms | 2.28 ms | **8.0×** | 3.0× |
+| mul | 46.2 ms | 2.27 ms | **20×** | 5.3× |
+| 3x + 7 (fused) | 18.5–29 ms | 1.37 ms | **14–21×** | 3.5–5.7× |
+
+The floor against C is the ciphertext expansion: 16 B per element at ℓ = 2 (24 B for degree-2 outputs) against 4 B. So streaming ops can't beat ≈ 4–6× of memory-bound C. sum, dot and add are within 2× of that floor. mul is still compute-heavy: 6 Montgomery products per coefficient per limb.
+
 **Why elementwise ops sit at ≈ 9–13×.** A ciphertext slot occupies 2 parts × 3 limbs × 4 B = 24 B, against 4 B for an Int32. `add` moves ≈ 144 B per element (two inputs, one output) in 12.9 ms at 2^20, which is ≈ 11.6 GB/s: memory bandwidth. **For streaming elementwise ops the floor is the ciphertext expansion, 2·logQ / log t ≈ 11.6× here,** not the arithmetic.
 - Levers: fewer limbs for linear-only data (ℓ = 2: ≈ 1.5×); larger t per slot to pack more bits; fusing operations so intermediates stay in cache (a compiler pass); writing in place.
 - Reductions (sum, dot) only read, so they come out lower.
