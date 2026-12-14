@@ -54,3 +54,11 @@ All results are verified equal to plain JS (mod t). Tests: `cargo test --release
 - **Measured noise limit at ℓ = 3 (logQ ≈ 93), uniform plaintexts:** degree 3 (x·y·z) decrypts exactly in 16,384 of 16,384 slots. Degree 4 fails in every slot (it needs ℓ = 4).
 - Cost at n = 2^20 (single shot, one core): fused degree-1 × degree-1 ≈ 15–26 ns per element; generic `mul_any` degree-1 × degree-1 ≈ 41 ns; degree-2 × degree-1 ≈ 53 ns. So x·y·z costs ≈ 68 ns per element, against ≈ 120 ns for the relinearize-every-step path (est.) and ≈ 2 ns for plain JS (≈ 34×).
 - The generic kernel is ≈ 3× slower than the fused degree-1 kernel. A fused kernel per degree pair is the next optimization.
+
+## Example app: encrypted analytics (`examples/analytics.js`)
+Mean, variance, covariance, correlation and a least-squares line over two encrypted columns.
+- The server runs 5 encrypted reductions (2 sums, 3 dots) with no key.
+- The key holder decrypts 5 totals and finishes in plain JS.
+- All 8 statistics match plain JS exactly (n = 1024).
+
+**Current limit:** the plaintext modulus t = 65537 caps every total at ±32,768, which is too small for real data. **Next:** a larger plaintext space, either a ≈ 30-bit t (≡ 1 mod 2N, one more limb) or CRT across 2–3 moduli. Totals up to ≈ 2^60 would cost ≈ 2× in runtime.
