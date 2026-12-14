@@ -72,3 +72,10 @@ where:
 - **ePrint 2025/1301:** CKKS functional bootstrapping, 47.5× amortized and 95× latency speedups single-threaded for 16-bit LUTs, relative to the prior method.
 
 **Reading.** Amortized per-slot refresh ≈ 10⁶ cycles. Spread over ≈ 15 levels, that is ≈ 10⁵ cycles per slot-level. Near-native needs ≈ 10 cycles, so the remaining gap is **≈ 10⁴ on refresh alone.**
+
+## Boolean gates via CKKS (the packed-refresh record for bits)
+- **Bae–Cheon–Kim–Stehlé, "Bootstrapping Bits with CKKS" (EUROCRYPT 2024, ePrint 2024/767):** ≈ **17.6 µs amortized per binary gate**, single-thread CPU (≈ 5·10⁴ cycles). For comparison, TFHE is ≈ 10 ms per gate: about 500× better in throughput.
+- **"Bootstrapping Small Integers With CKKS" (ePrint 2024/1637):** a further 2.4× (≈ 7 µs per gate).
+- **GPU (arXiv 2611.31335):** ≈ 0.3 µs per bit amortized.
+
+**Gap for gate-level near-native:** a native bit operation is ≈ 1/64 of a cycle in word-parallel form, so even 7 µs per gate is about 10⁶× slower *per bit operation*. Word-level packed arithmetic (BGV/CKKS slots holding integers) is the better path: ≈ 10³–10⁴ per word-op today (above).
