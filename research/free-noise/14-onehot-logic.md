@@ -26,3 +26,18 @@
 **Next.**
 - A compiler input type `onehot(lo, hi)`; unary `map` with no products; binary `fn2` as one dot; a one-hot output option.
 - The same identities in the non-leveled runtime, where a degree-2 result goes to the key holder: tensors only, no relin. That should be cheaper still, on the order of 100 ns per element.
+
+## Composition (one-hot outputs), and a 24-bit comparison
+- **One-hot outputs:** `table(x, y, f, [lo, hi])` and `x.map(f, [lo, hi])` give one indicator per output value, built from 0/1 tables, so stages chain.
+- **A bug found and fixed:** after a product, a ciphertext carries a message factor fac ≠ 1. Retargeting to factor 1 made the scalars k·fac⁻¹ about t/2 in size, and the noise overflowed at the bottom level.
+  - The fix: all indicators of one computed one-hot value share the same factor, so `lin_comb` keeps that common factor and the scalars stay k.
+  - As a safety net, a growth above 2^12 always switches.
+- **24-bit comparison, measured** (eight 3-bit one-hot digits per operand, 16384 per block, one core):
+
+| formulation | L | per block | per element |
+|---|---|---|---|
+| one-hot sign per digit, then merge tables `hi ≠ 0 ? hi : lo` (3-valued one-hot outputs) | 5 | 310 ms | 19 µs |
+| sign and equality tables per digit, then the algebraic merge (s_hi + e_hi·s_lo, e_hi·e_lo) | 5 | 206–221 ms | **13 µs** |
+
+  A native compare costs well under 1 ns, so this is about 10⁴×. Wide comparisons stay expensive. The cost is 16 depth-1 tables at the top level L = 5, plus a merge of depth 3. The levers are fewer levels at the top (the client could send digits at different levels) and larger digits (k = 16 gives 6 digits, but k² scalar work).
+- **Lesson:** cheap logic means narrow logic. A one-hot 3-bit binary function costs about 250 ns; each further doubling of width adds a merge level and grows the top-level cost.

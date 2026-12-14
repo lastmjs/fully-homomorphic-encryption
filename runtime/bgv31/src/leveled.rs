@@ -280,8 +280,10 @@ impl LCtx {
         if used.is_empty() { let mut z = fallback.clone_ct(); while z.level() > lo { z = self.mod_switch(&z) } let mut z = self.mul_const(&z, 0); z.fac = 1; return self.add_const(&z, c0) }
         // operands at level lo (switched down if needed); scalar per term = k_i / fac_i (target factor 1), centered
         use std::borrow::Cow;
-        let ops: Vec<(Cow<LCt>, i64)> = used.iter().map(|&i| { let mut v: Cow<LCt> = Cow::Borrowed(xs[i]); while v.level() > lo { v = Cow::Owned(self.mod_switch(&v)) }
-            let kk = mm(ks[i].rem_euclid(T as i64) as u32, tinv(v.fac as u64), T); (v, ctr(kk)) }).collect();
+        let sw: Vec<Cow<LCt>> = used.iter().map(|&i| { let mut v: Cow<LCt> = Cow::Borrowed(xs[i]); while v.level() > lo { v = Cow::Owned(self.mod_switch(&v)) } v }).collect();
+        // operands sharing one message factor (e.g. the indicators of one computed one-hot value) keep it: scalars stay k
+        let common = sw.iter().all(|v| v.fac == sw[0].fac); let tfac = if common { sw[0].fac } else { 1 };
+        let ops: Vec<(Cow<LCt>, i64)> = sw.into_iter().zip(&used).map(|(v, &i)| { let kk = mm(ks[i].rem_euclid(T as i64) as u32, mm(tfac as u32, tinv(v.fac as u64), T), T); (v, ctr(kk)) }).collect();
         let np = ops.iter().map(|o| o.0.parts.len()).max().unwrap();
         let mut parts: Vec<Vec<Vec<u32>>> = vec![vec![]; np];
         for j in 0..lo { let m = self.ms[j]; let rmod = ((1u64 << 32) % m.q as u64) as u32;
@@ -289,10 +291,10 @@ impl LCtx {
             for (pi, part) in parts.iter_mut().enumerate() { let mut acc = vec![0u64; N];
                 for (o, &cr) in ops.iter().zip(&cs) { if let Some(p) = o.0.parts.get(pi) { mac_c(&mut acc, &p[j], cr, m) } }
                 part.push(reduce_u64(&acc, m)); } }
-        let a = LCt { parts, fac: 1 };
+        let a = LCt { parts, fac: tfac };
         // the scalars grew the noise by log2(sum |k|) bits: switch unless asked not to, or the growth is tiny (<= 2^4)
         let growth: i64 = ops.iter().map(|o| o.1.abs()).sum();
-        let a = if (switch && growth > 16) && a.level() >= 2 { self.mod_switch(&a) } else { a };
+        let a = if (switch && growth > 16 || growth > 1 << 12) && a.level() >= 2 { self.mod_switch(&a) } else { a };
         self.add_const(&a, c0)
     }
     /// Paterson-Stockmeyer split for degree d: baby step k (powers x..x^k) and m = ceil((d + 1) / k) blocks,

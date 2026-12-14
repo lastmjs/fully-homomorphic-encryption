@@ -48,3 +48,22 @@ refuse('lut f returns non-integer', () => compileLeveled((x) => x.lut(0, 3, (v) 
   refuse('one-hot value outside domain', () => new LClient(compileLeveled((x) => x.map((v) => v), { onehot: { 0: [0, 3] } })).encrypt([5], { onehot: [0, 3] }));
   refuse('table of non-one-hot', () => compileLeveled((x, y) => table(x, y, (a, b) => a)));
 }
+// composition: 24-bit comparison from 3-bit digits (one-hot), digit compare -> lexicographic merge tree
+{ const L_ = require(path.join(__dirname, '../node-addon/leveled.js'));
+  const D = 8, len = 5000; const A = Int32Array.from({ length: len }, () => Math.floor(rnd() * 2 ** 24)), B = Int32Array.from(A, (a, i) => (i % 3 === 0 ? a : Math.floor(rnd() * 2 ** 24)));
+  const digits = (X, d) => Int32Array.from(X, (x) => (x >> (3 * d)) & 7);
+  const fn = (...ds) => { let c = Array.from({ length: D }, (_, d) => L_.table(ds[d], ds[D + d], (x, y) => Math.sign(x - y), [-1, 1])); // digit d (least significant first)
+    while (c.length > 1) { const nx = []; for (let i = 0; i < c.length; i += 2) nx.push(i + 1 < c.length ? L_.table(c[i + 1], c[i], (hi, lo) => (hi !== 0 ? hi : lo), [-1, 1]) : c[i]); c = nx; }
+    return c[0].map((v) => v); };
+  const oh = Object.fromEntries(Array.from({ length: 2 * D }, (_, i) => [i, [0, 7]]));
+  const plan = L_.compileLeveled(fn, { onehot: oh, arity: 2 * D }); const cl = new L_.LClient(plan), sv = new L_.LServer(plan, cl.keys());
+  const enc = [...Array.from({ length: D }, (_, d) => cl.encrypt(digits(A, d), { onehot: [0, 7] })), ...Array.from({ length: D }, (_, d) => cl.encrypt(digits(B, d), { onehot: [0, 7] }))];
+  const t0 = process.hrtime.bigint(); const res = sv.run(...enc); const ms = Number(process.hrtime.bigint() - t0) / 1e6; const out = cl.decrypt(res);
+  let bad = 0; for (let i = 0; i < len; i++) if (out[i] !== Math.sign(A[i] - B[i])) bad++;
+  console.log(bad ? `FAIL 24-bit compare ${bad}` : 'ok 24-bit encrypted comparison from one-hot digits', `(L = ${plan.levels}, ${len} elements, server ${ms.toFixed(0)} ms)`);
+  // one-hot map output feeding a table
+  const X = ints(3000, 0, 7), Y = ints(3000, 0, 7);
+  check('map to one-hot, then table', (x, y) => L_.table(x.map((v) => v % 3, [0, 2]), y, (p, q) => p * 10 + q), [X, Y], (i) => (X[i] % 3) * 10 + Y[i],
+    { onehot: { 0: [0, 7], 1: [0, 7] }, encodeOpts: { 0: { onehot: [0, 7] }, 1: { onehot: [0, 7] } } });
+  refuse('one-hot output domain too small', () => L_.compileLeveled((x, y) => L_.table(x, y, (a, b) => a + b, [0, 3]), { onehot: { 0: [0, 7], 1: [0, 7] } }));
+}
