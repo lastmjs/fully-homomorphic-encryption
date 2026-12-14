@@ -54,3 +54,14 @@ Improvements that survive this floor:
 - (iii) **AVX-512 IFMA** (≈ 2–4× on NTTs).
 
 Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't increase ciphertext degree**, i.e. the noise-free / door-1 object (a self-bilinear map), or a native external-product structure.
+
+## Cost-model compiler results (`costmodel/costmodel.py`; measured kernel costs; lazy relinearization; client-aided refresh every 3 levels)
+| Program (vectorized over n elements) | FHE ns/elem | Node ns/elem | **vs Node** |
+|---|---|---|---|
+| Encrypted matrix–vector row, k = 64 (enc W, enc x) | 1225 | 251 | **4.9×** |
+| Affine stream, 32 rounds (plaintext coefficients) | 128 | 109 | **1.2×** |
+| Horner degree 8, encrypted coefficients | 2383 | 33 | 72× |
+| Horner degree 32 | 11347 | 127 | 90× |
+
+- **Shape decides everything.** Sums of products amortize relinearization and are near-native. Sequential multiplication chains pay relin + modswitch (≈ 106 ns) plus a share of refresh at every step, so ≈ 70–90× **even with the cheap client-aided refresh.** With CKKS bootstrapping as the refresh, chains would be ≈ 10³–10⁴×.
+- For chains, the lever is a multiplication without relinearization or refresh: door 1, or a GSW chain with input-controlled selectors.
