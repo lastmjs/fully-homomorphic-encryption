@@ -13,6 +13,7 @@ EVec* bgv_mul_scalar(const Ctx*, const EVec*, int64_t); EVec* bgv_add_scalar(con
 EVec* bgv_affine_scalar(const Ctx*, const EVec*, int64_t, int64_t);
 uint8_t* bgv_serialize(const EVec*, size_t*); void bgv_free_bytes(uint8_t*, size_t); EVec* bgv_deserialize(const Ctx*, const uint8_t*, size_t);
 uint8_t* bgv_serialize_seeded(const EVec*, size_t*); EVec* bgv_deserialize_seeded(const Ctx*, const uint8_t*, size_t);
+EVec* bgv_mul_any(const Ctx*, const EVec*, const EVec*);
 void bgv_decrypt(const Ctx*, const EVec*, int32_t*); int64_t bgv_decrypt_total(const Ctx*, const EVec*);
 }
 static Ctx* G = nullptr;
@@ -67,6 +68,7 @@ template <bool SEEDED> static napi_value DeserializeT(napi_env env, napi_callbac
     else { napi_typedarray_type t; napi_value ab; size_t off; if (napi_get_typedarray_info(env, a[0], &t, &n, &d, &ab, &off) != napi_ok || t != napi_uint8_array) return err(env, "deserialize expects a Buffer or Uint8Array"); }
     EVec* v = SEEDED ? bgv_deserialize_seeded(G, static_cast<uint8_t*>(d), n) : bgv_deserialize(G, static_cast<uint8_t*>(d), n); if (!v) return err(env, "invalid or mismatched ciphertext bytes"); return wrap(env, v);
 }
+static napi_value MulAny(napi_env env, napi_callback_info info) { napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "mulAny(x, y)"); EVec *x = arg(env, a[0]), *y = arg(env, a[1]); if (!x || !y) return err(env, "mulAny expects encrypted vectors"); return wrap(env, bgv_mul_any(G, x, y)); }
 static napi_value Sum(napi_env env, napi_callback_info info) { napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "sum(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "sum expects an encrypted vector"); return wrap(env, bgv_sum(G, x)); }
 static napi_value Decrypt(napi_env env, napi_callback_info info) {
     napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "decrypt(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "decrypt expects an encrypted vector");
@@ -83,7 +85,7 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"dot", 0, Dot, 0, 0, 0, napi_default, 0}, {"sum", 0, Sum, 0, 0, 0, napi_default, 0}, {"decrypt", 0, Decrypt, 0, 0, 0, napi_default, 0},
         {"decryptTotal", 0, DecryptTotal, 0, 0, 0, napi_default, 0}, {"mul", 0, Mul, 0, 0, 0, napi_default, 0},
         {"mulPlain", 0, MulPlain, 0, 0, 0, napi_default, 0}, {"addPlain", 0, AddPlain, 0, 0, 0, napi_default, 0},
-        {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0},
+        {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0}, {"mulAny", 0, MulAny, 0, 0, 0, napi_default, 0},
         {"serialize", 0, SerializeT<false>, 0, 0, 0, napi_default, 0}, {"deserialize", 0, DeserializeT<false>, 0, 0, 0, napi_default, 0},
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;

@@ -38,3 +38,8 @@ The prefix products Eᵢ = Π_{j>i}[xⱼ = cⱼ] are shared across terms, so the
 - **Limits:**
   - The threshold digits are visible to the server, because it selects columns by them. Hiding c would need the client to encrypt c's one-hot digits too, and the indicator sums become dot products of encrypted one-hots (still degree 1 per bracket via Σ_v h_{i,v}·[c_i < v]: one extra degree per bracket).
   - It doesn't cover values computed on the server: those aren't digit-encoded.
+
+**Measured (`runtime/examples/digit_compare.js`, ℓ = 4 build, B = 16, D = 4, so range 2^16; n = 2^14):**
+- `COUNT(x > c)` for 6 thresholds chosen at query time: **all exact.**
+- Server: 17.5 ms per query = **1.07 µs per element** (generic `mul_any` kernel). That is ≈ 10³× a native compare, but **≈ 20× cheaper than a general FHE comparison even with client-aided refresh**, and it needs no evaluation keys or refresh.
+- Client: 64 encrypted columns in 179 ms.
