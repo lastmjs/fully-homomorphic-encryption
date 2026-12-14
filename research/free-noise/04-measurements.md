@@ -123,3 +123,15 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 
 Linear and aggregate JS workloads on encrypted data are **within 10× of plain Node today**, before any refresh is needed. The affine number is library overhead: plaintext-scalar multiplication through a full plaintext encoding.
 - Checked with `Float64Array` instead of JS arrays: sum 6.4 ms, affine 1.40 ms, dot 9.3 ms, mul 1.80 ms. **The ratios stand** (sum ≈ 5×, dot ≈ 5×, affine ≈ 74×, ct × ct ≈ 770×). JS reductions run at ≈ 3.5–9 ns per element (a serial dependency chain, no SIMD), which is why aggregation is already near-native relative to Node.
+
+### BGV variant (`workloads_bgv.cpp`, OpenFHE chose N = 16384, logQ = 123)
+| Workload | FHE (1 thread) | vs C++ | vs Node |
+|---|---|---|---|
+| sum | 96 ms | 324× | 26× |
+| affine | 262 ms | 417× | 149× |
+| dot (plaintext weights) | 267 ms | 386× | 30× |
+| ct × ct | **757 ms** | 748× | **328×** |
+
+- BGV multiplication is 1.8× faster than BFV here: **0.72 µs ≈ 2.2·10³ cycles per slot**, matching the bench-h1 primitive model (≈ 3·10³).
+- Linear operations are slower because OpenFHE picked a larger N for BGV's modulus-switching chain.
+- **Best of both today:** linear ≈ 5–8× vs Node (BFV), ct × ct ≈ 330× vs Node (BGV).
