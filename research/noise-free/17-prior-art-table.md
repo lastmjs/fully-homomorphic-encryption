@@ -22,3 +22,10 @@
 - (iii) rests on hiding a presentation of a small explicit group. That is classical-only at best (Prop. 2) and has few keys (Prop. 6), so security depends entirely on how hard it is to recover the presentation's structure.
 
 The only proposal secure under standard assumptions is the obfuscation-based one. This matches the equivalence in notes 03, 05 and 11.
+
+## Self-bilinear map literature check (2026-12-14)
+- No construction of an **ideal** self-bilinear map (one without auxiliary input) was found up to 2026. Door 1 remains open.
+- "Self-Bilinear Map from One Way Encoding System and iO" (Information 2024; ePrint 2015/747) instantiates the map with level-1 GGH13 encodings (with noise) plus **iO per element** (τ_a = iO(C_{α·a})).
+  - Map outputs receive no fresh auxiliary input, so **repeated application is not supported**: it is not unbounded.
+  - The authors state that their relaxed EDP assumption can't be reduced to standard problems, and zeroizing attacks are not analyzed.
+  - **Not a door-1 object.** It is noisy, needs iO, and is single-use.
