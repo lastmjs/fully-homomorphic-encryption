@@ -87,3 +87,7 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 | **Total** | **12.2 s** | |
 
 **Reading.** The linear transforms (56%) and the polynomial evaluation (37%) are comparable. A 1000× cheaper refresh can't come from optimizing one phase; it needs **a different refresh altogether**, which confirms the theoretical floor in note 01. Linear transforms scale with the slot count (√slots rotations with BSGS), while EvalMod is per-ciphertext. At full packing (32768 slots), EvalMod's per-slot share drops 8× and the linear transforms dominate.
+
+### SlotsToCoeffs-first variant (OpenFHE `EvalBootstrapSetup(..., true, true)`), same N, 1 thread
+- Bootstrap 12.2 s total (StC ≈ 1.8 s at the low level, then CtS 4.9 s and EvalMod 4.6 s). Output: **6 levels available** at 34-bit precision, against 3 levels at 22 bits in the standard variant.
+- **Refresh cost per useful level: ≈ 2.0 s against ≈ 4.1 s**, a 2× gain in amortization. Engineering levers of this kind are worth ≈ 2–10× in total, not 10³.
