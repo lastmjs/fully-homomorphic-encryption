@@ -16,3 +16,10 @@ Producing the one-hot vector from an encrypted index needs comparisons (≈ log 
 - Small arrays (≲ 2^10, e.g. lookup tables and small structs) are fine at ≈ 10²–10³.
 - **Heap-sized random access is the dominant cost for general programs.** Door 3 needs sublinear oblivious access: DEPIR (≈ 21 ms amortized per query today, no better than the 2^20 scan) or the open secret-key permuted-code candidates.
 - For the single-user model with an online client, **interactive ORAM** (Path ORAM, O(log n) blocks per access with client state) is a practical alternative, costing ≈ log n round trips' worth of bandwidth per access. That is the door-3 analog of client-aided refresh.
+
+**Interactive ORAM, quantified (Path ORAM, n = 2^20, Z = 4, 64 B blocks):**
+- ≈ 2·Z·log n ≈ 160 blocks ≈ 10 KB moved per access. At 1 Gbps that is ≈ 80 µs (≈ 800× native) plus **one round trip per dependent access** (1–50 ms), which gives ≈ 10⁴–10⁵× for pointer chasing.
+- Independent accesses can be batched or pipelined, bringing throughput to ≈ 10³×.
+- So **interactive ORAM is no better than the FHE scan at n = 2^20 for latency.** It wins only for larger n or batched access patterns.
+
+Door 3 has no cheap answer today in any model. It is likely the hardest of the three doors for "any Node app", which leans on hash maps and objects.
