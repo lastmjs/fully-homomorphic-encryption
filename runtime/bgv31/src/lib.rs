@@ -314,16 +314,11 @@ impl Ctx {
         if x.cts.iter().chain(&y.cts).any(|c| c.len() != 2) { return None }
         if x.rk as u32 + y.rk as u32 >= 32 { std_form!(x); std_form!(y); return self.mul(x, y) }
         let rk = x.rk + y.rk + 1; // Montgomery products leave R^-1 per product: kept lazily
-        #[inline(always)] fn mont(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
         let cts = x.cts.iter().zip(&y.cts).map(|(a, b)| {
-            let mut o: Vec<Vec<Vec<u32>>> = (0..3).map(|_| (0..ELL).map(|_| vec![0u32; N]).collect()).collect();
+            let mut o: Vec<Vec<Vec<u32>>> = (0..3).map(|_| Vec::with_capacity(ELL)).collect();
             for l in 0..ELL {
-                let (q, qn) = (self.qs[l], self.qinv_neg[l]); let qq = q as u64;
-                let (a0, a1, b0, b1) = (&a[0][l][..N], &a[1][l][..N], &b[0][l][..N], &b[1][l][..N]);
-                let (lo, rest) = o.split_at_mut(1); let (mid, hi) = rest.split_at_mut(1);
-                let (o0, o1, o2) = (&mut lo[0][l][..N], &mut mid[0][l][..N], &mut hi[0][l][..N]);
-                let _ = (qq, mont as fn(u64, u32, u32) -> u64);
-                mul_row(a0, a1, b0, b1, o0, o1, o2, q, qn);
+                let [r0, r1, r2] = mul_row(&a[0][l][..N], &a[1][l][..N], &b[0][l][..N], &b[1][l][..N], self.qs[l], self.qinv_neg[l]);
+                o[0].push(r0); o[1].push(r1); o[2].push(r2);
             }
             o }).collect();
         Some(EVec { len: x.len, cts, seeds: None, key_id: 0, rk })
@@ -512,18 +507,20 @@ unsafe fn dot_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut 
 }
 /// Degree-1 x degree-1 tensor, fully reduced: (o0, o1, o2) = (a0 b0, a0 b1 + a1 b0, a1 b1) mod q (r = R^2 mod q).
 /// Karatsuba degree-1 x degree-1 product per coefficient, outputs times R^-1 (the caller tracks the factor).
-fn mul_row_scalar(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32) {
+/// Outputs are raw pointers to n = a0.len() writable u32 each (may be uninitialized capacity); all are written.
+unsafe fn mul_row_scalar(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: *mut u32, o1: *mut u32, o2: *mut u32, q: u32, qn: u32) {
     let qq = q as u64; let red = |m: u64| if m >= qq { m - qq } else { m };
     for i in 0..a0.len() {
         let (x0, x1, y0, y1) = (a0[i] as u64, a1[i] as u64, b0[i] as u64, b1[i] as u64);
         let sx = red(x0 + x1); let sy = red(y0 + y1);
         let p0 = red(mont_s(x0 * y0, q, qn)); let p2 = red(mont_s(x1 * y1, q, qn)); let pk = red(mont_s(sx * sy, q, qn));
         let p1 = red(red(pk + 2 * qq - p0 - p2));
-        o0[i] = p0 as u32; o1[i] = p1 as u32; o2[i] = p2 as u32;
+        o0.add(i).write(p0 as u32); o1.add(i).write(p1 as u32); o2.add(i).write(p2 as u32);
     }
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[allow(dead_code)] // superseded by mul_row_avx2p; kept as a benchmark reference
 unsafe fn mul_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32) {
     use std::arch::x86_64::*;
     let n = a0.len(); assert!(a1.len() == n && b0.len() == n && b1.len() == n && o0.len() == n && o1.len() == n && o2.len() == n);
@@ -544,12 +541,53 @@ unsafe fn mul_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut 
         st!(o0, i, p0); st!(o1, i, p1); st!(o2, i, p2);
         i += 4;
     }
-    mul_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], &mut o0[i..], &mut o1[i..], &mut o2[i..], q, qn);
+    mul_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], o0[i..].as_mut_ptr(), o1[i..].as_mut_ptr(), o2[i..].as_mut_ptr(), q, qn);
 }
-fn mul_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32) {
-    #[cfg(target_arch = "x86_64")]
-    { if std::is_x86_feature_detected!("avx2") { return unsafe { mul_row_avx2(a0, a1, b0, b1, o0, o1, o2, q, qn) } } }
-    mul_row_scalar(a0, a1, b0, b1, o0, o1, o2, q, qn)
+/// Packed variant: 8 coefficients per 256-bit register. Additions and reductions run on 8 u32 lanes
+/// (x mod q via min_epu32(x, x - q)); only the Montgomery multiplies split into even/odd 64-bit halves.
+/// Saves the u32->u64 widening on load and the lane permute on store of `mul_row_avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mul_row_avx2p(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: *mut u32, o1: *mut u32, o2: *mut u32, q: u32, qn: u32) {
+    use std::arch::x86_64::*;
+    let n = a0.len(); assert!(a1.len() == n && b0.len() == n && b1.len() == n);
+    let qv = _mm256_set1_epi32(q as i32); let qnv = _mm256_set1_epi32(qn as i32);
+    macro_rules! ld { ($p:expr, $i:expr) => { _mm256_loadu_si256($p.as_ptr().add($i) as *const __m256i) } }
+    macro_rules! sto { ($p:expr, $i:expr, $v:expr) => { _mm256_storeu_si256($p.add($i) as *mut __m256i, $v) } }
+    // x in [0, 2q) -> [0, q)
+    macro_rules! red { ($x:expr) => {{ let x = $x; _mm256_min_epu32(x, _mm256_sub_epi32(x, qv)) }} }
+    // (a - b) mod q for a, b in [0, q)
+    macro_rules! subm { ($a:expr, $b:expr) => {{ let d = _mm256_sub_epi32($a, $b); _mm256_min_epu32(d, _mm256_add_epi32(d, qv)) }} }
+    // Montgomery a*b*R^-1 on 64-bit lanes (uses the low u32 of each lane); result < 2q in the low half
+    macro_rules! mont64 { ($a:expr, $b:expr) => {{ let p = _mm256_mul_epu32($a, $b); let m = _mm256_mul_epu32(p, qnv); _mm256_srli_epi64(_mm256_add_epi64(p, _mm256_mul_epu32(m, qv)), 32) }} }
+    // 8-lane Montgomery: even lanes in place, odd lanes shifted down, recombined; result reduced to [0, q)
+    macro_rules! mont8 { ($a:expr, $b:expr) => {{ let (a, b) = ($a, $b);
+        let e = mont64!(a, b); let o = mont64!(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32));
+        red!(_mm256_or_si256(e, _mm256_slli_epi64(o, 32))) }} }
+    let mut i = 0;
+    while i + 8 <= n {
+        let (x0, x1, y0, y1) = (ld!(a0, i), ld!(a1, i), ld!(b0, i), ld!(b1, i));
+        let sx = red!(_mm256_add_epi32(x0, x1)); let sy = red!(_mm256_add_epi32(y0, y1));
+        let p0 = mont8!(x0, y0); let p2 = mont8!(x1, y1); let pk = mont8!(sx, sy);
+        sto!(o0, i, p0); sto!(o1, i, subm!(subm!(pk, p0), p2)); sto!(o2, i, p2);
+        i += 8;
+    }
+    mul_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], o0.add(i), o1.add(i), o2.add(i), q, qn);
+}
+/// Writes n = a0.len() values to each output; returns three Vecs built without zero-filling.
+fn mul_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], q: u32, qn: u32) -> [Vec<u32>; 3] {
+    let n = a0.len(); assert!(a1.len() == n && b0.len() == n && b1.len() == n);
+    let mut o: [Vec<u32>; 3] = core::array::from_fn(|_| Vec::with_capacity(n));
+    let (p0, p1, p2) = (o[0].as_mut_ptr(), o[1].as_mut_ptr(), o[2].as_mut_ptr());
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        let done = if std::is_x86_feature_detected!("avx2") { mul_row_avx2p(a0, a1, b0, b1, p0, p1, p2, q, qn); true } else { false };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = false;
+        if !done { mul_row_scalar(a0, a1, b0, b1, p0, p1, p2, q, qn) }
+        for v in o.iter_mut() { v.set_len(n) } // every element was written by the kernel
+    }
+    o
 }
 fn dot_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u64], o1: &mut [u64], o2: &mut [u64], q: u32, qn: u32) {
     #[cfg(target_arch = "x86_64")]
@@ -568,9 +606,9 @@ mod dot_simd {
             super::dot_row(&v[0], &v[1], &v[2], &v[3], &mut v0, &mut v1, &mut v2, q, qn);
             assert_eq!((s0, s1, s2), (v0, v1, v2));
             let z = vec![0u32; n];
-            let (mut m0, mut m1, mut m2, mut w0, mut w1, mut w2) = (z.clone(), z.clone(), z.clone(), z.clone(), z.clone(), z.clone());
-            super::mul_row_scalar(&v[0], &v[1], &v[2], &v[3], &mut m0, &mut m1, &mut m2, q, qn);
-            super::mul_row(&v[0], &v[1], &v[2], &v[3], &mut w0, &mut w1, &mut w2, q, qn);
+            let (mut m0, mut m1, mut m2) = (z.clone(), z.clone(), z);
+            unsafe { super::mul_row_scalar(&v[0], &v[1], &v[2], &v[3], m0.as_mut_ptr(), m1.as_mut_ptr(), m2.as_mut_ptr(), q, qn) }
+            let [w0, w1, w2] = super::mul_row(&v[0], &v[1], &v[2], &v[3], q, qn);
             assert_eq!((m0, m1, m2), (w0, w1, w2)); }
     }
 }
@@ -900,40 +938,34 @@ mod enc_profile {
 #[cfg(test)]
 mod mulrow_bench {
     use super::*;
-    // Upper bound on the Montgomery-resident gain: the same kernel without the three R^2 correction products.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    unsafe fn mul_row_nocorr(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32) {
-        use std::arch::x86_64::*;
-        let n = a0.len(); let qv = _mm256_set1_epi64x(q as i64); let qnv = _mm256_set1_epi64x(qn as i64); let q2 = _mm256_set1_epi64x(2 * q as i64);
-        macro_rules! ld { ($p:expr, $i:expr) => { _mm256_cvtepu32_epi64(_mm_loadu_si128($p.as_ptr().add($i) as *const __m128i)) } }
-        macro_rules! red { ($s:expr) => {{ let s = $s; _mm256_sub_epi64(s, _mm256_andnot_si256(_mm256_cmpgt_epi64(qv, s), qv)) }} }
-        macro_rules! mont { ($a:expr, $b:expr) => {{ let p = _mm256_mul_epu32($a, $b); let m = _mm256_mul_epu32(p, qnv); _mm256_srli_epi64(_mm256_add_epi64(p, _mm256_mul_epu32(m, qv)), 32) }} }
-        let pick = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
-        macro_rules! st { ($o:expr, $i:expr, $v:expr) => {{ let w = _mm256_permutevar8x32_epi32($v, pick); _mm_storeu_si128($o.as_mut_ptr().add($i) as *mut __m128i, _mm256_castsi256_si128(w)) }} }
-        let mut i = 0;
-        while i + 4 <= n {
-            let (x0, x1, y0, y1) = (ld!(a0, i), ld!(a1, i), ld!(b0, i), ld!(b1, i));
-            let sx = red!(_mm256_add_epi64(x0, x1)); let sy = red!(_mm256_add_epi64(y0, y1));
-            let p0 = red!(mont!(x0, y0)); let p2 = red!(mont!(x1, y1)); let pk = red!(mont!(sx, sy));
-            let p1 = red!(red!(_mm256_sub_epi64(_mm256_add_epi64(pk, q2), _mm256_add_epi64(p0, p2))));
-            st!(o0, i, p0); st!(o1, i, p1); st!(o2, i, p2); i += 4;
-        }
+    #[test] fn packed_matches_scalar() {
+        if !std::is_x86_feature_detected!("avx2") { return }
+        let c = Ctx::new(); let mut rng = Rng::new();
+        for l in 0..ELL { let (q, qn) = (c.qs[l], c.qinv_neg[l]);
+            for &n in &[1usize, 7, 8, 9, 31, 1000, N] {
+                let mut v: Vec<Vec<u32>> = (0..4).map(|_| (0..n).map(|_| rng.below(q)).collect()).collect();
+                for w in v.iter_mut() { if n > 3 { w[0] = 0; w[1] = q - 1; w[2] = q - 1; } } // edges
+                let z = vec![0u32; n]; let (mut s0, mut s1, mut s2, mut p0, mut p1, mut p2) = (z.clone(), z.clone(), z.clone(), z.clone(), z.clone(), z.clone());
+                unsafe { mul_row_scalar(&v[0], &v[1], &v[2], &v[3], s0.as_mut_ptr(), s1.as_mut_ptr(), s2.as_mut_ptr(), q, qn) }
+                unsafe { mul_row_avx2p(&v[0], &v[1], &v[2], &v[3], p0.as_mut_ptr(), p1.as_mut_ptr(), p2.as_mut_ptr(), q, qn) }
+                assert_eq!((&s0, &s1, &s2), (&p0, &p1, &p2), "limb {l} n {n}");
+                assert!(s0.iter().chain(&s1).chain(&s2).all(|&x| x < q));
+            } }
     }
     #[test] #[ignore] fn mulrow_bench() {
-        let c = Ctx::new(); let q = c.qs[0]; let qn = c.qinv_neg[0]; 
+        let c = Ctx::new(); let q = c.qs[0]; let qn = c.qinv_neg[0];
         let n = N; let mut rng = Rng::new();
         let v: Vec<Vec<u32>> = (0..4).map(|_| (0..n).map(|_| rng.below(q)).collect()).collect();
         let (mut o0, mut o1, mut o2) = (vec![0u32; n], vec![0u32; n], vec![0u32; n]);
         let reps = 2000;
         for pass in 0..2 {
             let t = std::time::Instant::now();
-            for _ in 0..reps { mul_row(std::hint::black_box(&v[0]), &v[1], &v[2], &v[3], &mut o0, &mut o1, &mut o2, q, qn); std::hint::black_box(&mut o0); std::hint::black_box(&mut o1); std::hint::black_box(&mut o2); }
+            for _ in 0..reps { unsafe { mul_row_avx2(std::hint::black_box(&v[0]), &v[1], &v[2], &v[3], &mut o0, &mut o1, &mut o2, q, qn) } std::hint::black_box(&mut o0); std::hint::black_box(&mut o1); std::hint::black_box(&mut o2); }
             let a = t.elapsed().as_secs_f64() / (reps * n) as f64 * 1e9;
             let t = std::time::Instant::now();
-            for _ in 0..reps { unsafe { mul_row_nocorr(std::hint::black_box(&v[0]), &v[1], &v[2], &v[3], &mut o0, &mut o1, &mut o2, q, qn) } std::hint::black_box(&mut o0); std::hint::black_box(&mut o1); std::hint::black_box(&mut o2); }
+            for _ in 0..reps { unsafe { mul_row_avx2p(std::hint::black_box(&v[0]), &v[1], &v[2], &v[3], o0.as_mut_ptr(), o1.as_mut_ptr(), o2.as_mut_ptr(), q, qn) } std::hint::black_box(&mut o0); std::hint::black_box(&mut o1); std::hint::black_box(&mut o2); }
             let b = t.elapsed().as_secs_f64() / (reps * n) as f64 * 1e9;
-            if pass == 1 { println!("mul_row (L1/L2-resident row): with corrections {a:.3} ns/coef, without {b:.3} ns/coef, ratio {:.2}", a / b); }
+            if pass == 1 { println!("mul_row in cache: widened {a:.3} ns/coef, packed {b:.3} ns/coef, speedup {:.2}", a / b); }
         }
     }
 }
