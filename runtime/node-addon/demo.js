@@ -1,7 +1,7 @@
 // Encrypted vs plain JavaScript on the same workloads. Values are small integers mod 65537.
 const fhe = require('./fhe.node');
 const t0 = performance.now();
-const info = fhe.init(2);
+const info = fhe.init(+process.argv[3] || 2);
 console.log(`init: ring ${info.ringDim}, ${info.slots} slots, keygen ${(performance.now() - t0).toFixed(0)} ms`);
 
 const n = 1 << (+process.argv[2] || 18);

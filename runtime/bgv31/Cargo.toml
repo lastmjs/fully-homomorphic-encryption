@@ -1,0 +1,18 @@
+[package]
+name = "bgv31"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Secret-key RNS-BGV over three 31-bit primes, N = 2^14, t = 65537 (16384 SIMD slots).
+# Single-user model: the key holder encrypts and decrypts; the server-side ops (add, sum, dot)
+# never touch the key. Exposed through a C ABI for the Node.js addon (../node-addon).
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+tfhe-ntt = { path = "../../external/tfhe-rs/tfhe-ntt" }
+getrandom = "0.2"
+
+[profile.release]
+codegen-units = 1
