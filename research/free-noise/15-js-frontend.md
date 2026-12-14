@@ -177,3 +177,14 @@ Tax brackets with floor divisions (`(income, deps)`, 16384 rows; the refreshed t
 | now | 30 ms | 49 ms | 8.6 MB |
 
 `uploadWeight = 4` shows that the model still ignores depth: it chose an L11 layout for the premium app (server 275 ms). Levels should enter the cost, since they multiply both compute and upload.
+
+## Table rows, common subexpressions, and a factor pitfall
+
+- **Common subexpressions:** `compileLeveled` merges nodes with the same op, operands and constants. `x > y`, `x <= y`, `x === y` and `Math.max(x, y)` now share their per-digit tables.
+- **Mode-shifted rows:** a table row over a one-hot operand is m + Σ (row − m)·[y = b], with m the row's most common entry, because the indicators sum to 1. For comparison rows this halves the terms.
+
+Effect on two 12-bit digit inputs with four results (`[x > y, x === y, max, x <= y]`): server 112 → 62 ms; `lDot` 18 → 6, linear combinations 138 → 54.
+
+**Pitfall** (found by the 24-bit comparison test): writing a constant row as a trivial ciphertext gave that table's product a different message factor from its sibling indicators. A later linear combination of the indicators at the last level then needed scalars ~t/2 to align the factors, and the noise overflowed the single 31-bit limb. Constant rows now stay combinations of the indicators, which share one factor.
+
+The general hazard remains: combining values with different factors at level 1 costs log2(t) bits of noise. Factor choice in `lDot` (the first pair decides) could be made canonical per one-hot group.

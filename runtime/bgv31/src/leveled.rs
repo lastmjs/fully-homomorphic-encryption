@@ -1260,3 +1260,19 @@ mod t_dot {
             let bad2 = (0..N).filter(|&i| got[i] != c(2 * a[i] * b[i])).count(); println!("t {t} L {lv}: mul_sw+add bad {bad2}"); } }
     }
 }
+#[cfg(test)]
+mod lincomb_levels {
+    use super::*;
+    #[test] fn multi_level() {
+        let mut k = LCtx::new(5); let ev = k.evk(); let t = k.t as i64; let c = |v: i64| { let r = v.rem_euclid(t); if r > t / 2 { r - t } else { r } };
+        let m: Vec<Vec<i64>> = (0..4).map(|j| (0..N as i64).map(|i| (i * (j + 3)) % 5 - 2).collect()).collect();
+        let e: Vec<LCt> = (0..4).map(|j| k.encrypt(&m[j])).collect();
+        let x0 = e[0].clone_ct(); let x1 = k.mod_switch(&e[1]); let x2 = k.mul_sw(&e[2], &e[3], &ev); // level 4, fac != 1
+        let x3 = k.mul_const(&k.mod_switch(&k.mod_switch(&e[3])), 7); // level 3
+        let want = |ks: &[i64], c0: i64| -> Vec<i64> { (0..N).map(|i| c(ks[0] * m[0][i] + ks[1] * m[1][i] + ks[2] * m[2][i] * m[3][i] + ks[3] * 7 * m[3][i] + c0)).collect() };
+        for (ks, c0, sw) in [(vec![1i64, 1, 1, 1], 0i64, true), (vec![3, -2, 5, 1], 4, true), (vec![0, 1, 0, -1], 1, false), (vec![-1, 0, 1, 0], 0, true), (vec![1, 1, 1, 1], -1, false)] {
+            let r = k.lin_comb_sw(&[&x0, &x1, &x2, &x3], &ks, c0, &x0, sw); let got = k.decrypt(&r);
+            let w = want(&ks, c0); let bad = (0..N).filter(|&i| got[i] != w[i]).count(); assert_eq!(bad, 0, "ks {ks:?} c0 {c0} sw {sw} level {} fac {}", r.level(), r.fac);
+        }
+    }
+}

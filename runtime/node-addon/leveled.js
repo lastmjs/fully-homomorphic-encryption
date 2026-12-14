@@ -120,6 +120,15 @@ function compileLeveled1(fn, { arity, plainInputs = [], onehot = {}, elideRelin 
     while (stack.length) { const top = stack[stack.length - 1], [s, i] = top;
       if (i < s.args.length) { top[1]++; if (!seen.has(s.args[i])) stack.push([s.args[i], 0]); } else { stack.pop(); if (!seen.has(s)) { seen.add(s); order.push(s); } } }
     return order; };
+  // common subexpressions: one node per (op, operands, constants), e.g. the same digit table built by several comparisons
+  { const key = new Map(), ids = new Map(); let nid = 0; const idOf = (x) => { if (!ids.has(x)) ids.set(x, nid++); return ids.get(x); };
+    const ex = (e) => (e === undefined ? '' : JSON.stringify(e, (k, v) => (ArrayBuffer.isView(v) ? Array.from(v) : v)));
+    for (const s of topo()) { if (s === out || s.op === 'input' || s.op === 'plain' || s.op === 'ohinput') { idOf(s); continue; }
+      const k = `${s.op}|${s.args.map(idOf).join(',')}|${ex(s.extra)}`; const prev = key.get(k);
+      if (prev) ids.set(s, idOf(prev)); else { key.set(k, s); idOf(s); } }
+    const canon = new Map(); for (const [k2, s] of key) { void k2; canon.set(ids.get(s), s); }
+    const pick = (x) => canon.get(ids.get(x)) ?? x;
+    for (const s of topo()) s.args = s.args.map(pick); }
   // fusion: an add tree of (encrypted x plaintext) products becomes one plaintext dot (fused accumulation, one switch)
   { const isPlain = (x) => x.op === 'plain';
     const terms = (x) => { if (x.op === 'dotp') { const k = x.args.length / 2; return x.args.slice(0, k).map((e, i) => [e, x.args[k + i]]); }
@@ -343,8 +352,14 @@ class LServer {
   *#dotTable(xo, yo, i, ka, kb, vals, rowSwitch) { const c = this.ctx, xs = [], gs = [], need = [];
     for (let p = 0; p < ka; p++) { const row = vals.subarray(p * kb, (p + 1) * kb); if (!row.some((v) => v !== 0)) continue;
       const nz = []; for (let q = 0; q < kb; q++) if (row[q] !== 0) nz.push(q);
-      xs.push(xo[p][i]); if (nz.length === 1 && row[nz[0]] === 1) gs.push(yo[nz[0]][i]); // a lone 1 is the indicator itself
-      else { need.push([gs.length, ['lLinComb', c, yo.map((q) => q[i]), row, 0, rowSwitch]]); gs.push(null); } }
+      xs.push(xo[p][i]); if (nz.length === 1 && row[nz[0]] === 1) { gs.push(yo[nz[0]][i]); continue; } // a lone 1 is the indicator itself
+      // the indicators sum to 1: row = m + (row - m) for the most common entry m (fewer terms, e.g. comparison rows)
+      const cnt = new Map(); for (const v of row) cnt.set(v, (cnt.get(v) ?? 0) + 1); let m = 0; for (const [v, k] of cnt) if (k > (cnt.get(m) ?? 0)) m = v;
+      const r2 = m ? Int32Array.from(row, (v) => v - m) : row; const nz2 = []; for (let q = 0; q < kb; q++) if (r2[q] !== 0) nz2.push(q);
+      // (a constant row stays a combination of the indicators: a trivial ciphertext would carry factor 1, not the
+      // indicators' common factor, and products with different factors cannot be combined cheaply later)
+      if (!nz2.length) { need.push([gs.length, ['lLinComb', c, yo.map((q) => q[i]), row, 0, rowSwitch]]); gs.push(null); continue; }
+      need.push([gs.length, ['lLinComb', c, nz2.map((q) => yo[q][i]), Int32Array.from(nz2, (q) => r2[q]), m, rowSwitch]]); gs.push(null); }
     if (!xs.length) return n.lModSwitch(c, n.lMulScalar(c, xo[0][i], 0)); // f == 0 everywhere (same level as a product)
     const got = yield need.map((x) => x[1]); need.forEach(([k], j) => { gs[k] = got[j]; });
     return (yield [['lDot', c, xs, gs, this.evk]])[0]; }
