@@ -38,3 +38,15 @@ Elementwise encrypted ops (add, affine) in bgv31 run at memory bandwidth (≈ 11
 - All bgv31 tests pass at ℓ = 2, including the encrypted·encrypted dot and the degree-2 multiply: depth-1 products fit in 62 bits at these sizes.
 - At n = 2^20 the ℓ = 2 shared format fits in L3 (10 MB) and reads 1.7 ns for add. That is a cache effect, so the out-of-cache numbers above are the honest ones.
 - **Streaming linear encrypted ops at ≈ 2.6–3.6× of a warmed Node loop on one core**, with an exact standard-RLWE scheme.
+
+## Dot products by format (n = 2^22, out of cache)
+| Format | dot ns/elem | vs Node dot (1.5 ns) |
+|---|---|---|
+| ℓ = 3 ordinary (fused Karatsuba) | 6.5 | 4.3× |
+| ℓ = 3 shared mask | 6.6 | 4.4× |
+| **ℓ = 2 ordinary** | **4.1** | **≈ 2.7×** |
+| ℓ = 2 shared mask | 4.8 | 3.2× |
+
+- The shared-mask dot (`dot_shared`) is exact, using 9 products per 4N slots instead of 12. It isn't faster: 9 u64 accumulator planes per limb (≈ 1.2 MB) spill out of L2.
+- For dot products, the ordinary format at ℓ = 2 is best.
+- **Best measured one-core ratios vs warmed Node loops, exact RLWE:** sum ≈ 2.6×, dot (enc·enc) ≈ 2.7×, add ≈ 3.6×.

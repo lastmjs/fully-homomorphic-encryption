@@ -120,6 +120,52 @@ impl Ctx {
         }
         EVec { len: m.len(), cts }
     }
+    /// Dot product of two shared-mask vectors. Output (one block): parts [aa', d_1..d_SK, e_1..e_SK] where block i
+    /// decrypts as d_i + e_i s_i + (aa') s_i^2; slots of all blocks sum to <x, y>. The aa' term is shared by all i.
+    pub fn dot_shared(&self, x: &EVec, y: &EVec) -> EVec {
+        #[inline(always)] fn mont(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
+        let np = 1 + 2 * SK;
+        let mut f: Vec<Vec<Vec<u64>>> = (0..np).map(|_| (0..ELL).map(|_| vec![0u64; N]).collect()).collect();
+        for (a, b) in x.cts.iter().zip(&y.cts) { for l in 0..ELL {
+            let (q, qn) = (self.qs[l], self.qinv_neg[l]); let qq = q as u64;
+            let (aa, ab) = (&a[0][l][..N], &b[0][l][..N]);
+            { let o = &mut f[0][l][..N]; for t in 0..N { o[t] += mont(aa[t] as u64 * ab[t] as u64, q, qn); } }
+            for i in 0..SK {
+                let (bi, bj) = (&a[i + 1][l][..N], &b[i + 1][l][..N]);
+                let (lo, hi) = f.split_at_mut(1 + SK); let (od, oe) = (&mut lo[1 + i][l][..N], &mut hi[i][l][..N]);
+                for t in 0..N {
+                    let (u0, u1, v0, v1) = (bi[t] as u64, aa[t] as u64, bj[t] as u64, ab[t] as u64);
+                    let su = u0 + u1; let su = if su >= qq { su - qq } else { su }; let sv = v0 + v1; let sv = if sv >= qq { sv - qq } else { sv };
+                    od[t] += mont(u0 * v0, q, qn); oe[t] += mont(su * sv, q, qn); // Karatsuba middle: subtract d and aa' at the end
+                }
+            }
+        } }
+        let mut out: Vec<Vec<Vec<u32>>> = (0..np).map(|_| vec![]).collect();
+        for l in 0..ELL {
+            let qq = self.qs[l] as u64; let r = self.r_mod[l];
+            let v0: Vec<u64> = f[0][l].iter().map(|z| z % qq).collect();
+            out[0].push(v0.iter().map(|&z| (z * r % qq) as u32).collect());
+            for i in 0..SK {
+                let d: Vec<u64> = f[1 + i][l].iter().map(|z| z % qq).collect();
+                let e: Vec<u64> = f[1 + SK + i][l].iter().zip(&d).zip(&v0).map(|((z, a), b)| (z % qq + 2 * qq - a - b) % qq).collect();
+                out[1 + i].push(d.iter().map(|&z| (z * r % qq) as u32).collect()); out[1 + SK + i].push(e.iter().map(|&z| (z * r % qq) as u32).collect());
+            }
+        }
+        EVec { len: SK * N, cts: vec![out] }
+    }
+    /// Decrypt a dot_shared result and sum all slots (centered mod t).
+    pub fn decrypt_total_dot_shared(&self, v: &EVec) -> i64 {
+        let ct = &v.cts[0]; let mut tot: i64 = 0;
+        for i in 0..SK {
+            let blk = vec![ct[1 + i].clone(), ct[1 + SK + i].clone(), ct[0].clone()];
+            let sk = &self.shared[i];
+            let s2: Vec<Vec<u32>> = (0..ELL).map(|l| { let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &sk[l], &sk[l]); for z in o.iter_mut() { *z %= self.qs[l] } o }).collect();
+            let tmp = Ctx { qs: self.qs, plans: self.plans.clone(), tplan: self.tplan.clone(), qinv_neg: self.qinv_neg, r_mod: self.r_mod, r2_mont: self.r2_mont,
+                s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone(), s2], shared: vec![], rng: Rng::new() };
+            tot += tmp.decrypt_block(&blk).iter().sum::<i64>();
+        }
+        let r = tot.rem_euclid(T as i64); if r > T as i64 / 2 { r - T as i64 } else { r }
+    }
     pub fn decrypt_shared(&self, v: &EVec) -> Vec<i64> {
         let mut out = vec![];
         for ct in &v.cts { for i in 0..SK {
@@ -129,7 +175,7 @@ impl Ctx {
         out
     }
     fn decrypt_block_with(&self, ct: &Vec<Vec<Vec<u32>>>, sk: &Vec<Vec<u32>>) -> Vec<i64> {
-        let mut tmp = Ctx { qs: self.qs, plans: self.plans.clone(), tplan: self.tplan.clone(), qinv_neg: self.qinv_neg, r_mod: self.r_mod, r2_mont: self.r2_mont,
+        let tmp = Ctx { qs: self.qs, plans: self.plans.clone(), tplan: self.tplan.clone(), qinv_neg: self.qinv_neg, r_mod: self.r_mod, r2_mont: self.r2_mont,
             s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone()], shared: vec![], rng: Rng::new() };
         tmp.decrypt_block(ct)
     }
@@ -345,6 +391,8 @@ mod tests {
         let s = c.decrypt_shared(&c.add(&ex, &ey)); for i in 0..n { assert_eq!(s[i], x[i] + y[i]) }
         let mut sm = c.sum(&ex); sm.len = SK * N; let tot = c.decrypt_shared(&sm); let want: i64 = x.iter().sum(); let r = tot.iter().sum::<i64>().rem_euclid(T as i64);
         assert_eq!(r, want.rem_euclid(T as i64));
+        let dot: i64 = x.iter().zip(&y).map(|(a, b)| a * b).sum(); let w = dot.rem_euclid(T as i64); let w = if w > T as i64 / 2 { w - T as i64 } else { w };
+        assert_eq!(c.decrypt_total_dot_shared(&c.dot_shared(&ex, &ey)), w);
     }
     #[test] fn relin_free_depth() {
         let mut c = Ctx::new(); let n = N;
@@ -390,8 +438,8 @@ mod bench {
         let mut c = Ctx::new(); let n = 1usize << std::env::var("LOGN_ELEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(20); let x: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();
         let (a, b) = (c.encrypt(&x), c.encrypt(&x)); let (sa, sb) = (c.encrypt_shared(&x), c.encrypt_shared(&x));
         let tm = |f: &dyn Fn() -> EVec| { let _ = f(); let t = std::time::Instant::now(); for _ in 0..5 { let _ = f(); } t.elapsed().as_secs_f64() / 5.0 * 1e9 / n as f64 };
-        println!("add: ordinary {:.2} ns/elem, shared-mask {:.2}; sum: ordinary {:.2}, shared-mask {:.2}",
-            tm(&|| c.add(&a, &b)), tm(&|| c.add(&sa, &sb)), tm(&|| c.sum(&a)), tm(&|| c.sum(&sa)));
+        println!("add: ordinary {:.2} ns/elem, shared-mask {:.2}; sum: ordinary {:.2}, shared-mask {:.2}; dot: ordinary {:.2}, shared-mask {:.2}",
+            tm(&|| c.add(&a, &b)), tm(&|| c.add(&sa, &sb)), tm(&|| c.sum(&a)), tm(&|| c.sum(&sa)), tm(&|| c.dot(&a, &b)), tm(&|| c.dot_shared(&sa, &sb)));
     }
     #[test] #[ignore] fn time_mul_any() {
         let mut c = Ctx::new(); let n = 1usize << 20;
