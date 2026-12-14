@@ -156,3 +156,24 @@ Premium app, 16384 rows:
 | 2 (bits) | 6 | 8.6 MB | 119 ms |
 
 Over a 40 Mbit/s link, radix 4 saves about 2 s of upload for about 23 ms more server time. In a datacenter (1 Gbit/s) the options are about even.
+
+## Piecewise digit-separable functions
+
+A function is digit-separable in base B when f(x) = Σₖ hₖ(dₖ(x)), where dₖ is the k-th digit of x − lo. Over one-hot digits such a function costs nothing: it is a sum of plaintext maps of the indicators. This family includes:
+- linear functions;
+- floor division and remainders by divisors of B^k (floor(x/10) and x % 10 in base 10; floor(x/5) in base 10 = 2·floor(x/10) + floor(d₀/5));
+- digit sums;
+- anything per digit.
+
+`sepFit` splits the domain greedily into maximal runs that are separable modulo t. The test is exact Gaussian elimination mod t over the n·B one-hot features; consistency mod t is exactly what decryption needs, since results lie within ±t/2. Each run start costs one digitwise threshold (a balanced tree) and one product.
+
+**Layout choice:** `force` now chooses a value's layout among base `radix` (≤ 3 digits, any table), base `inputRadix` and base 10 (any number of digits, piecewise or separable only). The cost is estimated products plus `uploadWeight` (default 1) per uploaded ciphertext.
+
+Tax brackets with floor divisions (`(income, deps)`, 16384 rows; the refreshed taxable income now goes in base 10):
+
+| | server | total (local) | upload |
+|---|---|---|---|
+| before | 124 ms | 150 ms | 13.1 MB |
+| now | 30 ms | 49 ms | 8.6 MB |
+
+`uploadWeight = 4` shows that the model still ignores depth: it chose an L11 layout for the premium app (server 275 ms). Levels should enter the cost, since they multiply both compute and upload.

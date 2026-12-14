@@ -86,7 +86,28 @@ const isSym = (v) => v instanceof E || v instanceof U || v instanceof R || v ins
 const isNum = (v) => typeof v === 'number' || typeof v === 'boolean';
 const num = (v) => (typeof v === 'boolean' ? +v : v);
 
-function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4 }) {
+// Piecewise digit-separable fit: split [0, vals.length) into maximal runs on which vals[u] = sum_k h_k(digit_k(u))
+// (mod t) for base B and n digits; any such run costs nothing but its start indicator, since functions of one-hot
+// digits are free. Exact elimination mod t over the one-hot features (n * B unknowns). Returns the pieces
+// [{ start, h }] (h[k][v] mod t), or null when there are more than maxP pieces.
+function sepFit(vals, B, n, t, maxP = 8) {
+  const U = n * B, pieces = []; let u = 0;
+  const md = (x) => ((x % t) + t) % t; const inv = (a) => { let r = 1, b = md(a), e = t - 2; while (e > 0) { if (e & 1) r = (r * b) % t; b = (b * b) % t; e = Math.floor(e / 2); } return r; };
+  const mulm = (a, b) => Number((BigInt(a) * BigInt(b)) % BigInt(t)); // a, b < 2^20: exact in doubles as well, but keep it simple
+  while (u < vals.length) { const start = u; const rows = []; // basis rows: { piv, a: Float64Array(U) as residues, y }
+    const pivOf = new Map();
+    for (; u < vals.length; u++) { const a = new Array(U).fill(0); let x = u; for (let k = 0; k < n; k++) { a[k * B + (x % B)] = 1; x = Math.floor(x / B); } let y = md(vals[u]);
+      for (const rw of rows) { const c = a[rw.piv]; if (!c) continue; for (let i = 0; i < U; i++) if (rw.a[i]) a[i] = md(a[i] - mulm(c, rw.a[i])); y = md(y - mulm(c, rw.y)); }
+      let piv = -1; for (let i = 0; i < U; i++) if (a[i]) { piv = i; break; }
+      if (piv < 0) { if (y !== 0) break; continue; } // dependent: consistent, or the run ends here
+      const ip = inv(a[piv]); for (let i = 0; i < U; i++) if (a[i]) a[i] = mulm(a[i], ip); y = mulm(y, ip);
+      for (const rw of rows) { const c = rw.a[piv]; if (!c) continue; for (let i = 0; i < U; i++) if (a[i]) rw.a[i] = md(rw.a[i] - mulm(c, a[i])); rw.y = md(rw.y - mulm(c, y)); }
+      rows.push({ piv, a, y }); pivOf.set(piv, rows.length - 1); }
+    // a solution: free unknowns 0, pivots from their rows (rows are fully reduced)
+    const h = Array.from({ length: n }, () => new Array(B).fill(0)); for (const rw of rows) h[Math.floor(rw.piv / B)][rw.piv % B] = rw.y;
+    pieces.push({ start, h }); if (pieces.length > maxP) return null; }
+  return pieces; }
+function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4, uploadWeight = 1 }) {
   const check = (lo, hi, what) => {
     if (!wrap && (lo < -HALF || hi > HALF)) throw wrapErr(`${what}: the value may lie in [${lo}, ${hi}], outside +-${HALF} (plaintext modulus ${T}), so it could wrap. Narrow the input ranges, rescale, or pass { wrap: true } for modular arithmetic`);
     return [Math.max(lo, -HALF), Math.min(hi, HALF)]; };
@@ -120,6 +141,17 @@ function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4 }) {
           acc = acc ? acc.add(term) : term; }
         if (!acc) return c0; if (c0) acc = acc.add(c0);
         return mk(acc, lo, hi, 'piecewise'); } }
+    // piecewise digit-separable (floor division, remainders, digit sums, ... on pieces): free per piece but its start
+    { const sp = sepOf(r, f); if (sp && (n > 3 || sp.cost < tableCost(r))) { const cen = (v) => (v > T / 2 ? v - T : v);
+        const H = (h) => { let a = null, c = 0; r.digits.forEach((d, k) => { const hk = h[k].map(cen); const top = d.extra.hi;
+            if (hk.slice(0, top + 1).every((v) => v === hk[0])) { c += hk[0]; return; } const m = d.map((z) => hk[z]); a = a ? a.add(m) : m; });
+          return a ? (c ? a.add(c) : a) : c; };
+        let acc = H(sp.pieces[0].h);
+        for (let p = 1; p < sp.pieces.length; p++) { const ind = radixGt(r, r.lo + sp.pieces[p].start - 1); if (isNum(ind)) { if (num(ind)) acc = H(sp.pieces[p].h); continue; }
+          const df = sp.pieces[p].h.map((hk, k) => hk.map((v, z) => (v - sp.pieces[p - 1].h[k][z] + T) % T)); const dd = H(df);
+          const term = typeof dd === 'number' ? (dd ? ind.sym.mul(dd) : null) : ind.sym.mul(dd); if (!term) continue;
+          acc = typeof acc === 'number' ? term.add(acc) : acc.add(term); }
+        if (typeof acc === 'number') return acc; return mk(acc, lo, hi, 'separable'); } }
     const [d0, d1, d2] = r.digits; let sym;
     if (n === 1) sym = d0.map((a) => val(a));
     else if (n === 2) sym = table(d1, d0, (a, b) => val(a * B + b));
@@ -133,6 +165,13 @@ function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4 }) {
       if (!sym) return 0;
     } else throw new FheError(`a function of an encrypted value with ${n} digits: at most 3 digits (B^3 values)`);
     return mk(sym, lo, hi, 'table'); };
+  const sepMemo = new WeakMap();
+  const indCost = (n) => (n <= 1 ? 0 : 2 * n - 3); // one digitwise threshold (balanced tree)
+  const sepOf = (r, f) => { let m = sepMemo.get(r); if (!m) sepMemo.set(r, (m = new Map())); if (m.has(f)) return m.get(f);
+    const vals = []; for (let x = r.lo; x <= r.hi; x++) vals.push(num(f(x)));
+    const n = r.digits.length; const pieces = vals.length > 1 && vals.length <= 1 << 16 ? sepFit(vals, r.B, n, T, 6) : null;
+    const res = pieces ? { pieces, cost: (pieces.length - 1) * (indCost(n) + 1) } : null; m.set(f, res); return res; };
+  const tableCost = (r) => { const n = r.digits.length; return n === 1 ? 0 : n === 2 ? 2 : n === 3 ? 2 * (Math.floor((r.hi - r.lo) / r.B ** 2) + 1) + 1 : Infinity; };
   const piecewiseOk = (r, f) => { const vals = []; for (let x = r.lo; x <= r.hi; x++) vals.push(num(f(x)));
     const pcs = []; let st = 0; while (st < vals.length) { let en = st; if (en + 1 < vals.length) { const sl = vals[en + 1] - vals[en]; en++; while (en + 1 < vals.length && vals[en + 1] - vals[en] === sl) en++; } pcs.push(st); st = en + 1; }
     const n = r.digits.length; return pcs.length === 1 || (n >= 2 && (pcs.length - 1) * (n - 1) + (pcs.length - 1) <= 3 * n + 2); };
@@ -187,10 +226,11 @@ function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4 }) {
       let memo = null; const lin = () => (memo ??= arith(op, a, b));
       return new C(x, br, { lin, f: (z) => z }); } return null; };
   // rough cost (in relinearized products) of forcing a function f of a digit value r
-  const estR = (r, f) => { const n = r.digits.length; const vals = []; for (let x = r.lo; x <= r.hi; x++) vals.push(num(f(x)));
+  const estR = (r, f) => { const sp = sepOf(r, f); const e0 = estR0(r, f); return sp ? Math.min(sp.cost, e0) : e0; };
+  const estR0 = (r, f) => { const n = r.digits.length; const vals = []; for (let x = r.lo; x <= r.hi; x++) vals.push(num(f(x)));
     let P = 0, st = 0; while (st < vals.length) { let en = st; if (en + 1 < vals.length) { const sl = vals[en + 1] - vals[en]; en++; while (en + 1 < vals.length && vals[en + 1] - vals[en] === sl) en++; } P++; st = en + 1; }
     if (P === 1 || n === 1) return 0; if ((P - 1) * n <= 3 * n + 2) return (P - 1) * n;
-    return n === 2 ? 2 : 2 * (Math.floor((r.hi - r.lo) / r.B ** 2) + 1) + 1; };
+    return tableCost(r); };
   const estU = (u) => { if (isNum(u)) return 0; if (u instanceof R) return 0; if (u instanceof U && u.base instanceof R) return estR(u.base, u.f); return 4; };
   const REFRESH = 12; // a client refresh (round trip + re-encrypting digits), in products
   const forceCase = (c) => {
@@ -216,12 +256,15 @@ function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4 }) {
     if (!(v instanceof U)) return v;
     if (v.base instanceof R) return radixTable(v.base, v.f);
     const b = v.base, n = b.hi - b.lo + 1;
-    // a raw input compared with constants (piecewise functions) goes in small digits: fewer one-hot ciphertexts to upload
-    if (n > 4 && b.sym.op === 'input' && inputRadix && inputRadix < radix) { const r = redigit(b, b.lo, b.hi, inputRadix); if (piecewiseOk(r, v.f)) return radixTable(r, v.f); }
-    if (n > MAX_TABLE) return radixTable(redigit(b), v.f);
-    // a wide table (about 2 sqrt(n) products, deep) vs digits: free for a raw input (the client encodes them), else a refresh
-    if (n > (b.sym.op === 'input' ? 4 : 32) && !b.sym.onehot) { const lutCost = 2 * Math.ceil(Math.sqrt(n)); const r = redigit(b);
-      const reCost = (b.sym.op === 'input' ? 0 : REFRESH) + estR(r, v.f); if (reCost < lutCost) return radixTable(r, v.f); }
+    // digits: free for a raw input (the client encodes them), else a refresh. The layout (base) is the cheapest
+    // among: base radix (<= 3 digits, any table), base inputRadix and base 10 (piecewise or digit-separable only);
+    // each uploaded ciphertext (k - 1 per digit) counts uploadWeight products (default 1: ~320 KB vs ~3 ms).
+    if ((n > (b.sym.op === 'input' ? 4 : 32) || n > MAX_TABLE) && !b.sym.onehot) {
+      const cands = [redigit(b)]; for (const B of [inputRadix, 10]) if (B >= 2 && B < radix) cands.push(redigit(b, b.lo, b.hi, B));
+      const ups = (r) => r.digits.reduce((a, d) => a + d.extra.hi - d.extra.lo, 0);
+      let best = null, bc = Infinity; for (const r of cands) { const c = estR(r, v.f) + uploadWeight * ups(r); if (c < bc) { bc = c; best = r; } }
+      const lutCost = n > MAX_TABLE ? Infinity : 2 * Math.ceil(Math.sqrt(n));
+      if (best && (b.sym.op === 'input' ? 0 : REFRESH) + bc < lutCost) return radixTable(best, v.f); }
     if (n > MAX_TABLE) throw new FheError(`a comparison or function of an encrypted value in [${b.lo}, ${b.hi}] needs a table of ${n} entries (at most ${MAX_TABLE}). Narrow its range (input ranges, or Math.min/Math.max to clamp first)`);
     const vals = []; for (let x = b.lo; x <= b.hi; x++) { const r = num(v.f(x)); if (!Number.isInteger(r)) throw new FheError(`a function of an encrypted value gave ${r} for input ${x}: only integers can be encrypted (use Math.floor/Math.round)`); vals.push(r); }
     if (vals.every((r) => r === vals[0])) return vals[0]; // constant function: no table needed
@@ -331,7 +374,7 @@ function compileJS(fn, opts = {}) {
     catch (e) { if (!(e instanceof FheError && e.wrapError && i + 1 < ts.length)) throw e; }
     finally { T = pT; HALF = pH; } }
 }
-function compileJS1(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, scope = {}, radix = 16, inputRadix = 4 } = {}) {
+function compileJS1(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, scope = {}, radix = 16, inputRadix = 4, uploadWeight = 1 } = {}) {
   if (!Number.isInteger(radix) || radix < 2 || radix > 64) throw new FheError('radix: 2..64');
   const source = typeof fn === 'function' ? fn.toString() : String(fn);
   const { code, params } = rewrite(source);
@@ -341,7 +384,7 @@ function compileJS1(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, s
       if (hi - lo >= radix ** 3) throw new FheError(`input ${params[i]}: at most ${radix ** 3} values as digits (3 digits of base ${radix}); pass a larger radix`); return; }
     if (d && d.plain) { if (!Array.isArray(d.plain) || d.plain.length !== 2) throw new FheError(`input ${params[i]}: { plain: [lo, hi] }`); plainInputs.push(i); } else if (d && d.onehot) onehot[i] = d.onehot;
     else if (!Array.isArray(d) || d.length !== 2 || !d.every(Number.isSafeInteger) || d[0] > d[1]) throw new FheError(`input ${params[i]}: a range [lo, hi] of integers`); });
-  const rt = makeRuntime({ wrap, maxLength, radix, inputRadix });
+  const rt = makeRuntime({ wrap, maxLength, radix, inputRadix, uploadWeight });
   const names = Object.keys(scope).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k) && !['__fhe', 'Math', 'sum'].includes(k));
   const make = new Function('__fhe', 'Math', 'sum', ...names, `"use strict"; return (${code});`); // eslint-disable-line no-new-func
   const user = make(rt.h, rt.M, rt.sum, ...names.map((k) => scope[k]));
