@@ -19,6 +19,7 @@
 **Track S (strong noise-free; the north star).** Search for structures with easy CDH without easy DL. Concrete sub-targets:
 - S1. "CDH via a different mechanism": structures where the product of exponents comes from **composition of maps** rather than from computing logs. E.g., groups of the form Aut(X) where exponentiation by a is a map φ_a that can be composed. Composition φ_a ∘ φ_b = φ_{ab} is easy if maps are encoded as **compact canonical objects closed under composition**. Need: Enc(a) := φ_a with compact canonical form, φ_a + φ_b also computable, and the order hidden. Candidates to check: endomorphism rings of hidden-order objects with compact canonical endomorphism encodings (Drinfeld modules? polynomial composition rings modulo a hidden ideal?).
 - S2. Look at Drinfeld modules over F_q[T] modulo a hidden ideal. The Carlitz module gives a ring action of F_q[T] by additive polynomials, and composition of additive (linearized, p-) polynomials is a non-commutative ring operation. Is there a hidden-characteristic version?
+- (S1 and S2 were examined in note 21: both dead.)
 - S3. Keep the attack bench: every candidate must be attacked against B1–B8, L1–L5, Thms 7, 10–12, Prop. 9, and the dimension-count attack (R4).
 
 **Track C (free-noise; needed for the near-native goal).** The cost of the CPRG. Lower and upper bounds on the work and latency of one gate refresh from (R)LWE.
