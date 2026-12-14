@@ -127,5 +127,33 @@ So <b>no algebraic encoding supports both addition and multiplication while keep
 <li><b>An efficient group of squarefree composite order with easy CDH and hard DL.</b> This would give fast, strong noise-free FHE that is classically secure.</li>
 <li><b>A much cheaper refresh step than blind rotation.</b> This would give fast "free-noise" FHE that can be post-quantum.</li>
 </ol>
+
+<h2>7. Additions (notes 13–17)</h2>
+<div class="thm"><b>The componentwise lens (note 13).</b> In door 1, AND needs a public map that is <i>non-affine</i> and also <i>respects the hidden CRT decomposition</i>. Every known operation of that kind fails in one of three ways:
+<ul>
+<li>it lands in a different group (pairings);</li>
+<li>it leaks a factor (gcd-type maps);</li>
+<li>it is the decryption itself (computing element orders).</li>
+</ul></div>
+<div class="thm"><b>Proposition 14 (security ceiling) [proved sketch].</b> A CDH oracle on a group of squarefree order N lets an attacker solve discrete logs in ECM time L<sub>p</sub>[1/2, √2]. So door 1 can't beat RSA-scale parameters (prime factors of about 1536 bits or more).</div>
+<div class="thm"><b>Cost floors (note 14).</b>
+<ul>
+<li>A door-1 scheme performs one roughly 3072-bit group operation per plaintext word operation. That is at least about 10<sup>3</sup>× slower than native for sequential code: the <i>real-time</i> rung, not near-native.</li>
+<li>Packing more plaintext into each ciphertext doesn't rescue it. Each slot needs a large prime factor (64-bit slots fall to Pollard rho in 2<sup>32</sup> steps), so the rate stays low.</li>
+<li><b>Near-native (about 10×) is only plausible for packed (SIMD) schemes with constant ciphertext expansion</b>, combined with compiler vectorization. Today those are lattice schemes, which need cheap refresh (door 2).</li>
+</ul></div>
+<div class="thm"><b>Another break: Leonardi–Ruiz-Lopez over C<sub>2</sub><sup>λ</sup> (note 15) [proved, implemented].</b> LRL encryption is exactly a subgroup-membership scheme, so explicit vector groups fall to Gaussian elimination. The attack decided 200/200 challenges at λ = 128 and λ = 256. This answers the open candidate in arXiv 2302.12867, §6.</div>
+<div class="box"><b>Prior-art table (note 17).</b> Every published noise-free proposal falls into one of three groups:
+<ul>
+<li>it is broken by linear or polynomial structure (RAD, Polly Cracker, MORE, OctoM/JordanM, Hriljac);</li>
+<li>it reduces to computable subgroup membership (LRL);</li>
+<li>it rests on hiding the presentation of a small explicit group: Nuida, and GRAFHEN, whose larger instances are open but which is classical-only at best.</li>
+</ul>
+The one exception is iO-based FHE, which is secure but impractical.</div>
+<h2>8. Strategic conclusion for the end goal</h2>
+<ol>
+<li><b>Door 1</b> (a squarefree-order group with easy CDH and hard DL) would give the first practical noise-free FHE, at roughly 10<sup>3</sup>× slowdown. That is a 10<sup>5</sup>–10<sup>6</sup>× improvement on TFHE for word arithmetic. It remains the main noise-free research target, and it is an open problem.</li>
+<li><b>Near-native (10×)</b> also needs packing plus a refresh step that is cheap per slot. That is a separate research track (door 2), and both tracks are needed for the final goal.</li>
+</ol>
 <p class="small">Many citations are from abstracts or search summaries. Several key PDFs (on ePrint) were not reachable from this environment. Items marked [cited] should be checked against the full papers before publication.</p>
 </body></html>
