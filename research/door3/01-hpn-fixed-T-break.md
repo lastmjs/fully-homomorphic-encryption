@@ -41,3 +41,18 @@ So the attacker faces a **noisy linear system** over F_p with (t+2)·|F|^m unkno
 **Next door-3 question:** are these sparse rows (one-hot over a permuted domain) easier than generic sparse LPN? Over F_p with p > 2, the constant-term structure (Σ_s λ_s = 0 relations from h = 1) gives free equations.
 
 **Linearization for random T is too expensive.** Every real query has some (t+2)-subset S ⊆ T_α, so Π_{|S|=t+2} L_S(e_α) = 0 holds for all queries. That polynomial has degree C(k, t+2) in k·|F|^m unknowns, and Arora–Ge linearization needs (k|F|^m)^{C(k,t+2)} monomials. With k ≈ 2t and t ≈ log N/log log N, that is super-polynomial. **Random T survives this.** Any attack has to exploit the one-hot or permutation structure more cleverly.
+
+## The current general conjecture resists the scalar-kernel attack by design
+The current **permuted puzzles conjecture** (Conj. 3.3, as restated in Christ–Golowich–Gunn–Moitra–Wichs, arXiv 2512.08918):
+- one global permutation π of [n] × F_q;
+- each sample takes c ← C (any linear code with dual distance d = λ^{Ω(1)}) and m ≤ (1 − Ω(1))n random indices, and outputs (π(i_j, c_{i_j}))_j;
+- the question is whether this is distinguishable from the same with uniform c.
+
+The scalar-kernel analog sets v(π(i, a)) = w_i·a with w ∈ C^⊥. The relation Σ_j v(y_j) = 0 holds only when the sample's indices cover supp(w), which has size ≥ d. A random m-subset covers it with probability ≈ (m/n)^d, which is negligible. **Dual distance plus fresh random index subsets is exactly what kills this attack.** It is the same mechanism as random T in CHR. Fixed-T CHR failed because its "subset" was fixed.
+
+Known breaks of earlier versions:
+- the toy conjecture (rank attack, Blackwell–Wootters and BHMW);
+- noise plus index permutation without an alphabet permutation (low-degree annihilating polynomials, their Thm 4.5);
+- a footnote reporting that the "low-degree conjecture" is false for k > 1.
+
+**Status of door 3:** the general permuted-puzzles conjecture is live. Attacking it would need nonlinear invariants surviving random subsets, a hard target. Parked as a long-horizon attack-track item.
