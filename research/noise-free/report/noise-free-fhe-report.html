@@ -216,13 +216,15 @@ The one exception is iO-based FHE, which is secure but impractical.</div>
 <p>runtime/bgv31 is my own secret-key RNS-BGV in Rust: N = 2<sup>14</sup>, 31-bit NTT primes, ternary secret, centered-binomial error, OS CSPRNG, ChaCha20-seeded masks (RFC 8439 vector checked). It is exposed to Node.js through an N-API addon with a <code>Client</code>/<code>Server</code> API, and the server needs no key. All results below are verified equal to plain JavaScript.</p>
 <table>
 <tr><th>Capability</th><th>Measured</th></tr>
-<tr><td>Sum / enc·enc dot / add / elementwise multiply (one core, vs warmed Node loops, n = 2<sup>22</sup>)</td><td>3.8× / 2.5× / 5.7× / 8.8×</td></tr>
+<tr><td>Sum / enc·enc dot / add / elementwise multiply (one core, vs warmed Node loops, n = 2<sup>22</sup>)</td><td>1.1× / 2.0× / 5.7× / 8.8–9.6×</td></tr>
 <tr><td>Relinearization-free polynomials (key holder decrypts with powers of s)</td><td>degree ≤ 6 at 5 limbs (exact); generic kernel ≈ 40×</td></tr>
 <tr><td>Large totals via CRT over two 30-bit plaintext primes</td><td>exact up to ≈ 2<sup>60</sup>; analytics on 1M encrypted rows</td></tr>
 <tr><td>Range queries via encrypted thermometer columns</td><td>exact, ≈ 3× a branchy JS loop</td></tr>
 <tr><td>Query-time comparisons via one-hot digit encoding (degree D, no refresh)</td><td>exact; ≈ 1 µs per element (≈ 20× cheaper than a general FHE comparison)</td></tr>
 <tr><td>Client/server over HTTP with validated, seeded serialization</td><td>upload ≈ 12 B per element</td></tr>
+<tr><td>Encrypted linear regression (sufficient statistics, CRT, n = 2<sup>18</sup>, d = 6)</td><td>exact statistics; 8.8× warmed JS</td></tr>
+<tr><td>Deep programs via client-aided refresh (online key holder; planner + HTTP protocol)</td><td>refresh 135 ns per element; (x·y)<sup>8</sup> + 2x + 1 exact</td></tr>
 </table>
-<p><b>Scope:</b> single user, results returned to the key holder, one multiplicative level at near-native speed and bounded degree beyond. Not covered: server-side state reused at unbounded depth, data-dependent control flow on server-computed values, and random memory access (doors 1–3). An independent code review of the backend is in progress.</p>
+<p><b>Scope:</b> single user, results returned to the key holder, one multiplicative level at near-native speed and bounded degree beyond. Not covered: server-side state reused at unbounded depth, data-dependent control flow on server-computed values, and random memory access (doors 1–3). An independent code review of the backend found seven issues (including one silent wrong-answer bug in scalar ops); all are fixed with regression tests. CCA-style key recovery remains inherent if a server can observe decryption outcomes.</p>
 <p class="small">Many citations are from abstracts or search summaries. Several key PDFs (on ePrint) were not reachable from this environment. Items marked [cited] should be checked against the full papers before publication.</p>
 </body></html>

@@ -18,10 +18,12 @@
 
 ## Status snapshot (2026-12-14, end of day)
 - **Near-native today (single user, results to the key holder, one core, vs warmed Node loops, verified):**
-  - sum 3.8×, encrypted·encrypted dot 2.5×, add 5.7×, elementwise mul 8.8×, fused affine 8.4×;
+  - sum 1.1×, encrypted·encrypted dot 2.0×, add 5.7×, elementwise mul 8.8–9.6×, fused affine 8.4–9.0× (after kernel fixes, ℓ = 2, 2^22);
+  - encrypted linear regression via sufficient statistics (CRT, exact) 8.8×;
   - range/filter queries via encoding-side indicators ≈ 3×;
   - 2^60 totals via CRT;
   - HTTP client/server with seeded uploads.
+- **Deep programs, single online user:** client-aided refresh with planner support and an HTTP protocol. Refresh costs 135 ns per element; worth it only when refreshed state ≪ data (note 11).
 - **Moderate:** relin-free polynomial degree ≤ 6 (ℓ = 5): ≈ 40× with the generic kernel, ≈ 12× modeled with fused kernels.
 - **Far:** server-side state reuse beyond degree 6 (relin + refresh); data-dependent branches (comparison ≈ 10⁴× a native branch); random memory access.
 - **Theory:** door 1 (noise-free ×) is equivalent to an efficient Verheul / FAPI map at composite order with hidden factors. 20 candidate families are dead; it remains open.
