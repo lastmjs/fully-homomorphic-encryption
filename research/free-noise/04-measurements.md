@@ -122,3 +122,4 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 - encrypted × encrypted ≈ 600×.
 
 Linear and aggregate JS workloads on encrypted data are **within 10× of plain Node today**, before any refresh is needed. The affine number is library overhead: plaintext-scalar multiplication through a full plaintext encoding.
+- Checked with `Float64Array` instead of JS arrays: sum 6.4 ms, affine 1.40 ms, dot 9.3 ms, mul 1.80 ms. **The ratios stand** (sum ≈ 5×, dot ≈ 5×, affine ≈ 74×, ct × ct ≈ 770×). JS reductions run at ≈ 3.5–9 ns per element (a serial dependency chain, no SIMD), which is why aggregation is already near-native relative to Node.
