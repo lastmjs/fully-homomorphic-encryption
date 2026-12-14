@@ -154,11 +154,17 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     return null; };
   // a computed wide value as digits: cut here; the key holder re-encodes it (3 digits of a base >= radix)
   const digCache = new WeakMap();
-  const redigit = (e) => { if (digCache.has(e)) return digCache.get(e);
-    const n = e.hi - e.lo + 1; let B = radix; while (B ** 3 < n) B++;
+  const redigit = (e, lo = e.lo, hi = e.hi) => { // (over [lo, hi] containing e's range: two values can share a layout)
+    let mc = digCache.get(e); if (!mc) digCache.set(e, (mc = new Map())); const key = `${lo},${hi}`; if (mc.has(key)) return mc.get(key);
+    const n = hi - lo + 1; let B = radix; while (B ** 3 < n) B++;
     const nd = Math.max(1, Math.ceil(Math.log(n) / Math.log(B) - 1e-9));
-    const r = new R(Array.from({ length: nd }, (_, k) => new LSym('digits', [e.sym], { lo: 0, hi: k === nd - 1 ? Math.min(B - 1, Math.floor((e.hi - e.lo) / B ** k)) : B - 1, B, off: e.lo, k })), B, e.lo, e.hi);
-    digCache.set(e, r); return r; };
+    const r = new R(Array.from({ length: nd }, (_, k) => new LSym('digits', [e.sym], { lo: 0, hi: k === nd - 1 ? Math.min(B - 1, Math.floor((hi - lo) / B ** k)) : B - 1, B, off: lo, k })), B, lo, hi);
+    mc.set(key, r); return r; };
+  // two raw inputs as digits over their common range (the client encodes them: no refresh), else null
+  const asDigitPair = (a, b) => { const raw = (v) => v instanceof E && v.sym.op === 'input';
+    const dig = (v) => (v instanceof R ? v : raw(v) ? v : null); const x = dig(a), y = dig(b); if (!x || !y || (x instanceof R && y instanceof R)) return null;
+    if (x instanceof R || y instanceof R) return null; // mixed layouts: not handled
+    const lo = Math.min(x.lo, y.lo), hi = Math.max(x.hi, y.hi); return [redigit(x, lo, hi), redigit(y, lo, hi)]; };
   // distinct values of a lazy function over its base's domain (null when too many or not enumerable)
   const valuesOf = (u, max = 8) => { if (!(u instanceof U)) return null; const b = u.base; if (b.hi - b.lo + 1 > 4096) return null;
     const set = new Set(); for (let x = b.lo; x <= b.hi; x++) { set.add(num(u.f(x))); if (set.size > max) return null; } return [...set]; };
@@ -257,7 +263,8 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
       if ((op === '/' || op === '%') && isSym(b)) throw new FheError(`dividing by an encrypted value is not supported (${op})`);
       const l = lazy([a, b], JSOP[op]); if (l !== null) return l;
       // comparisons of two different encrypted values: compare their difference (one base)
-      if (['<', '<=', '>', '>=', '==', '===', '!=', '!=='].includes(op)) { const d = arith('-', a, b); return lazy([d, 0], JSOP[op]); }
+      if (['<', '<=', '>', '>=', '==', '===', '!=', '!=='].includes(op)) { const pr = asDigitPair(a, b); if (pr) { const rc = radixCmp(op, pr[0], pr[1]); if (rc !== null) return rc; }
+        const d = arith('-', a, b); return lazy([d, 0], JSOP[op]); }
       throw new FheError(`${op} of two different encrypted values is not supported`); },
     cond(c) { if (isSym(c)) throw new FheError('an if/while/for condition depends on an encrypted value: use the ternary operator a ? b : c (both branches are computed), and keep loop bounds plain'); return c; },
     un(op, a) { if (!isSym(a)) return op === '-' ? -a : op === '+' ? +a : !a;
@@ -283,6 +290,7 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
   // Math with encrypted-aware functions (min/max with several bases use one table of a difference)
   const M = Object.create(Math);
   for (const k of Object.getOwnPropertyNames(Math)) if (typeof Math[k] === 'function') M[k] = (...xs) => { if (!xs.some(isSym)) return Math[k](...xs);
+    if ((k === 'max' || k === 'min') && xs.length === 2 && asDigitPair(xs[0], xs[1])) xs = asDigitPair(xs[0], xs[1]);
     if ((k === 'max' || k === 'min') && xs.length === 2 && sameLayout(xs[0], xs[1])) { const [x, y] = xs; const c = radixGt2(x, y); // c ? x : y for max
       const [p, q] = k === 'max' ? [x, y] : [y, x]; return h.op('+', h.op('*', c, h.op('-', toE(p), toE(q))), toE(q)); }
     { const l = lazy(xs, Math[k]); if (l !== null) return l; }
