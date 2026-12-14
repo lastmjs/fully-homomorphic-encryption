@@ -46,7 +46,7 @@ const lutDepth = (pts) => { let mx = 0; for (let d = 0; d < pts; d++) mx = Math.
 class LSym {
   constructor(op, args, extra) { this.op = op; this.args = args; this.extra = extra; }
   #v(o) { if (o instanceof LSym) return o.#val(); if (Number.isSafeInteger(o)) return o; throw new TypeError('expected an encrypted value or a safe integer'); }
-  get onehot() { return this.op === 'ohinput' || this.op === 'ohgen' || this.op === 'ohmapoh'; }
+  get onehot() { return this.op === 'ohinput' || this.op === 'ohgen' || this.op === 'ohmapoh' || this.op === 'digits'; }
   #val() { if (!this.onehot) return this; if (!this.asValue) this.asValue = this.map((v) => v); return this.asValue; }
   add(o) { const t = this.#val(); o = this.#v(o); return typeof o === 'number' ? new LSym('addc', [t], o) : new LSym('add', [t, o]); }
   sub(o) { const t = this.#val(); o = this.#v(o); return typeof o === 'number' ? new LSym('addc', [t], -o) : new LSym('sub', [t, o]); }

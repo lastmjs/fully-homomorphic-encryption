@@ -206,6 +206,11 @@ client.decrypt(out);                                // Int32Array, exact (values
   - `+ - *` on encrypted values are real products, with the value ranges tracked. A possible wrap mod t is refused unless `{ wrap: true }`.
   - Comparisons, ternaries, `&& || !`, `Math.*`, `/` and `%` by constants, and your own functions of one encrypted value build a lazy function. It becomes one table lookup (at most 1025 entries) only when it meets another encrypted value or is returned. A whole loop over one value therefore collapses into a single table, and on a one-hot input everything is free.
   - `if`/`while` on an encrypted value, division by an encrypted value, and tables that are too wide are refused with a hint.
+  - **Digit inputs** (`{ digits: [lo, hi] }`, base `radix` = 16, at most 3 digits) arrive as one-hot digits.
+    - Comparisons with constants or with another digit value are digitwise (n − 1 products), and so are `Math.min`/`max`.
+    - Any other function of the value is a nested one-hot table, at depth ≤ 2.
+    - A *computed* value too wide for a table is cut there, and the key holder re-encodes it as digits during the refresh.
+    - `examples/radix_compare.js`: `min(x, 2000)` on x ∈ [0, 4095] takes 26 ms per 16384 slots at L=4. A single LUT over 1025 values takes 4.5 s at L=13.
   - The output is a segmented program, so any depth works. `tests/jsfront.js` checks 14 programs against the same function run natively, plus 5 refusals.
 - **Any depth** (`node-addon/segmented.js`). `compileSegmented(fn, { maxDepth })` splits a program at refresh points into leveled segments of at most `maxDepth` levels, each with its own keys. `new SegClient(prog).run(inputs, (k, enc) => server_k(enc))` drives the segments. Between segments the key holder decrypts the values that cross a cut and encrypts them afresh, one-hot values as one-hot. Over HTTP each segment is a `/leveled/keys` session (`examples/leveled_client.js`). `tests/segmented.js` checks five programs, including a LUT applied 5 times (5 segments) and a running max over one-hot digits whose one-hot values cross cuts.
 - **Affine folding into tables.** `lut` over `k·x + c` becomes a `lut` over `x` on the preimage domain. That saves the scale's level and shrinks the table.

@@ -53,6 +53,9 @@ function compileSegmented(fn, { arity, plainInputs = [], onehot = {}, maxDepth =
   const seg = new Map(), dep = new Map();
   for (const s of order) {
     if (LEAF.has(s.op)) continue;
+    // digit k of a computed value: the key holder re-encodes it as one-hot during a refresh, so it is an input of
+    // a segment after its operand's
+    if (s.op === 'digits') { const a = s.args[0]; seg.set(s, LEAF.has(a.op) ? 0 : seg.get(a) + 1); dep.set(s, 0); continue; }
     let k = 0; for (const a of s.args) if (!LEAF.has(a.op)) k = Math.max(k, seg.get(a));
     const d = (kk) => Math.max(0, ...s.args.map((a) => (LEAF.has(a.op) || seg.get(a) < kk ? 0 : dep.get(a)))) + inc(s);
     let dd = d(k); if (dd > maxDepth) { k++; dd = d(k); }
@@ -64,8 +67,9 @@ function compileSegmented(fn, { arity, plainInputs = [], onehot = {}, maxDepth =
   // values that cross into segment k (computed earlier) and values each segment must hand back
   const outSet = new Set(outs); const needOut = Array.from({ length: nseg }, () => new Set());
   const segIns = Array.from({ length: nseg }, () => []); const addIn = (k, v) => { if (!segIns[k].includes(v)) segIns[k].push(v); };
-  for (const s of order) { if (LEAF.has(s.op)) continue; const k = seg.get(s);
-    for (const a of s.args) { if (LEAF.has(a.op)) addIn(k, a); else if (seg.get(a) < k) { addIn(k, a); needOut[seg.get(a)].add(a); } } }
+  for (const s of order) { if (LEAF.has(s.op) || s.op === 'digits') continue; const k = seg.get(s);
+    for (const a of s.args) { if (a.op === 'digits') { addIn(k, a); const b = a.args[0]; if (!LEAF.has(b.op)) needOut[seg.get(b)].add(b); continue; }
+      if (LEAF.has(a.op)) addIn(k, a); else if (seg.get(a) < k) { addIn(k, a); needOut[seg.get(a)].add(a); } } }
   for (const o of outs) if (!LEAF.has(o.op)) needOut[seg.get(o)].add(o); else throw new Error('returning an input as is');
   const segments = [];
   for (let k = 0; k < nseg; k++) {
@@ -73,8 +77,8 @@ function compileSegmented(fn, { arity, plainInputs = [], onehot = {}, maxDepth =
     if (!outList.length) continue; // nothing needed from this segment (cannot happen for a connected graph)
     const crossOH = (v) => !LEAF.has(v.op) && v.onehot; // a one-hot value crossing a cut is refreshed as one-hot
     const segPlain = ins.map((v, i) => (v.op === 'plain' ? i : -1)).filter((i) => i >= 0);
-    const segOH = Object.fromEntries(ins.map((v, i) => [i, v]).filter(([, v]) => v.op === 'ohinput' || crossOH(v)).map(([i, v]) => [i, [v.extra.lo, v.extra.hi]]));
-    const body = order.filter((s) => seg.get(s) === k);
+    const segOH = Object.fromEntries(ins.map((v, i) => [i, v]).filter(([, v]) => v.op === 'ohinput' || v.op === 'digits' || crossOH(v)).map(([i, v]) => [i, [v.extra.lo, v.extra.hi]]));
+    const body = order.filter((s) => seg.get(s) === k && s.op !== 'digits');
     const f = (...x) => { const val = new Map(ins.map((v, i) => [v, x[i]]));
       for (const s of body) val.set(s, rebuild(s, s.args.map((a) => val.get(a))));
       // one-hot values handed to a later segment travel as their value (the client re-encodes them)
@@ -91,14 +95,18 @@ class SegClient {
   keys(k) { return this.clients[k].keys(); }
   /** server(k, encryptedInputs) -> encrypted outputs of segment k (an array, as LServer.run returns for multi-output plans) */
   async run(inputs, server) {
-    const { prog } = this; if (inputs.length !== prog.arity) throw new Error(`expected ${prog.arity} inputs`);
+    const { prog } = this; if (prog.prepare) inputs = prog.prepare(inputs);
+    if (inputs.length !== prog.arity) throw new Error(`expected ${prog.arity} inputs`);
     const plainVal = new Map(); // node -> plaintext Int32Array (originals and every value handed back)
     const leaves = new Map(); // input nodes by index
     for (const s of prog.segments) for (const v of s.ins) if (v.index !== undefined && ['input', 'plain', 'ohinput'].includes(v.op)) leaves.set(v.index, v);
     for (const [i, v] of leaves) plainVal.set(v, Int32Array.from(inputs[i]));
     let stats = { segments: prog.segments.length, refreshed: 0, ms: 0 };
     for (let k = 0; k < prog.segments.length; k++) { const sg = prog.segments[k], cl = this.clients[k];
-      const enc = sg.ins.map((v) => { const x = plainVal.get(v); if (!x) throw new Error('internal: missing value');
+      const enc = sg.ins.map((v) => {
+        if (v.op === 'digits') { const src = plainVal.get(v.args[0]); if (!src) throw new Error('internal: missing value'); const { B, off, k: dk, lo: dl, hi: dh } = v.extra;
+          stats.refreshed++; return cl.encrypt(src.map((y) => Math.floor((y - off) / B ** dk) % B), { onehot: [dl, dh] }); }
+        const x = plainVal.get(v); if (!x) throw new Error('internal: missing value');
         if (v.op === 'plain') return x; if (v.op === 'input') return cl.encrypt(x);
         if (v.onehot) { if (v.op !== 'ohinput') stats.refreshed++; return cl.encrypt(x, { onehot: [v.extra.lo, v.extra.hi] }); }
         stats.refreshed++; return cl.encrypt(x); });
