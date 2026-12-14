@@ -75,3 +75,24 @@ How the last step works: `risk(age)` takes 3 values, so `income · risk` stays a
 What remains:
 - **Client:** 80 one-hot encryptions per batch. Possible cuts: seed-compressed masks, or deriving the last indicator as 1 − Σ others.
 - **Server:** about 10 products at L=5.
+
+## Cost model: digits by default
+
+`compileJS` now chooses an encoding per nonlinear step with a rough cost model counted in relinearized products. A client refresh is priced at 12, standing in for a round trip plus re-encryption.
+- **Table over a raw input:** a wide LUT over n values costs about 2√n products at high depth. Digits are free when the value is a raw input (the client encodes them), so raw inputs switch to digits for any table over more than 4 values.
+- **Table over a computed value:** a refresh is used only when it costs less than the LUT.
+- **Case split vs refresh:** a case split (Σ_v [sel = v]·branch_v) keeps the linear expression it came from. When forced, it compares the branch costs, estimated by counting linear pieces of each branch over its digits, with a refresh plus one function of the re-digitized expression.
+- **Cheap shapes:** affine functions of computed values (including all functions of booleans) need no table. A select's range is the union of its branches, so later tables stay narrow.
+- **Two raw inputs:** comparisons and min/max are digitwise over the inputs' common range.
+
+`tests/jsfront.js`, plain encrypted inputs, 5000 rows (a 16384-slot batch), local:
+
+| program | before (wide LUTs) | now |
+|---|---|---|
+| ternary chain on one value | 308 ms | 18 ms |
+| user function of one value | 296 ms | 13 ms |
+| relu, clamp, integer division | 130 ms | 12 ms |
+| logic `&& || !` over two values | 798 ms | 37 ms |
+| scoring with plain inputs | 2280 ms | 57 ms |
+| `v = (v·y) % 13 + x`, 4 times | 1500 ms | 305 ms |
+| tax brackets with a dependants deduction (digit inputs) | — | 215 ms (2 segments) |
