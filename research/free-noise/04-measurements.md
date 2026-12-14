@@ -184,3 +184,17 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - Bootstrap 10.8 s (−12%). The 16384-slot run exceeded the 6 GB cap.
 - **Not viable.** Precision requirements pin the modulus, and the modulus pins N. That is another sign that refresh cost is structural.
 - 8192 and 16384 slots (level budget {4,4}, dnum = 2) both exceeded the 6 GB cap. **On this machine's job budget, 4096 slots is the largest measurable CKKS bootstrap at 128-bit security.** Memory, not just time, is a binding constraint for refresh on commodity boxes: rotation keys scale with slots × levels.
+
+### CKKS functional bootstrapping (LUT at refresh cost), OpenFHE v1.6.1 EvalFBT, 1 thread, `ofhe-bench/fbt_bench`
+| Setting | Slots | Time | Per slot | RSS |
+|---|---|---|---|---|
+| Boolean LUT, toy params (N = 4096, no security) | 1024 | 0.43 s | 416 µs | — |
+| Boolean LUT, **128-bit**, N = 2^15 | 4096 | 4.2 s | 1017 µs | 2.5 GB |
+| Boolean LUT, **128-bit**, N = 2^15 | 16384 | 6.4 s | 389 µs | 3.4 GB |
+| Boolean LUT, **128-bit**, N = 2^15, fully packed | 32768 | 6.5 s | **198 µs** | 3.4 GB |
+| Boolean LUT, 128-bit, N = 2^16 | 4096 | 8.9 s | 2172 µs | 5.0 GB |
+| 8→4-bit LUT, toy params | 8 | 1.5 s | — | — |
+
+- All outputs were exact (max error 0).
+- **CPU, one core: ≈ 200 µs per slot per Boolean LUT, fully packed.** That is ≈ 700× above the ≈ 0.29 µs-per-slot GPU figure and ≈ 200× above the 1 µs target.
+- Full packing on N = 2^15 fits within the memory cap, unlike plain CKKS bootstrapping at N = 2^16.
