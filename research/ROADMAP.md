@@ -15,6 +15,17 @@
 
 **Streaming linear ops are bandwidth-bound:** the floor is ciphertext expansion (free-noise note 08). The shared-mask format (k = 4) measured add at ≈ 5× vs Node.
 
+
+## Status snapshot (2026-12-14, end of day)
+- **Near-native today (single user, results to the key holder, one core, vs warmed Node loops, verified):**
+  - sum 3.8×, encrypted·encrypted dot 2.5×, add 5.7×, elementwise mul 8.8×, fused affine 8.4×;
+  - range/filter queries via encoding-side indicators ≈ 3×;
+  - 2^60 totals via CRT;
+  - HTTP client/server with seeded uploads.
+- **Moderate:** relin-free polynomial degree ≤ 6 (ℓ = 5): ≈ 40× with the generic kernel, ≈ 12× modeled with fused kernels.
+- **Far:** server-side state reuse beyond degree 6 (relin + refresh); data-dependent branches (comparison ≈ 10⁴× a native branch); random memory access.
+- **Theory:** door 1 (noise-free ×) is equivalent to an efficient Verheul / FAPI map at composite order with hidden factors. 20 candidate families are dead; it remains open.
+
 ## Ranked next steps
 1. **Engineering track (reachable):** a purpose-built BGV runtime from the measured kernels (lazy relinearization, 31-bit RNS, hoisting) plus a compiler that schedules relinearization and vectorizes loops. Target: arithmetic workloads at ≤ 10–20× vs Node.
 2. **Door 2 research:** a refresh or selector conversion ≥ 100× cheaper than today's CKKS bootstrapping (12 s per 4096 slots measured). Candidates: batched LWE refresh with small q (note 02), StC-first and small-ℓ variants (measured 2×), and new ideas.
