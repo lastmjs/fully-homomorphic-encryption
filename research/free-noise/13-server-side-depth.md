@@ -135,3 +135,9 @@ Cost: 30 ms per ciphertext at L = 3 and 67 ms at L = 6, against about 1 µs for 
 
 - The evaluation-key format is now BGE2 (it carries α).
 - Also fixed: `dot` and `dot_plain` cloned every operand already at the right level (now `Cow`).
+
+**Profile of the degree-13 sign LUT at L = 7 (same day):**
+- Total 43–51 ms, spread across baby powers (12 ms), scalar combinations (6), giant powers (14), the lazy dot (13) and the final step (3). One `mul_sw` is about 6.5 ms: relin 4 ms (about 2 ms of it NTTs), tensor 0.9, switch 0.85.
+- Sweeping α ∈ {2, 3, 4, 5, 7} changes nothing measurable: relin stays at about 4 ms. The rest of the relin time is accumulator memory traffic and conversions, spread thin.
+- Constant `add_plain` now skips its transforms (`add_const`): 4.4 → 4.1 µs per element in the comparison example.
+- **Conclusion:** leveled logic costs about 4·10³× native. That is a structural cost of RLWE products, not a micro-optimization gap. Door 2 remains the lever for logic.

@@ -225,9 +225,17 @@ impl LCtx {
     }
     /// x + m slotwise (m is scaled by x's factor so the sum decrypts to x + m). No level is used.
     pub fn add_plain(&self, x: &LCt, m: &[i64]) -> LCt {
+        if m.len() == N && m.iter().all(|&v| (v - m[0]).rem_euclid(T as i64) == 0) { return self.add_const(x, m[0]) }
         let f = x.fac as i64; let pm = self.encode(&m.iter().map(|&v| (v.rem_euclid(T as i64) * f) % T as i64).collect::<Vec<_>>());
         let mut parts: Vec<Vec<Vec<u32>>> = x.parts.clone();
         for j in 0..x.level() { let q = self.qs[j]; let e = self.ntt_of(&pm, j); for i in 0..N { parts[0][j][i] = ad(parts[0][j][i], e[i], q) } }
+        LCt { parts, fac: x.fac }
+    }
+    /// x + c in every slot: the constant polynomial c * fac, whose NTT is that constant everywhere (no transform).
+    pub fn add_const(&self, x: &LCt, c: i64) -> LCt {
+        let v = ctr(((c.rem_euclid(T as i64) as u64 * x.fac as u64) % T as u64) as u32);
+        let mut parts = x.parts.clone();
+        for j in 0..x.level() { let q = self.qs[j]; let vq = v.rem_euclid(q as i64) as u32; if vq == 0 { continue } for z in parts[0][j].iter_mut() { *z = ad(*z, vq, q) } }
         LCt { parts, fac: x.fac }
     }
     /// sum_i x_i * p_i (plaintext weights) with fused accumulation and one mod switch: a matrix row times an
@@ -291,20 +299,23 @@ impl LCtx {
     pub fn poly(&self, x: &LCt, coeffs: &[i64], k: &Evk) -> LCt {
         let d = coeffs.iter().rposition(|&c| c.rem_euclid(T as i64) != 0).unwrap_or(0);
         if d == 0 { let mut z = self.mul_const(x, 0); z.fac = 1; return self.add_plain(&z, &vec![coeffs[0]; N]) }
-        let (bk, m) = Self::ps_split(d);
-        let pw = self.powers(x, bk, k);
+        let (bk, m) = Self::ps_split(d); let prof = std::env::var_os("FHE_PROF").is_some(); let t0 = std::time::Instant::now();
+        let pw = self.powers(x, bk, k); let t1 = std::time::Instant::now();
         let coef = |i: usize| coeffs.get(i).copied().unwrap_or(0);
         // q_j = sum_{i < bk} c_{j bk + i} x^i (for j = m - 1 this may include x^bk itself when bk * m > d ... it can't: i < bk)
         let q: Vec<LCt> = (0..m).map(|j| { let xs: Vec<&LCt> = (1..bk).map(|i| &pw[i]).chain(if m == 1 { Some(&pw[bk]) } else { None }).collect();
             let ks: Vec<i64> = (1..bk).map(|i| coef(j * bk + i)).chain(if m == 1 { Some(coef(bk)) } else { None }).collect();
             self.lin_comb(&xs, &ks, coef(j * bk), x) }).collect();
-        if m == 1 { return q.into_iter().next().unwrap() }
+        if m == 1 { return q.into_iter().next().unwrap() } let t2 = std::time::Instant::now();
         // giant powers y^1..y^{m-1}, y = x^bk
-        let gy = self.powers(&pw[bk], m - 1, k);
+        let gy = self.powers(&pw[bk], m - 1, k); let t3 = std::time::Instant::now();
         let terms: Vec<usize> = (1..m).filter(|&j| (0..bk).any(|i| coef(j * bk + i).rem_euclid(T as i64) != 0)).collect();
         let xs: Vec<&LCt> = terms.iter().map(|&j| &q[j]).collect(); let ys: Vec<&LCt> = terms.iter().map(|&j| &gy[j]).collect();
-        let hi = self.dot(&xs, &ys, k);
-        let (a, b) = self.align(&hi, &q[0]); self.add(&a, &b)
+        let hi = self.dot(&xs, &ys, k); let t4 = std::time::Instant::now();
+        let (a, b) = self.align(&hi, &q[0]); let r = self.add(&a, &b);
+        if prof { let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
+            eprintln!("poly d={d} k={bk} m={m} L={}: baby {:.1} ms, lin {:.1}, giant {:.1}, dot {:.1}, final {:.1}", x.level(), ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4), ms(t4, std::time::Instant::now())) }
+        r
     }
     /// Coefficients (mod t, centered) of the polynomial of degree < len(values) with f(lo + i) = values[i].
     pub fn interpolate(lo: i64, values: &[i64]) -> Vec<i64> {
@@ -930,3 +941,19 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
     lguard(std::ptr::null_mut(), || { let c = &*c; let (a, b) = c.align(&*x, &*y); Box::into_raw(Box::new(c.add(&a, &c.mul_const(&b, -1)))) }) } // -1, not t - 1: the noise is multiplied by the integer
 #[no_mangle] pub unsafe extern "C" fn lbgv_serialize(x: *const LCt, len: *mut usize) -> *mut u8 { if x.is_null() || len.is_null() { return std::ptr::null_mut() } out_bytes((*x).to_bytes(), len) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_deserialize(c: *const LCtx, p: *const u8, n: usize) -> *mut LCt { if c.is_null() { return std::ptr::null_mut() } let b = lsl(p, n); lguard(std::ptr::null_mut(), || LCt::from_bytes(b, &*c).map_or(std::ptr::null_mut(), |x| Box::into_raw(Box::new(x)))) }
+#[cfg(test)]
+mod prof_tests {
+    use super::*;
+    #[test] #[ignore] fn lut_profile() {
+        let mut k = LCtx::new(7); let ev = k.evk(); let m: Vec<i64> = (0..N as i64).map(|i| i % 15 - 7).collect(); let x = k.encrypt(&m);
+        let sign: Vec<i64> = (-7..=7).map(|v: i64| v.signum()).collect();
+        for _ in 0..3 { let t = std::time::Instant::now(); let _ = k.lut(&x, -7, &sign, &ev); eprintln!("lut total {:.1} ms", t.elapsed().as_secs_f64() * 1e3); }
+        let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(k.mul_sw(&x, &x, &ev)); } eprintln!("mul_sw at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+        let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(k.mod_switch(&x)); } eprintln!("mod_switch at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+        let x3 = k.mul_raw(&x, &x); let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(k.relin(&x3, &ev)); } eprintln!("relin at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+        let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(k.mul_raw(&x, &x)); } eprintln!("tensor at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+        let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(k.mul_const(&x, 12345)); } eprintln!("mul_const at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+        let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(k.add(&x, &x)); } eprintln!("add at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+        let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(x.clone()); } eprintln!("clone at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+    }
+}
