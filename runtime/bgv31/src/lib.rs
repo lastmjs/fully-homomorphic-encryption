@@ -372,6 +372,42 @@ impl Ctx {
     }
 }
 
+// ---------------- serialization ----------------
+// Format (little-endian): magic "BGV1", T u32, ELL u32, N u32, len u64, nblocks u64,
+// then per block: nparts u32, then nparts * ELL * N u32 coefficients (NTT form).
+const MAGIC: &[u8; 4] = b"BGV1";
+impl EVec {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Vec::with_capacity(32 + self.cts.iter().map(|c| 4 + c.len() * ELL * N * 4).sum::<usize>());
+        o.extend_from_slice(MAGIC); for v in [T, ELL as u32, N as u32] { o.extend_from_slice(&v.to_le_bytes()) }
+        o.extend_from_slice(&(self.len as u64).to_le_bytes()); o.extend_from_slice(&(self.cts.len() as u64).to_le_bytes());
+        for ct in &self.cts { o.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+            for part in ct { for limb in part { for &z in limb { o.extend_from_slice(&z.to_le_bytes()) } } } }
+        o
+    }
+    /// Parses and validates (parameters must match this build; coefficients must be < q).
+    pub fn from_bytes(b: &[u8], qs: &[u32; ELL]) -> Option<EVec> {
+        let rd4 = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
+        let rd8 = |i: usize| -> Option<u64> { Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?)) };
+        if b.get(0..4)? != MAGIC || rd4(4)? != T || rd4(8)? as usize != ELL || rd4(12)? as usize != N { return None }
+        let len = rd8(16)? as usize; let nb = rd8(24)? as usize; let mut pos = 32;
+        if nb == 0 || nb > (1 << 20) || len > nb * N * SK { return None }
+        let mut cts = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            let np = rd4(pos)? as usize; pos += 4; if np < 2 || np > 16 { return None }
+            let need = np * ELL * N * 4; let body = b.get(pos..pos + need)?; pos += need;
+            let mut it = body.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+            let mut ct = Vec::with_capacity(np);
+            for _ in 0..np { let mut part = Vec::with_capacity(ELL);
+                for l in 0..ELL { let limb: Vec<u32> = (&mut it).take(N).collect(); if limb.iter().any(|&z| z >= qs[l]) { return None } part.push(limb) }
+                ct.push(part) }
+            cts.push(ct);
+        }
+        if pos != b.len() { return None }
+        Some(EVec { len, cts })
+    }
+}
+
 // ---------------- C ABI ----------------
 #[no_mangle] pub extern "C" fn bgv_new() -> *mut Ctx { Box::into_raw(Box::new(Ctx::new())) }
 #[no_mangle] pub unsafe extern "C" fn bgv_free_ctx(c: *mut Ctx) { if !c.is_null() { drop(Box::from_raw(c)) } }
@@ -398,6 +434,13 @@ impl Ctx {
 #[no_mangle] pub unsafe extern "C" fn bgv_affine_scalar(c: *const Ctx, x: *const EVec, a: i64, b: i64) -> *mut EVec { Box::into_raw(Box::new((*c).affine_scalar(&*x, a, b))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_mul_any(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
     if (*x).cts.len() != (*y).cts.len() { return std::ptr::null_mut() } Box::into_raw(Box::new((*c).mul_any(&*x, &*y))) }
+/// Serialize: returns a heap buffer (free with bgv_free_bytes) and writes its length.
+#[no_mangle] pub unsafe extern "C" fn bgv_serialize(v: *const EVec, out_len: *mut usize) -> *mut u8 {
+    let b = (*v).to_bytes().into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 }
+#[no_mangle] pub unsafe extern "C" fn bgv_free_bytes(p: *mut u8, len: usize) { if !p.is_null() { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len))) } }
+/// Deserialize (validating); returns null on any mismatch or malformed input.
+#[no_mangle] pub unsafe extern "C" fn bgv_deserialize(c: *const Ctx, p: *const u8, len: usize) -> *mut EVec {
+    match EVec::from_bytes(std::slice::from_raw_parts(p, len), &(*c).qs) { Some(v) => Box::into_raw(Box::new(v)), None => std::ptr::null_mut() } }
 /// Decrypt into out[0..len) (values centered mod t).
 #[no_mangle] pub unsafe extern "C" fn bgv_decrypt(c: *const Ctx, v: *const EVec, out: *mut i32) {
     let d = (*c).decrypt(&*v); let o = std::slice::from_raw_parts_mut(out, d.len()); for (a, b) in o.iter_mut().zip(d) { *a = b as i32 } }
@@ -442,6 +485,9 @@ mod tests {
         assert_eq!(c.decrypt_total(&c.sum(&ex)), center(x.iter().sum()));
         let dot: i64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
         assert_eq!(c.decrypt_total(&c.dot(&ex, &ey)), center(dot));
+        let rt = EVec::from_bytes(&ex.to_bytes(), &c.qs).unwrap(); assert_eq!(c.decrypt(&rt), x);
+        let mut bad = ex.to_bytes(); let k = bad.len() - 1; bad[k] = 0xff; assert!(EVec::from_bytes(&bad, &c.qs).is_none()); // top byte 0xff => coefficient >= q
+        assert!(EVec::from_bytes(&ex.to_bytes()[..100], &c.qs).is_none());
         let m = c.mul(&ex, &ey).unwrap(); let dm = c.decrypt(&m); for i in 0..n { assert_eq!(dm[i], center(x[i] * y[i])) }
         let w: Vec<i64> = (0..n as i64).map(|i| (i % 9) - 4).collect();
         let a = c.add_plain(&c.mul_plain(&ex, &w), &y); let da = c.decrypt(&a); for i in 0..n { assert_eq!(da[i], center(x[i] * w[i] + y[i])) }
