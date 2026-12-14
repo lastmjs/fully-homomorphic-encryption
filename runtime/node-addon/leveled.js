@@ -345,7 +345,8 @@ const crypto = require('crypto');
 class LClient {
   /** masked: inputs may be uploaded as offline masks + a small online part (see mask / maskedInput); the context then has
    *  one more level, used by the server's one-hot shift. */
-  constructor(plan, { masked = false } = {}) { this.plan = plan; this.masked = !!masked; this.ctx = n.lContext(plan.levels + (this.masked ? 1 : 0), false, plan.t ?? 65537); }
+  constructor(plan, { masked = false } = {}) { this.plan = plan; this.masked = !!masked;
+    if (this.masked && plan.levels + 1 > MAX_LEVELS) throw new Error(`masked uploads need one spare level: this plan uses ${plan.levels} of ${MAX_LEVELS} (the 128-bit security budget at N = 2^14)`); this.ctx = n.lContext(plan.levels + (this.masked ? 1 : 0), false, plan.t ?? 65537); }
   keys() { return { levels: this.plan.levels, masked: this.masked, evk: n.lEvk(this.ctx), galois: this.plan.usesSum ? n.lGaloisKeys(this.ctx) : null }; }
   /** Offline half of a masked upload, for one input of `length` values (one-hot over [lo, hi] or plain): a random r,
    *  encrypted now (send `offline` to the server ahead of time; keep `secret`). Each mask is good for exactly one input. */
