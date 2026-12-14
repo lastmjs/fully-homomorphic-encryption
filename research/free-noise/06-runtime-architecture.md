@@ -32,3 +32,12 @@ Known ways out:
 - **RAM-FHE** (Hamlin–Holmgren–Weiss–Wichs 2018–19): FHE for RAM programs with sublinear access per step in the single-key setting, combining ORAM-style structures with FHE.
 
 **Concrete costs of DEPIR today are far from practical** (huge preprocessed databases). So, for the end goal, **efficient oblivious memory is a third research door ("door 3"), alongside noise (doors 1 and 2).** A Node app's heap is mostly random access, so near-native general programs need all three.
+
+**DEPIR concrete state (2026):**
+- The EUROCRYPT 2025 single-server construction needs ≈ 733 TB of server state at N = 2^23 (as reported by a 2026 follow-up).
+- The follow-up reports 171 GB of state and **21 ms amortized per query** (batch of 5461, N = 2^23). Native: ≈ 100 ns, so **≈ 10⁵×**.
+- Okada–Player–Pohmann–Weinert (FC 2024) optimized the LMW protocol.
+- Lee (CRYPTO 2026): "Barely doubly-efficient SimplePIR" from plain LWE, with o(N/log N) server time.
+- Chen–Ishai–Jain et al. (2026): candidate secret-key DEPIR with constant storage overhead. **This is the setting that matches the single-user goal.**
+
+**Door 3 ladder today:** linear scan ≈ n·c_slot; DEPIR ≈ 10⁵× per read. Secret-key DEPIR with constant overhead is the most promising lead. *Follow-up: read the Chen–Ishai–Jain et al. construction and its assumptions (it is a "candidate", so it may be attackable — a natural target for this project's attack track).*
