@@ -12,7 +12,7 @@ int main(int argc, char** argv) {
     CCParams<CryptoContextCKKSRNS> p;
     p.SetSecretKeyDist(dist);
     p.SetSecurityLevel(HEStd_128_classic);
-    p.SetScalingModSize(59); p.SetFirstModSize(60);
+    uint32_t sb = argc > 7 ? std::stoi(argv[7]) : 59; p.SetScalingModSize(sb); p.SetFirstModSize(sb + 1);
     p.SetScalingTechnique(FLEXIBLEAUTO);
     if (argc > 5) p.SetNumLargeDigits(std::stoi(argv[5]));
     std::vector<uint32_t> levelBudget = {lb, lb};

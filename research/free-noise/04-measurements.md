@@ -177,3 +177,9 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - With the vectorized mul-acc and in-place digit relinearization, the toy BGV still **decrypts correctly** after mul + relin, and after mul + relin + modulus switch (N = 4096, t = 65537, three 36-bit limbs).
 - Cost: tensor ≈ 130 and relinearization ≈ 450 cycles per coefficient (64-bit NTT plan, 36-bit primes). That is consistent with the 31-bit timing kernel (≈ 290 cycles total) once prime size is accounted for (64-bit plan ≈ 2.5× per NTT, note 04).
 - **The tuned-kernel numbers rest on a correct implementation, not only timing loops.**
+
+### Negative result: smaller scaling primes (40-bit) to reach N = 2^15
+- logQ dropped to 762, but OpenFHE still needed N = 2^16 (the key-switching special primes count toward the 128-bit bound).
+- **Output precision collapsed to 3 bits:** EvalMod needs a large scale.
+- Bootstrap 10.8 s (−12%). The 16384-slot run exceeded the 6 GB cap.
+- **Not viable.** Precision requirements pin the modulus, and the modulus pins N. That is another sign that refresh cost is structural.
