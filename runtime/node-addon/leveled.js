@@ -171,7 +171,8 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {}, elideRelin =
   { const LIN = new Set(['add', 'sub', 'scale', 'addc', 'lcomb']); const cons = new Map(order.map((s) => [s, []]));
     for (const s of order) for (const a of s.args) cons.get(a)?.push(s);
     const elig = (L) => { const ok3 = new Map();
-      for (let i = order.length - 1; i >= 0; i--) { const s = order[i]; ok3.set(s, L - info.get(s).depth >= 2 && cons.get(s).every((c) => LIN.has(c.op) && ok3.get(c))); }
+      const lin = (c) => LIN.has(c.op) || c.op === 'dotp' || (c.op === 'mul' && c.args.some((x) => info.get(x).plain)); // part-generic kernels
+      for (let i = order.length - 1; i >= 0; i--) { const s = order[i]; ok3.set(s, L - info.get(s).depth >= 2 && cons.get(s).every((c) => lin(c) && ok3.get(c))); }
       return order.filter((s) => s.op === 'mul' && !s.args.some((a) => info.get(a).plain) && ok3.get(s)); };
     let raw = elideRelin ? elig(levels) : [];
     if (elideRelin) { const more = levels + 1 <= MAX_LEVELS ? elig(levels + 1) : [];
