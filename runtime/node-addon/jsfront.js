@@ -335,7 +335,15 @@ function compileJS(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, sc
       if (d && d.digits) return new R(syms.slice(leafOf[i], leafOf[i] + ndig[i]), radix, d.digits[0], d.digits[1]);
       const [lo, hi] = d.plain ?? d.onehot ?? d; return new E(s, lo, hi); });
     const r = user(...args); const outs = Array.isArray(r) ? r : [r];
-    const syms2 = outs.map((o, i) => { const v = rt.force(o); if (!(v instanceof E)) throw new FheError(`result ${i} does not depend on any encrypted input (it is ${v}): compute it in plain JS`); return v.sym; });
+    const syms2 = outs.map((o, i) => { let v = rt.force(o);
+      if (isNum(v)) { // constant on the declared ranges: still an encrypted result (input * 0 + k; reveals nothing)
+        const k = num(v); if (!Number.isInteger(k) || Math.abs(k) > HALF) throw new FheError(`result ${i} is the constant ${k}: only integers within +-${HALF}`);
+        const e = args.find((x) => x instanceof E && !(decl[args.indexOf(x)] && decl[args.indexOf(x)].plain)); const r = args.find((x) => x instanceof R);
+        if (e) v = new E(e.sym.onehot ? e.sym.map(() => k) : e.sym.mul(0).add(k), k, k); else if (r) v = new E(r.digits[0].map(() => k), k, k);
+        else throw new FheError(`result ${i} is the constant ${k} and there is no encrypted input`); }
+      if (!(v instanceof E)) throw new FheError(`result ${i}: internal (not an encrypted value)`);
+      // an input returned as is still needs one node (the key holder decrypts the server's result)
+      if (['input', 'plain', 'ohinput'].includes(v.sym.op)) return v.sym.onehot ? v.sym.map((u) => u) : v.sym.add(0); return v.sym; });
     return Array.isArray(r) ? syms2 : syms2[0];
   }, { arity: nl, plainInputs: leafPlain, onehot: leafOH, maxDepth });
   void plainInputs; void onehot;
