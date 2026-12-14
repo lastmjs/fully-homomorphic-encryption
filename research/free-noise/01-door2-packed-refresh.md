@@ -64,3 +64,11 @@ where:
 - **Algorithmic group laws** (class-group-like) at lattice rate would need hidden-order groups whose elements carry Θ(1) bits of plaintext per bit of encoding *and* whose order factors into many large primes (ECM). Both can't hold.
 
 **So P-pack runs into the same barriers as door 1 and the multivariate gate.** For now, the realistic near-native route is door 2: refresh cost.
+
+## Published data points (via search snippets; thread counts unverified)
+- **Eurocrypt 2026 artifact (OpenFHE, N = 2^16, 1535-bit modulus):** bootstrap 15.8 s total, **0.48 ms amortized per slot** (≈ 1.5·10⁶ cycles at 3 GHz). This matches the (est.) row above.
+- **ePrint 2026/2119:** single complex-valued CKKS ciphertext bootstrapped in **8.2 ms**, 4.6 ms amortized in batches of 64 (platform not stated). This is a latency-oriented regime, relevant to the single-request metric.
+- **TUTTI (ePrint 2026/2848):** 4.6 ms on 32 threads for one message.
+- **ePrint 2025/1301:** CKKS functional bootstrapping, 47.5× amortized and 95× latency speedups single-threaded for 16-bit LUTs, relative to the prior method.
+
+**Reading.** Amortized per-slot refresh ≈ 10⁶ cycles. Spread over ≈ 15 levels, that is ≈ 10⁵ cycles per slot-level. Near-native needs ≈ 10 cycles, so the remaining gap is **≈ 10⁴ on refresh alone.**
