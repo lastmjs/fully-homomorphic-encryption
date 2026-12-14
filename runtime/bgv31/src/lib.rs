@@ -8,6 +8,8 @@ pub const LOGN: usize = 14;
 pub const N: usize = 1 << LOGN;
 pub const T: u32 = 65537;
 pub const ELL: usize = 3;
+/// Secrets per shared mask in the shared-mask format: a block is (a, b_1..b_SK), b_i = -a s_i + t e_i + m_i.
+pub const SK: usize = 4;
 
 fn is_prime(n: u64) -> bool { if n < 2 { return false } let mut d = 2; while d * d <= n { if n % d == 0 { return false } d += 1 } true }
 fn powmod(mut a: u64, mut e: u64, m: u64) -> u64 { let mut r = 1u64; a %= m; while e > 0 { if e & 1 == 1 { r = r * a % m } a = a * a % m; e >>= 1 } r }
@@ -36,7 +38,9 @@ pub struct Ctx {
     r2_mont: [u64; ELL],    // 2^64 mod q (to undo Montgomery R^-1 with one more Montgomery step)
     s: Vec<Vec<u32>>,       // secret key, NTT form per limb
     s2: Vec<Vec<u32>>,      // s^2, NTT form per limb
-    spow: Vec<Vec<Vec<u32>>>, // s^k for k = 0..=8, NTT form per limb (spow[1] = s)
+    spow: Vec<Vec<Vec<u32>>>,
+    shared: Vec<Vec<Vec<u32>>>, // SK independent secrets for the shared-mask format, NTT form
+ // s^k for k = 0..=8, NTT form per limb (spow[1] = s)
     rng: Rng,
 }
 
@@ -53,12 +57,13 @@ impl Ctx {
         for i in 0..ELL { let q = qs[i]; let mut x: u32 = 1; for _ in 0..5 { x = x.wrapping_mul(2u32.wrapping_sub(q.wrapping_mul(x))) } qinv_neg[i] = x.wrapping_neg(); r_mod[i] = (1u64 << 32) % q as u64; r2_mont[i] = ((1u128 << 64) % q as u128) as u64; }
         let mut rng = Rng::new();
         let sc: Vec<i64> = (0..N).map(|_| rng.ternary()).collect();
-        let mut c = Ctx { qs, plans, tplan, qinv_neg, r_mod, r2_mont, s: vec![], s2: vec![], spow: vec![], rng };
+        let mut c = Ctx { qs, plans, tplan, qinv_neg, r_mod, r2_mont, s: vec![], s2: vec![], spow: vec![], shared: vec![], rng };
         c.s = c.lift_ntt(&sc);
         c.s2 = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &c.s[l], &c.s[l]); o }).collect();
         let mut spow = vec![c.lift_ntt(&{ let mut one = vec![0i64; N]; one[0] = 1; one })];
         for k in 1..=8 { let prev: &Vec<Vec<u32>> = &spow[k - 1]; let nx = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &prev[l], &c.s[l]); for z in o.iter_mut() { *z %= c.qs[l] } o }).collect(); spow.push(nx); }
         c.spow = spow;
+        c.shared = (0..SK).map(|_| { let v: Vec<i64> = (0..N).map(|_| c.rng.ternary()).collect(); c.lift_ntt(&v) }).collect();
         c
     }
     /// Small signed coefficients -> NTT form in every limb.
@@ -93,6 +98,36 @@ impl Ctx {
     pub fn encrypt(&mut self, m: &[i64]) -> EVec {
         let cts = m.chunks(N).map(|c| self.encrypt_block(c)).collect::<Vec<_>>();
         EVec { len: m.len(), cts: if cts.is_empty() { vec![self.encrypt_block(&[])] } else { cts } }
+    }
+    /// Shared-mask encryption: SK*N slots per block in SK+1 polynomials (part 0 = a, parts 1..=SK = b_i).
+    /// Linear ops (add, sum) act part-wise exactly as for ordinary ciphertexts.
+    pub fn encrypt_shared(&mut self, m: &[i64]) -> EVec {
+        let mut cts = vec![];
+        for chunk in m.chunks(SK * N) {
+            let mut parts: Vec<Vec<Vec<u32>>> = vec![(0..ELL).map(|l| { let q = self.qs[l]; (0..N).map(|_| self.rng.below(q)).collect() }).collect()];
+            for i in 0..SK {
+                let lo = (i * N).min(chunk.len()); let hi = ((i + 1) * N).min(chunk.len());
+                let pm = self.encode(&chunk[lo..hi]);
+                let te: Vec<i64> = (0..N).map(|j| pm[j] + T as i64 * self.rng.cbd()).collect(); let te = self.lift_ntt(&te);
+                parts.push((0..ELL).map(|l| { let q = self.qs[l]; let mut as_ = vec![0u32; N]; self.plans[l].mul_accumulate(&mut as_, &parts[0][l], &self.shared[i][l]);
+                    (0..N).map(|j| ((te[l][j] as u64 + q as u64 - (as_[j] % q) as u64) % q as u64) as u32).collect() }).collect());
+            }
+            cts.push(parts);
+        }
+        EVec { len: m.len(), cts }
+    }
+    pub fn decrypt_shared(&self, v: &EVec) -> Vec<i64> {
+        let mut out = vec![];
+        for ct in &v.cts { for i in 0..SK {
+            let one = vec![ct[i + 1].clone(), ct[0].clone()];
+            // b_i + a s_i: decrypt as ordinary (c0 = b_i, c1 = a) under secret s_i
+            let d = self.decrypt_block_with(&one, &self.shared[i]); for x in d { if out.len() < v.len { out.push(x) } } } }
+        out
+    }
+    fn decrypt_block_with(&self, ct: &Vec<Vec<Vec<u32>>>, sk: &Vec<Vec<u32>>) -> Vec<i64> {
+        let mut tmp = Ctx { qs: self.qs, plans: self.plans.clone(), tplan: self.tplan.clone(), qinv_neg: self.qinv_neg, r_mod: self.r_mod, r2_mont: self.r2_mont,
+            s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone()], shared: vec![], rng: Rng::new() };
+        tmp.decrypt_block(ct)
     }
     /// Decrypt one ciphertext to slot values.
     fn decrypt_block(&self, ct: &Vec<Vec<Vec<u32>>>) -> Vec<i64> {
@@ -298,6 +333,15 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn shared_mask() {
+        let mut c = Ctx::new(); let n = 2 * SK * N + 123;
+        let x: Vec<i64> = (0..n as i64).map(|i| (i * 7) % 100 - 50).collect(); let y: Vec<i64> = (0..n as i64).map(|i| (i * 13) % 50).collect();
+        let (ex, ey) = (c.encrypt_shared(&x), c.encrypt_shared(&y));
+        assert_eq!(c.decrypt_shared(&ex), x);
+        let s = c.decrypt_shared(&c.add(&ex, &ey)); for i in 0..n { assert_eq!(s[i], x[i] + y[i]) }
+        let mut sm = c.sum(&ex); sm.len = SK * N; let tot = c.decrypt_shared(&sm); let want: i64 = x.iter().sum(); let r = tot.iter().sum::<i64>().rem_euclid(T as i64);
+        assert_eq!(r, want.rem_euclid(T as i64));
+    }
     #[test] fn relin_free_depth() {
         let mut c = Ctx::new(); let n = N;
         // worst-case-ish values: uniform over all of Z_t (centered), the noise is plaintext-independent in BGV anyway
@@ -338,6 +382,13 @@ mod tests {
 #[cfg(test)]
 mod bench {
     use super::*;
+    #[test] #[ignore] fn time_shared() {
+        let mut c = Ctx::new(); let n = 1usize << 20; let x: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();
+        let (a, b) = (c.encrypt(&x), c.encrypt(&x)); let (sa, sb) = (c.encrypt_shared(&x), c.encrypt_shared(&x));
+        let tm = |f: &dyn Fn() -> EVec| { let _ = f(); let t = std::time::Instant::now(); for _ in 0..5 { let _ = f(); } t.elapsed().as_secs_f64() / 5.0 * 1e9 / n as f64 };
+        println!("add: ordinary {:.2} ns/elem, shared-mask {:.2}; sum: ordinary {:.2}, shared-mask {:.2}",
+            tm(&|| c.add(&a, &b)), tm(&|| c.add(&sa, &sb)), tm(&|| c.sum(&a)), tm(&|| c.sum(&sa)));
+    }
     #[test] #[ignore] fn time_mul_any() {
         let mut c = Ctx::new(); let n = 1usize << 20;
         let x: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();

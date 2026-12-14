@@ -18,3 +18,11 @@ Elementwise encrypted ops (add, affine) in bgv31 run at memory bandwidth (≈ 11
 **Combining ℓ = 2 + shared mask (k = 4) + t ≈ 2^30:** expansion ≈ 1.25 · 62/30 ≈ 2.6, so streaming linear ops would land at **≈ 2–3× vs Node** (est.).
 
 **Next experiment:** a shared-mask variant in bgv31 (k = 4 secret slots per mask). Measure add, sum and affine, and check decryption.
+
+## Result: shared mask, k = 4 (bgv31 `encrypt_shared`, ℓ = 3, n = 2^20, one core)
+- Correct: round trip, add, and sum (all 4 secret blocks) are exact in tests.
+- **add: 12.8 → 7.7 ns per element (1.67×; ≈ 5× vs a warmed Node loop). sum: 6.6 → 5.5 ns (1.2×; ≈ 5×).** The add gain matches the expansion ratio (8 → 5 polynomials per 4N slots = 1.6×).
+- **Caveats:**
+  - Plaintext add/affine must touch every bᵢ.
+  - Products need the same secret on both sides (slot block i × slot block i gives a degree-2 term in sᵢ: fine for results going to the key holder).
+  - Security: k RLWE samples sharing a, with independent secrets and errors. By the hybrid argument this is as hard as RLWE (standard, e.g. multi-secret LWE in Regev / Peikert–Vaikuntanathan–Waters packing). No new assumption.
