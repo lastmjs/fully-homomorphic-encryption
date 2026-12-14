@@ -161,3 +161,9 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - The fixed costs (relinearization and slot-sum) amortize away for larger n.
 - Caveats: ciphertexts are stored in NTT form (≈ 48 B per element per operand, against 8 B in plaintext), client encryption and decryption are excluded, and security is per standard RLWE at N = 2^14, logQ ≈ 93 (well within the 128-bit bound of 438 bits).
 - **Measured fixed cost** (OpenFHE BGV, N = 2^14, logQ = 123): final relinearization + EvalSum = **87.8 ms**, ≈ 3.4× my tuned estimate of 26 ms. With OpenFHE's fixed cost, the total is ≈ 106 ms, **≈ 12× Node**. With a tuned key switch (est.), ≈ 5×. Either way the fixed cost amortizes for n ≫ 2^20, and the streaming rate (≈ 2× Node) is the asymptote.
+
+### Tuned elementwise ct × ct with relinearization (`lazy-dot/`, N = 2^14, ℓ = 3, 31-bit, digit-per-limb key switching)
+- Relinearization: **1.33 ms per ciphertext** (12 NTTs plus 18 mul-accs, and one copy). Tensor: 0.26 ms.
+- **Encrypted × encrypted + relin = 97 ns ≈ 290 cycles per element.** The BGV modulus switch after the product (≈ 2ℓ NTTs, ≈ 0.4 ms) is not included; with it, ≈ 120 ns per element (est.).
+- Against OpenFHE BGV W4 (714 ns per element): **≈ 6–7× faster.** Against Node elementwise multiply (2.3 ns per element): **≈ 42–52×.**
+- **Key switching is 83% of the cost.** Avoiding it (lazy relinearization where the dataflow allows) or making it cheaper (AVX-512 IFMA, fewer NTTs via hoisting) is the lever for the second rung.

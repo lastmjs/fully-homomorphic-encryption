@@ -35,5 +35,34 @@ fn main() {
     let reps = 10; let t = Instant::now(); for _ in 0..reps { run() } let dt = t.elapsed().as_secs_f64() / reps as f64;
     println!("N={n} ell={ell} (31-bit) elements={elems} ciphertext pairs={cts}");
     println!("lazy tensor-accumulate: {:.2} ms total, {:.2} ns per element ({:.1} cycles @3GHz)", dt * 1e3, dt * 1e9 / elems as f64, dt * 3e9 / elems as f64);
+    // Relinearization with RNS-digit decomposition (dnum = ell, no special primes):
+    // INTT c2 per limb; for each digit i, lift limb i to every limb j (reduce mod q_j) and NTT;
+    // multiply-accumulate with the two key polynomials.
+    let ksk: Vec<Vec<Vec<Vec<u32>>>> = (0..ell).map(|_| (0..2).map(|_| ps.iter().map(|&q| (0..n).map(|_| rnd(q)).collect()).collect()).collect()).collect();
+    let c2: Vec<Vec<u32>> = ps.iter().map(|&q| (0..n).map(|_| rnd(q)).collect()).collect();
+    let mut out: Vec<Vec<Vec<u32>>> = (0..2).map(|_| (0..ell).map(|_| vec![0u32; n]).collect()).collect();
+    let mut relin = || {
+        let mut coeff = c2.clone();
+        for l in 0..ell { plans[l].inv(&mut coeff[l]); plans[l].normalize(&mut coeff[l]); }
+        let mut buf = vec![0u32; n];
+        for i in 0..ell {
+            for j in 0..ell {
+                let qj = ps[j];
+                for (b, &x) in buf.iter_mut().zip(&coeff[i]) { *b = if x >= qj { x - qj } else { x }; }
+                plans[j].fwd(&mut buf);
+                plans[j].mul_accumulate(&mut out[0][j], &buf, &ksk[i][0][j]);
+                plans[j].mul_accumulate(&mut out[1][j], &buf, &ksk[i][1][j]);
+            }
+        }
+    };
+    relin();
+    let t = Instant::now(); for _ in 0..20 { relin() } let tr = t.elapsed().as_secs_f64() / 20.0;
+    // Elementwise ct x ct with relin: tensor (4 mulacc per limb) + relin, per ciphertext.
+    let mut tens = || { for l in 0..ell { let pl = &plans[l]; let (a, b) = (&xa[0], &yb[0]);
+        pl.mul_accumulate(&mut acc[0][l], &a[0][l], &b[0][l]); pl.mul_accumulate(&mut acc[1][l], &a[0][l], &b[1][l]);
+        pl.mul_accumulate(&mut acc[1][l], &a[1][l], &b[0][l]); pl.mul_accumulate(&mut acc[2][l], &a[1][l], &b[1][l]); } };
+    let t = Instant::now(); for _ in 0..200 { tens() } let tt = t.elapsed().as_secs_f64() / 200.0;
+    println!("relin (dnum=ell={ell}): {:.3} ms per ciphertext; tensor {:.3} ms; ct*ct+relin = {:.1} ns per element ({:.0} cycles)",
+        tr * 1e3, tt * 1e3, (tr + tt) * 1e9 / n as f64, (tr + tt) * 3e9 / n as f64);
     println!("(input data: {:.0} MB; one relinearization + EvalSum at the end are O(1) ciphertext ops, excluded)", (2 * cts * 2 * ell * n * 4) as f64 / 1e6);
 }
