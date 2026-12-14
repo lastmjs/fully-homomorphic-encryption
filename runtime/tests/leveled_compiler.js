@@ -78,3 +78,42 @@ refuse('lut f returns non-integer', () => compileLeveled((x) => x.lut(0, 3, (v) 
   const plan = L_.compileLeveled((x) => x.mul(x)); const cl = new L_.LClient(plan), sv = new L_.LServer(plan, cl.keys());
   try { await sv.runAsync({ length: 3, blocks: [Buffer.from('junk')] }); console.log('FAIL runAsync accepted junk'); } catch (e) { console.log('ok runAsync rejects junk:', e.message.slice(0, 50)); }
 })();
+// fused plaintext dots and plaintext-array add/sub: an MLP written as ordinary code
+(async () => { const L_ = require(path.join(__dirname, '../node-addon/leveled.js'));
+  const len = 20000, IN = 6, H = 5; const X = Array.from({ length: IN }, () => ints(len, -3, 3)), W = Array.from({ length: H * IN }, () => ints(len, -2, 2)), Bv = ints(len, -9, 9);
+  const fn = (...a) => { const xs = a.slice(0, IN), ws = a.slice(IN, IN + H * IN), b = a[IN + H * IN];
+    const hs = Array.from({ length: H }, (_, h) => { let z = xs[0].mul(ws[h * IN]); for (let j = 1; j < IN; j++) z = z.add(xs[j].mul(ws[h * IN + j])); z = z.add(b); return z.square(); });
+    return hs.reduce((p, q) => p.add(q)).sub(b); };
+  const plainInputs = Array.from({ length: H * IN + 1 }, (_, i) => IN + i);
+  const plan = L_.compileLeveled(fn, { arity: IN + H * IN + 1, plainInputs }); const fused = plan.order.filter((s) => s.op === 'dotp').length;
+  const plan2 = L_.fromJSON(JSON.parse(JSON.stringify(plan.toJSON()))); const fused2 = plan2.order.filter((s) => s.op === 'dotp').length;
+  const cl = new L_.LClient(plan), sv = new L_.LServer(plan2, cl.keys()); const enc = X.map((x) => cl.encrypt(x));
+  const ins = [...enc, ...W, Bv]; const t0 = process.hrtime.bigint(); const out = cl.decrypt(await sv.runAsync(...ins)); const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  let bad = 0; for (let i = 0; i < len; i++) { let tot = 0; for (let h = 0; h < H; h++) { let z = Bv[i]; for (let j = 0; j < IN; j++) z += X[j][i] * W[h * IN + j][i]; tot += z * z; } if (out[i] !== tot - Bv[i]) bad++; }
+  console.log(bad || fused !== H || fused2 !== H ? `FAIL fused MLP bad=${bad} fused=${fused}/${fused2}` : `ok MLP as ordinary code: ${fused} fused plaintext dots (also after JSON), plaintext bias add/sub (L = ${plan.levels}, ${len} elements, server ${ms.toFixed(0)} ms)`);
+  const P = ints(50, -5, 5), Q = ints(50, -5, 5);
+  check('plain - enc and enc - plain', (x, p) => p.sub(x).add(x.sub(p).mul(3)), [P, Q], (i) => Q[i] - P[i] + 3 * (P[i] - Q[i]), { plainInputs: [1] });
+})();
+// scalar-weight network as ordinary code: add trees of x.mul(k) fuse into one lin_comb per unit
+(async () => { const L_ = require(path.join(__dirname, '../node-addon/leveled.js'));
+  const len = 16384, IN = 8, H = 8, O = 4; let sd = 5; const r = () => (sd = (sd * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  const W1 = Array.from({ length: H }, () => Array.from({ length: IN }, () => Math.floor(r() * 5) - 2)), B1 = Array.from({ length: H }, () => Math.floor(r() * 7) - 3);
+  const W2 = Array.from({ length: O }, () => Array.from({ length: H }, () => Math.floor(r() * 5) - 2)), B2 = Array.from({ length: O }, () => Math.floor(r() * 21) - 10);
+  const X = Array.from({ length: IN }, () => ints(len, -3, 3));
+  const net = (...x) => { const h = W1.map((row, i) => { let z = x[0].mul(row[0]); for (let j = 1; j < IN; j++) z = z.add(x[j].mul(row[j])); return z.add(B1[i]).square(); });
+    return W2.map((row, k) => { let y = h[0].mul(row[0]); for (let i = 1; i < H; i++) y = y.add(h[i].mul(row[i])); return y.add(B2[k]); }); };
+  { const plan = L_.compileLeveled((...x) => net(...x), { arity: IN }); const nl = plan.order.filter((s) => s.op === 'lcomb').length;
+    const cl = new L_.LClient(plan), sv = new L_.LServer(L_.fromJSON(JSON.parse(JSON.stringify(plan.toJSON()))), cl.keys()); const enc = X.map((x) => cl.encrypt(x));
+    await sv.runAsync(...enc); const t0 = process.hrtime.bigint(); const outs = cl.decrypt(L_.decodeOut(L_.encodeOut(await sv.runAsync(...enc)))); const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    const outs2 = cl.decrypt(sv.run(...enc)); let bad = 0;
+    for (let k = 0; k < O; k++) for (let i = 0; i < len; i++) { let y = B2[k]; for (let h = 0; h < H; h++) { let z = B1[h]; for (let j = 0; j < IN; j++) z += W1[h][j] * X[j][i]; y += W2[k][h] * z * z; } if (outs[k][i] !== y || outs2[k][i] !== y) bad++; }
+    console.log(bad ? `FAIL multi-output network ${bad}` : `ok multi-output network (${O} outputs, ${nl} fused lin_combs, L = ${plan.levels}): server ${ms.toFixed(1)} ms for 16384 inferences`); }
+  for (let k = 0; k < 1; k++) { const plan = L_.compileLeveled((...x) => net(...x)[k], { arity: IN }); const nl = plan.order.filter((s) => s.op === 'lcomb').length;
+    const cl = new L_.LClient(plan), sv = new L_.LServer(L_.fromJSON(JSON.parse(JSON.stringify(plan.toJSON()))), cl.keys()); const enc = X.map((x) => cl.encrypt(x));
+    await sv.runAsync(...enc); const t0 = process.hrtime.bigint(); const out = cl.decrypt(await sv.runAsync(...enc)); const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    let bad = 0; for (let i = 0; i < len; i++) { let y = B2[k]; for (let h = 0; h < H; h++) { let z = B1[h]; for (let j = 0; j < IN; j++) z += W1[h][j] * X[j][i]; y += W2[k][h] * z * z; } if (out[i] !== y) bad++; }
+    if (k === 0 || bad) console.log(bad ? `FAIL scalar-weight network output ${k}: ${bad}` : `ok scalar-weight network as ordinary code: ${nl} fused lin_combs, L = ${plan.levels}, server ${ms.toFixed(1)} ms per output (16384 inputs)`); }
+})();
+// c0 folded into a combination dirties the padding: a later sum must still be exact
+{ const L_ = require(path.join(__dirname, '../node-addon/leveled.js')); const X = ints(1000, -5, 5), Y = ints(1000, -5, 5);
+  check('fused combination + constant, then sum (padding masked)', (x, y) => x.mul(3).add(y.mul(-2)).add(7).sum(), [X, Y], () => { let t = 0; for (let i = 0; i < 1000; i++) t += 3 * X[i] - 2 * Y[i] + 7; return t; }); }

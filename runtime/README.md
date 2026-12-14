@@ -191,6 +191,12 @@ client.decrypt(out);                                // Int32Array, exact (values
 ```
 - **Operations:** `add`, `sub` and `mul` (with values or integers), `neg`, `square`, `lut(lo, hi, f)` (any function on a small integer domain), `sum()` (the total, usable further on the server) and `select(c, a, b)`. Plaintext server-side inputs are declared with `{ plainInputs: [i] }`.
 - **The compiler** tracks depth and picks the number of levels; it refuses programs deeper than 12. It also tracks whether the padding slots are still zero, and masks them before a `sum` when they may not be.
+- **Multiple outputs.** A function may return an array of results. `run` and `runAsync` then return an array, `client.decrypt` decrypts each one, and `encodeOut`/`decodeOut` carry the array.
+- **Fusion.** The compiler rewrites linear code into fused kernels:
+  - add trees of encrypted × plaintext-array products become one plaintext dot (`lDotPlain`);
+  - add/sub trees with scalar products, including nested ones and a trailing constant, become one scalar combination (`lLinComb`).
+  
+  Both cost a single switch. A plaintext array may also be added to or subtracted from an encrypted value. The scalar-weight 8 → 8 → 4 network written as ordinary JS (`x[j].mul(w)` and `.add`) runs 16384 inferences in about 19 ms on 4 pool threads (the hand-written natives take about 14 ms; a warmed JS loop takes 3 ms).
 - **One-hot inputs** make logic cheap (research/free-noise/14). Declare them with `compileLeveled(fn, { onehot: { 0: [0, 7], 1: [0, 7] } })` and upload with `client.encrypt(values, { onehot: [0, 7] })`, one indicator array per domain value.
   - `x.map(f)` applies any unary function with **no** ciphertext product.
   - `table(x, y, f)` applies **any** binary function with one product at depth 1. For two 3-bit inputs that is about 4 ms per 16384 elements at L = 2, roughly 250 ns per element, against about 4 µs through `lut`.

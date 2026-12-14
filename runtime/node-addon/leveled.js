@@ -27,7 +27,13 @@
 //   lut over n points: Paterson-Stockmeyer depth of degree n - 1; sum +1 (14 key switches add log2(N) bits);
 //   add/sub/add-constant/neg: 0. A sum over a value whose padding slots may be nonzero first masks them (+1).
 const path = require('path');
-const n = require(path.join(__dirname, 'fhe31.node'));
+const n0 = require(path.join(__dirname, 'fhe31.node'));
+// FHE_JSPROF=1: count and time every native call (sync calls; async ones count their dispatch), printed at exit.
+const n = !process.env.FHE_JSPROF ? n0 : (() => { const st = {}, w = {};
+  process.on('exit', () => { for (const [k, v] of Object.entries(st).sort((a, b) => b[1].ms - a[1].ms)) console.error(k.padEnd(18), String(v.c).padStart(7), v.ms.toFixed(1).padStart(10), 'ms'); });
+  for (const k of Object.getOwnPropertyNames(n0)) { const f = n0[k]; w[k] = typeof f !== 'function' ? f : (...a) => { const t = process.hrtime.bigint(); const r = f(...a); const v = st[k] ??= { c: 0, ms: 0 };
+    v.c++; if (r && typeof r.then === 'function') return r.then((x) => { v.ms += Number(process.hrtime.bigint() - t) / 1e6; return x; }); v.ms += Number(process.hrtime.bigint() - t) / 1e6; return r; }; }
+  return w; })();
 const S = 16384, T = 65537, MAX_LEVELS = 13;
 
 const lg = (v) => (v <= 1 ? 0 : Math.ceil(Math.log2(v)));
@@ -85,13 +91,43 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {} } = {}) {
     return [i, { lo: d[0], hi: d[1] }]; }));
   const inputs = Array.from({ length: arity ?? fn.length }, (_, i) => Object.assign(oh.has(i) ? new LSym('ohinput', [], oh.get(i)) : new LSym(plainSet.has(i) ? 'plain' : 'input', []), { index: i }));
   for (const i of oh.keys()) if (i >= inputs.length) throw new Error('onehot index out of range');
-  const out = fn(...inputs);
-  if (!(out instanceof LSym) || out.op === 'plain') throw new TypeError('function must return an encrypted value');
-  if (out.onehot) throw new Error('returning a one-hot value as is: use x.map(v => v)');
+  const ret = fn(...inputs); const multi = Array.isArray(ret); const outs = multi ? ret : [ret];
+  if (!outs.length || outs.length > 256) throw new TypeError('function must return an encrypted value or an array of 1..256 of them');
+  for (const o of outs) { if (!(o instanceof LSym) || o.op === 'plain') throw new TypeError('function must return encrypted values');
+    if (o.onehot) throw new Error('returning a one-hot value as is: use x.map(v => v)'); }
+  const out = new LSym('outs', outs); // virtual root: its args are the outputs
   // topological order (iterative)
-  const order = [], seen = new Set(), stack = [[out, 0]];
-  while (stack.length) { const top = stack[stack.length - 1], [s, i] = top;
-    if (i < s.args.length) { top[1]++; if (!seen.has(s.args[i])) stack.push([s.args[i], 0]); } else { stack.pop(); if (!seen.has(s)) { seen.add(s); order.push(s); } } }
+  const topo = () => { const order = [], seen = new Set(), stack = [[out, 0]];
+    while (stack.length) { const top = stack[stack.length - 1], [s, i] = top;
+      if (i < s.args.length) { top[1]++; if (!seen.has(s.args[i])) stack.push([s.args[i], 0]); } else { stack.pop(); if (!seen.has(s)) { seen.add(s); order.push(s); } } }
+    return order; };
+  // fusion: an add tree of (encrypted x plaintext) products becomes one plaintext dot (fused accumulation, one switch)
+  { const isPlain = (x) => x.op === 'plain';
+    const terms = (x) => { if (x.op === 'dotp') { const k = x.args.length / 2; return x.args.slice(0, k).map((e, i) => [e, x.args[k + i]]); }
+      if (x.op === 'mul' && isPlain(x.args[0]) !== isPlain(x.args[1])) return [isPlain(x.args[0]) ? [x.args[1], x.args[0]] : [x.args[0], x.args[1]]];
+      return null; };
+    for (const s of topo()) if (s.op === 'add') { const t0 = terms(s.args[0]), t1 = terms(s.args[1]);
+      if (t0 && t1 && t0.length + t1.length <= 1024) { const all = [...t0, ...t1]; s.op = 'dotp'; s.args = [...all.map((t) => t[0]), ...all.map((t) => t[1])]; } }
+    // scalar combinations: an add/sub tree with scalar products (|k| > 1 somewhere) becomes one lin_comb (one switch)
+    // terms of a linear tree (through add/sub/scale/lcomb nodes, up to 1024 terms), with whether any |k| > 1 occurs
+    const lt = (x, sign, budget = { n: 1024 }) => {
+      if (budget.n <= 0) return { t: [[x, sign]], big: false };
+      if (x.op === 'scale' && !plainish(x.args[0])) { const r = lt(x.args[0], sign * x.extra, budget); return { t: r.t, big: r.big || Math.abs(x.extra) > 1 }; }
+      if (x.op === 'lcomb') { const parts = x.args.map((e, i) => lt(e, sign * x.extra.ks[i], budget)); return { t: parts.flatMap((p) => p.t), big: true }; }
+      if ((x.op === 'add' || x.op === 'sub') && !plainish(x.args[0]) && !plainish(x.args[1])) { budget.n--;
+        const p = lt(x.args[0], sign, budget), q = lt(x.args[1], x.op === 'sub' ? -sign : sign, budget); return { t: [...p.t, ...q.t], big: p.big || q.big }; }
+      return { t: [[x, sign]], big: false }; };
+    const plainish = (x) => x.op === 'plain' || x.onehot;
+    for (const s of topo()) if ((s.op === 'add' || s.op === 'sub') && !plainish(s.args[0]) && !plainish(s.args[1])) {
+      const l0 = lt(s.args[0], 1), l1 = lt(s.args[1], s.op === 'sub' ? -1 : 1);
+      if (!(l0.big || l1.big) || l0.t.length + l1.t.length > 1024) continue;
+      const m = new Map(); for (const [e, k] of [...l0.t, ...l1.t]) m.set(e, (m.get(e) ?? 0) + k);
+      const ent = [...m].filter(([, k]) => ((k % T) + T) % T !== 0); if (ent.length < 1) continue;
+      s.op = 'lcomb'; s.args = ent.map((x) => x[0]); s.extra = { ks: Int32Array.from(ent, (x) => centered(x[1])), c0: 0 }; }
+    // a constant added to a combination folds into its c0 (free)
+    for (const s of topo()) if (s.op === 'addc' && s.args[0].op === 'lcomb') { const l = s.args[0];
+      s.op = 'lcomb'; s.extra = { ks: l.extra.ks, c0: centered(l.extra.c0 + s.extra) }; s.args = l.args.slice(); } }
+  const order = topo().filter((s) => s !== out);
   // depth, padding cleanliness (padding slots are zero), broadcast (sum results fill every slot)
   const info = new Map(); let usesSum = false;
   for (const s of order) {
@@ -108,7 +144,12 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {} } = {}) {
         r = { depth: Math.max(a[0].depth, a[1].depth) + (s.extra.rowSwitch ? 2 : 1), clean: true, bcast: false, onehot: s.op === 'ohgen' }; break; }
       case 'plain': r = { depth: 0, clean: true, bcast: false, plain: true }; break;
       case 'add': case 'sub': { if (a[0].plain && a[1].plain) throw new Error('both operands are plaintext: compute that in ordinary JS');
+        if (a[0].plain || a[1].plain) { const e = a[0].plain ? a[1] : a[0]; if (e.bcast) throw new Error('adding a plaintext array to a total: not supported'); r = { depth: e.depth, clean: e.clean, bcast: false }; break; }
         r = { depth: Math.max(a[0].depth, a[1].depth), clean: a[0].clean && a[1].clean, bcast: a[0].bcast && a[1].bcast }; break; }
+      case 'dotp': { const k = s.args.length / 2; r = { depth: Math.max(...a.slice(0, k).map((x) => x.depth)) + 1, clean: true, bcast: false }; break; }
+      case 'lcomb': { if (a.some((x) => x.plain)) throw new Error('internal: plaintext in lcomb'); const bc = a.every((x) => x.bcast);
+        // mixed totals and arrays are fine: the server broadcasts totals per block. A constant c0 dirties the padding.
+        r = { depth: Math.max(...a.map((x) => x.depth)) + 1, clean: a.every((x) => x.clean) && !s.extra.c0, bcast: bc }; break; }
       case 'mul': { if (a[0].plain && a[1].plain) throw new Error('both operands are plaintext: compute that in ordinary JS');
         const enc = a.filter((x) => !x.plain); r = { depth: Math.max(...enc.map((x) => x.depth)) + 1, clean: a[0].clean || a[1].clean, bcast: a[0].bcast && a[1].bcast }; break; }
       case 'scale': if (a[0].plain) throw new Error('plaintext input: compute that in ordinary JS');
@@ -126,25 +167,28 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {} } = {}) {
   const levels = Math.max(2, depth + 1);
   if (levels > MAX_LEVELS) throw new Error(`program needs ${depth} levels of depth; at most ${MAX_LEVELS - 1} fit (N = 2^14, 128-bit security). Split it, or refresh through the key holder.`);
   for (const s of order) if (!['ohmap', 'ohmapoh', 'oh2', 'ohgen'].includes(s.op) && s.args.some((a) => a.onehot)) throw new Error('internal: one-hot value used directly');
-  const plan = { levels, depth, usesSum, order, info, out, arity: inputs.length, plainInputs: [...plainSet], onehot: Object.fromEntries([...oh].map(([i, d]) => [i, [d.lo, d.hi]])) };
+  const plan = { levels, depth, usesSum, order, info, outs: out.args, multi, arity: inputs.length, plainInputs: [...plainSet], onehot: Object.fromEntries([...oh].map(([i, d]) => [i, [d.lo, d.hi]])) };
   plan.toJSON = () => { const id = new Map(order.map((s, i) => [s, i]));
-    return { v: 1, kind: 'leveled', inputs: inputs.length, plainInputs: [...plainSet], onehot: plan.onehot, nodes: order.map((s) => {
+    return { v: 1, kind: 'leveled', inputs: inputs.length, plainInputs: [...plainSet], onehot: plan.onehot, outs: plan.outs.map((s) => id.get(s)), multi, nodes: order.map((s) => {
       const o = { op: s.op, args: s.args.map((a) => id.get(a)) };
       if (s.op === 'input' || s.op === 'plain') o.index = s.index; if (s.op === 'scale' || s.op === 'addc') o.k = s.extra;
       if (s.op === 'lut') { o.lo = s.extra.lo; o.vals = Array.from(s.extra.vals); }
       if (s.op === 'ohmap' || s.op === 'oh2') o.vals = Array.from(s.extra.vals);
+      if (s.op === 'lcomb') { o.ks = Array.from(s.extra.ks); o.c0 = s.extra.c0; }
       if (s.op === 'ohmapoh' || s.op === 'ohgen') { o.vals = Array.from(s.extra.vals); o.out = [s.extra.lo, s.extra.hi]; }
       if (s.op === 'ohinput') o.index = s.index; return o; }) }; };
   return plan;
 }
-const ARITY = { input: 0, plain: 0, ohinput: 0, add: 2, sub: 2, mul: 2, scale: 1, addc: 1, lut: 1, sum: 1, ohmap: 1, oh2: 2, ohmapoh: 1, ohgen: 2 };
+const ARITY = { dotp: -1, lcomb: -2, input: 0, plain: 0, ohinput: 0, add: 2, sub: 2, mul: 2, scale: 1, addc: 1, lut: 1, sum: 1, ohmap: 1, oh2: 2, ohmapoh: 1, ohgen: 2 };
 /** Rebuild a plan from toJSON() output (untrusted input: validated, then recompiled with the same checks). */
 function fromJSON(j, { maxNodes = 2000 } = {}) {
   if (!j || j.v !== 1 || j.kind !== 'leveled' || !Number.isInteger(j.inputs) || j.inputs < 1 || j.inputs > 64 || !Array.isArray(j.nodes) || j.nodes.length < 1 || j.nodes.length > maxNodes) throw new Error('bad leveled plan');
   const plainInputs = j.plainInputs ?? []; if (!Array.isArray(plainInputs) || !plainInputs.every((i) => Number.isInteger(i) && i >= 0 && i < j.inputs)) throw new Error('bad plainInputs');
   const onehot = j.onehot ?? {}; if (typeof onehot !== 'object' || onehot === null || Array.isArray(onehot)) throw new Error('bad onehot');
   j.nodes.forEach((nd, i) => {
-    if (!nd || typeof nd !== 'object' || typeof nd.op !== 'string' || !Object.hasOwn(ARITY, nd.op) || !Array.isArray(nd.args) || nd.args.length !== ARITY[nd.op] || !nd.args.every((a) => Number.isInteger(a) && a >= 0 && a < i)) throw new Error(`bad node ${i}`);
+    if (!nd || typeof nd !== 'object' || typeof nd.op !== 'string' || !Object.hasOwn(ARITY, nd.op) || !Array.isArray(nd.args) || !nd.args.every((a) => Number.isInteger(a) && a >= 0 && a < i)) throw new Error(`bad node ${i}`);
+    if (ARITY[nd.op] >= 0 ? nd.args.length !== ARITY[nd.op] : ARITY[nd.op] === -1 ? (nd.args.length < 2 || nd.args.length % 2 || nd.args.length > 2048) : (nd.args.length < 1 || nd.args.length > 1024)) throw new Error(`bad node ${i}`);
+    if (nd.op === 'lcomb' && (!(nd.c0 === undefined || (Number.isInteger(nd.c0) && Math.abs(nd.c0) <= 32768)) || !Array.isArray(nd.ks) || nd.ks.length !== nd.args.length || !nd.ks.every((v) => Number.isInteger(v) && Math.abs(v) <= 32768))) throw new Error(`bad lcomb at ${i}`);
     if ((nd.op === 'input' || nd.op === 'plain' || nd.op === 'ohinput') && (!Number.isInteger(nd.index) || nd.index < 0 || nd.index >= j.inputs || (nd.op === 'plain') !== plainInputs.includes(nd.index) || (nd.op === 'ohinput') !== Object.hasOwn(onehot, String(nd.index)))) throw new Error(`bad input node ${i}`);
     if (['ohmap', 'oh2', 'ohmapoh', 'ohgen'].includes(nd.op) && (!Array.isArray(nd.vals) || !nd.vals.every((v) => Number.isInteger(v) && Math.abs(v) <= 32768))) throw new Error(`bad table at ${i}`);
     if ((nd.op === 'scale' || nd.op === 'addc') && !Number.isSafeInteger(nd.k)) throw new Error(`bad constant at ${i}`);
@@ -161,8 +205,13 @@ function fromJSON(j, { maxNodes = 2000 } = {}) {
         case 'scale': v.push(a(0).mul(nd.k)); break; case 'addc': v.push(a(0).add(nd.k)); break;
         case 'lut': v.push(a(0).lut(nd.lo, nd.lo + nd.vals.length - 1, (x) => nd.vals[x - nd.lo])); break;
         case 'sum': v.push(a(0).sum()); break;
+        case 'lcomb': { let acc = null; nd.args.forEach((_, t) => { const p = a(t).mul(nd.ks[t]); acc = acc ? acc.add(p) : p; }); v.push(nd.c0 ? acc.add(nd.c0) : acc); break; }
+        case 'dotp': { const k = nd.args.length / 2; let acc = null; for (let t = 0; t < k; t++) { const p = a(t).mul(a(k + t)); acc = acc ? acc.add(p) : p; }
+          if (k === 1) throw new Error('bad dotp'); v.push(acc); break; }
       } }
-    return v[v.length - 1]; };
+    if (j.outs === undefined) return v[v.length - 1];
+    if (!Array.isArray(j.outs) || !j.outs.length || j.outs.length > 256 || !j.outs.every((i) => Number.isInteger(i) && i >= 0 && i < v.length)) throw new Error('bad outs');
+    const o = j.outs.map((i) => v[i]); return j.multi ? o : (o.length === 1 ? o[0] : (() => { throw new Error('bad outs'); })()); };
   return compileLeveled(fn, { arity: j.inputs, plainInputs, onehot });
 }
 // Wire formats (little endian). Keys: [u32 jsonLen][plan JSON][u32 evkLen][evk][u32 galLen][galois]
@@ -202,8 +251,11 @@ function decodeRun(buf, maxElems = 1 << 24, resolve = null) { const r = reader(b
 function encodeInput(x) { if (!x || !(x.onehot || x.blocks)) throw new Error('encodeInput: an encrypted input'); return encodeRun({ plainInputs: [] }, [x]).subarray(4); }
 /** Validates a stored input's structure (not its ciphertexts: those are checked when a plan uses them). */
 function checkInput(buf, maxElems) { const v = decodeRun(Buffer.concat([u32(1), buf]), maxElems, null)[0]; if (!v.onehot && !v.blocks) throw new Error('stored inputs must be encrypted'); return v; }
-function encodeOut(out) { const parts = [u32(out.length), u32(out.blocks.length)]; for (const b of out.blocks) parts.push(u32(b.length), b); return Buffer.concat(parts); }
-function decodeOut(buf) { const r = reader(buf); const length = r.u32(), nb = r.u32(); if (nb !== Math.ceil(length / S)) throw new Error('bad reply');
+function encodeOut(out) { if (Array.isArray(out)) return Buffer.concat([u32(0xffffffff), u32(out.length), ...out.map((o) => { const b = encodeOut(o); return Buffer.concat([u32(b.length), b]); })]);
+  const parts = [u32(out.length), u32(out.blocks.length)]; for (const b of out.blocks) parts.push(u32(b.length), b); return Buffer.concat(parts); }
+function decodeOut(buf) { if (buf.length >= 4 && buf.readUInt32LE(0) === 0xffffffff) { const r = reader(buf); r.u32(); const k = r.u32(); if (k < 1 || k > 256) throw new Error('bad reply');
+    const outs = []; for (let i = 0; i < k; i++) outs.push(decodeOut(r.bytes(r.u32()))); if (!r.done()) throw new Error('trailing bytes'); return outs; }
+  const r = reader(buf); const length = r.u32(), nb = r.u32(); if (nb !== Math.ceil(length / S)) throw new Error('bad reply');
   const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); if (!r.done()) throw new Error('trailing bytes'); return { length, blocks }; }
 
 class LClient {
@@ -215,7 +267,7 @@ class LClient {
     const a = Int32Array.from(arr); const blocks = [];
     for (let o = 0; o < Math.max(a.length, 1); o += S) blocks.push(n.lSerialize(n.lEncrypt(this.ctx, a.subarray(o, Math.min(o + S, a.length)))));
     return { length: a.length, blocks }; }
-  decrypt(enc) { const out = new Int32Array(enc.length);
+  decrypt(enc) { if (Array.isArray(enc)) return enc.map((e) => this.decrypt(e)); const out = new Int32Array(enc.length);
     enc.blocks.forEach((b, i) => { const len = Math.min(S, enc.length - i * S); if (len > 0) out.set(n.lDecrypt(this.ctx, n.lDeserialize(this.ctx, b), len), i * S); }); return out; }
 }
 
@@ -265,7 +317,12 @@ class LServer {
         return { oh: e.parts.map((_, t) => flat.slice(t * nb, (t + 1) * nb)), bcast: false }; }
       case 'input': { const e = args[s.index]; if (!e || !Array.isArray(e.blocks) || e.blocks.length !== nb) throw new Error('input block count mismatch');
         const blocks = yield e.blocks.map((b) => ['lDeserialize', c, b]); blocks.forEach(fresh); return { blocks, bcast: false }; }
-      case 'plain': { const p = Int32Array.from(args[s.index]); return { plain: each(nb, (i) => { const q = new Int32Array(S); q.set(p.subarray(i * S, Math.min((i + 1) * S, len))); return n.lEncodePlain(c, q); }), bcast: false }; }
+      case 'plain': { const p = Int32Array.from(args[s.index]); const raw = each(nb, (i) => { const q = new Int32Array(S); q.set(p.subarray(i * S, Math.min((i + 1) * S, len))); return q; });
+        return { raw, plain: raw.map((q) => n.lEncodePlain(c, q)), bcast: false }; }
+      case 'lcomb': { const bc = a.every((x) => x.bcast); const blk = (v, i) => (v.bcast ? v.blocks[0] : v.blocks[i]);
+        return { blocks: yield each(bc ? 1 : nb, (i) => ['lLinComb', c, a.map((x) => blk(x, i)), s.extra.ks, s.extra.c0, true]), bcast: bc }; }
+      case 'dotp': { const k = s.args.length / 2; for (let t = 0; t < k; t++) if (a[t].bcast) throw new Error('dot of a total with a plaintext array: not supported');
+        return { blocks: yield each(nb, (i) => ['lDotPlain', c, a.slice(0, k).map((e) => e.blocks[i]), a.slice(k).map((p) => p.plain[i])]), bcast: false }; }
       case 'ohmap': return { blocks: yield each(nb, (i) => ['lLinComb', c, a[0].oh.map((p) => p[i]), s.extra.vals, 0, true]), bcast: false };
       case 'ohmapoh': { const { vals, lo, hi, sw } = s.extra; const k = hi - lo + 1; // sw: see the depth model
         const flat = yield each(k * nb, (z) => { const t = Math.floor(z / nb), i = z % nb; return ['lLinComb', c, a[0].oh.map((p) => p[i]), Int32Array.from(vals, (u) => (u === lo + t ? 1 : 0)), 0, sw]; });
@@ -275,7 +332,11 @@ class LServer {
         return { oh: each(k, (t) => flat.slice(t * nb, (t + 1) * nb)), bcast: false }; }
       case 'oh2': { const { ka, kb, vals, rowSwitch } = s.extra; return { blocks: yield* self.#all(each(nb, (i) => self.#dotTable(a[0].oh, a[1].oh, i, ka, kb, vals, rowSwitch))), bcast: false }; }
       case 'add': case 'sub': { const fn = s.op === 'add' ? n.lAdd : n.lSub;
-        if (a[0].plain || a[1].plain) throw new Error('add/sub with a plaintext array: not supported yet (use addc for constants)');
+        if (a[0].plain || a[1].plain) { const e = a[0].plain ? a[1] : a[0], p = a[0].plain ? a[0] : a[1];
+          const neg = (q) => Int32Array.from(q, (v) => -v);
+          if (s.op === 'add') return { blocks: each(nb, (i) => n.lAddPlain(c, e.blocks[i], p.raw[i])), bcast: false };
+          if (a[1].plain) return { blocks: each(nb, (i) => n.lAddPlain(c, e.blocks[i], neg(p.raw[i]))), bcast: false }; // enc - plain
+          return { blocks: each(nb, (i) => n.lAddPlain(c, n.lMulScalar(c, e.blocks[i], -1), p.raw[i])), bcast: false }; } // plain - enc
         const b = a[0].bcast && a[1].bcast; return { blocks: each(b ? 1 : nb, (i) => fn(c, blk(a[0], i), blk(a[1], i))), bcast: b }; }
       case 'mul': {
         if (a[0].plain || a[1].plain) { const [e, p] = a[0].plain ? [a[1], a[0]] : [a[0], a[1]]; return { blocks: each(nb, (i) => n.lMulPlain(c, blk(e, i), p.plain[i])), bcast: false }; }
@@ -302,7 +363,7 @@ class LServer {
     const { len, nb } = this.#prep(args), val = new Map(), st = {};
     for (const s of this.plan.order) { const g = this.#node(s, s.args.map((x) => val.get(x)), args, len, nb, st);
       let r = g.next(); while (!r.done) r = g.next(r.value.map(([f, ...xs]) => n[f](...xs))); val.set(s, r.value); }
-    return this.#output(val.get(this.plan.out), len, nb);
+    const res = this.plan.outs.map((o) => this.#output(val.get(o), len, nb)); return this.plan.multi ? res : res[0];
   }
   /** Evaluate the plan with independent operations running concurrently on the libuv pool (UV_THREADPOOL_SIZE). */
   async runAsync(...args) {
@@ -312,7 +373,7 @@ class LServer {
       let r = g.next(); while (!r.done) r = g.next(await Promise.all(r.value.map(([f, ...xs]) => n[f + 'Async'](...xs)))); return r.value; })());
     // settle every node (no unhandled rejections), then report the first failure
     const all = await Promise.allSettled([...val.values()]); const bad = all.find((x) => x.status === 'rejected'); if (bad) throw bad.reason;
-    return this.#output(await val.get(this.plan.out), len, nb);
+    const res = await Promise.all(this.plan.outs.map(async (o) => this.#output(await val.get(o), len, nb))); return this.plan.multi ? res : res[0];
   }
 }
 
