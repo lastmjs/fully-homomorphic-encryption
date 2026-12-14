@@ -179,5 +179,13 @@ The one exception is iO-based FHE, which is secure but impractical.</div>
 <tr><td>Pointer-heavy code (heap)</td><td>≈ 10<sup>5</sup>–10<sup>6</sup>× per random access</td><td>oblivious memory (door 3)</td></tr>
 </table>
 <p><b>Door 3 (new):</b> data-dependent memory access must be oblivious. A linear scan costs n slot-operations per read. Doubly-efficient PIR reaches about 21 ms amortized per query today (single-server, public). Secret-key candidates from permuted codes (Chen–Ishai–Jain–Mour–Rosen–Xing 2026) promise constant storage and n<sup>o(1)</sup> work, but they rest on new assumptions, which makes them a natural attack target.</p>
+
+<div class="thm"><b>Third break: the fixed-T HPN DEPIR candidate (Canetti–Holmgren–Richelson 2017, §5) [implemented; novelty unverified].</b>
+<ul>
+<li>A scalar kernel Σ<sub>s</sub> v<sub>s</sub>(y<sub>s</sub>) = 0 over the permuted domain has extra solutions v<sub>s</sub> = λ<sub>s</sub>·h∘π<sup>-1</sup>, with λ supported on the clean set. The noise coordinates get weight zero.</li>
+<li>At 60% noise coordinates it recovers the hidden clean set exactly, and π up to an affine map.</li>
+<li>It is polynomial time (≈ N·k queries, Õ(N²k²) work), which breaks the stated PPT hardness.</li>
+<li>Random-subset variants reduce to a sparse noisy linear system and remain open.</li>
+</ul></div>
 <p class="small">Many citations are from abstracts or search summaries. Several key PDFs (on ePrint) were not reachable from this environment. Items marked [cited] should be checked against the full papers before publication.</p>
 </body></html>
