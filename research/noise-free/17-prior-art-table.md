@@ -29,3 +29,8 @@ The only proposal secure under standard assumptions is the obfuscation-based one
   - Map outputs receive no fresh auxiliary input, so **repeated application is not supported**: it is not unbounded.
   - The authors state that their relaxed EDP assumption can't be reduced to standard problems, and zeroizing attacks are not analyzed.
   - **Not a door-1 object.** It is noisy, needs iO, and is single-use.
+
+## GKS (Gribov–Kahrobaei–Shpilrain; security analysis arXiv 2610.37061, 2026)
+- Private-key and noise-free. Ciphertexts are α(m) + j with j drawn from a secret ideal I of a public commutative ring, a direct sum of copies of Z_p in an idempotent basis.
+- The 2026 analysis **claims only single-ciphertext IND-EAV (conditional on an open lemma) and explicitly does not claim KPA or CPA security.**
+- It is a commutative ring-homomorphic scheme over a public ring, so it falls under barriers L5 (plaintext ring is a quotient of a public ring) and B2 (polynomial structure). **It isn't a candidate for this project's goal** (public-key, or at least CPA-secure, unbounded FHE), and no further work is planned on it.
