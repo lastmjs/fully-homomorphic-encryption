@@ -57,3 +57,10 @@ where:
 - By Theorem 11, the ciphertext structure needs hidden subgroup structure with hard DL, and Theorem 13 rules out algebraic encodings.
 - Lattice structure is public-order (Z_q^N), which explains noise growth (Thm 11).
 - **So P-pack needs a lattice-like rate with a hidden-order-like group structure.** That is a new kind of object, and one way to state precisely what "noise-free and near-native" would require.
+
+### Where P-pack runs into the earlier barriers
+- **Explicit-vector ciphertexts with coordinatewise operations** form an explicit abelian group, which Theorem 11 breaks (Howell or Smith normal form over Z_M, even with a hidden Q | M).
+- **Non-coordinatewise but fast operations** would be hidden-basis nonlinear maps of the form T ∘ (coordinatewise) ∘ T⁻¹. If T is public, they are explicit again. If T is hidden, the published map is a low-degree multivariate gate, and notes 07 and 10 apply: at most n keys, the composition-form obstruction, the dimension-count attack.
+- **Algorithmic group laws** (class-group-like) at lattice rate would need hidden-order groups whose elements carry Θ(1) bits of plaintext per bit of encoding *and* whose order factors into many large primes (ECM). Both can't hold.
+
+**So P-pack runs into the same barriers as door 1 and the multivariate gate.** For now, the realistic near-native route is door 2: refresh cost.
