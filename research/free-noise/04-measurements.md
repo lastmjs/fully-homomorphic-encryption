@@ -183,3 +183,4 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - **Output precision collapsed to 3 bits:** EvalMod needs a large scale.
 - Bootstrap 10.8 s (−12%). The 16384-slot run exceeded the 6 GB cap.
 - **Not viable.** Precision requirements pin the modulus, and the modulus pins N. That is another sign that refresh cost is structural.
+- 8192 and 16384 slots (level budget {4,4}, dnum = 2) both exceeded the 6 GB cap. **On this machine's job budget, 4096 slots is the largest measurable CKKS bootstrap at 128-bit security.** Memory, not just time, is a binding constraint for refresh on commodity boxes: rotation keys scale with slots × levels.
