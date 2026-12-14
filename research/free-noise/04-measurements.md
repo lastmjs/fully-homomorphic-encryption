@@ -145,3 +145,18 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - BGV tensor-only costs ≈ 0.35 µs ≈ 10³ cycles per slot, against a primitive model of ≈ 10² (4ℓ pointwise mul-accs). The remaining ≈ 10× is library overhead (memory traffic, per-op allocation, scale management), which a purpose-built runtime would target.
 - BFV's tensor needs base extension (scale-invariant), so lazy relinearization helps it little.
 - **Encrypted · encrypted dot products: ≈ 40× vs Node today; ≈ 4–10× is plausible with a tuned BGV runtime** (primitive bound).
+
+### Tuned kernel: lazy BGV tensor-accumulate in Rust (`lazy-dot/`, tfhe-ntt 31-bit, N = 2^14, ℓ = 3, 1 thread)
+- Encrypted · encrypted dot product of 2^20 elements, streaming part: **17.8 ms = 17 ns ≈ 51 cycles per element.**
+- It excludes the final relinearization and the slot-sum (≈ 15 key switches at N = 2^14, ℓ = 3). From bench-h1 primitives (≈ 29 NTTs of 60 µs each per key switch), that is ≈ **26 ms (est.)**.
+- **Total ≈ 44 ms ≈ 42 ns per element.**
+
+| Comparison | Ratio |
+|---|---|
+| vs Node.js dot (8.9 ms) | streaming **≈ 2×**, total **≈ 5×** |
+| vs vectorized C++ dot (0.75 ms) | streaming ≈ 24×, total ≈ 59× |
+| vs OpenFHE BGV lazy (368 ms) | **≈ 8× faster** (library overhead removed) |
+
+**Milestone (honest):** an encrypted × encrypted dot product, the core of linear algebra and ML on encrypted data, runs **within ≈ 5× of plain Node.js on one core** for n = 2^20, with no refresh needed (depth 1).
+- The fixed costs (relinearization and slot-sum) amortize away for larger n.
+- Caveats: ciphertexts are stored in NTT form (≈ 48 B per element per operand, against 8 B in plaintext), client encryption and decryption are excluded, and security is per standard RLWE at N = 2^14, logQ ≈ 93 (well within the 128-bit bound of 438 bits).

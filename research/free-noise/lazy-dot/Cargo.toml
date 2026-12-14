@@ -1,0 +1,13 @@
+[package]
+name = "lazy-dot"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Times the core of an encrypted·encrypted BGV dot product with lazy relinearization:
+# NTT-domain tensor accumulation over 31-bit RNS limbs (tfhe-ntt, local clone in external/).
+[dependencies]
+tfhe-ntt = { path = "../../../external/tfhe-rs/tfhe-ntt" }
+
+[profile.release]
+codegen-units = 1
