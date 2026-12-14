@@ -76,3 +76,14 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 **Consequences.**
 1. **Refresh per slot ≈ 0.5–3 ms ≈ 1.5–9·10⁶ cycles.** With 3–10 levels per refresh and intensity I, the refresh share per op is ≈ 10⁶/(L·I) cycles. Near-native for general code would need L·I ≈ 10⁵, so **refresh is the dominant gap: ≈ 10³–10⁴× too expensive for branchy code.** This confirms note 05 with real numbers.
 2. **Memory is a hard constraint on commodity machines.** A full-slot bootstrap at 128-bit security needs more than 6 GB of keys and working set. That sets the CKKS bootstrapping floor on a 32 GB box at one job at a time.
+
+### Phase breakdown (OpenFHE built with BOOTSTRAPTIMING, 1 thread, same parameters, 3 runs)
+| Phase | Time | Share |
+|---|---|---|
+| CoeffToSlot (encoding, linear) | 4.86–5.00 s | 40% |
+| EvalMod (approximate mod reduction, polynomial) | 4.52–4.59 s | 37% |
+| SlotToCoeff (decoding, linear) | 1.97–2.04 s | 16% |
+| ModRaise and other | ≈ 0.6 s | 5% |
+| **Total** | **12.2 s** | |
+
+**Reading.** The linear transforms (56%) and the polynomial evaluation (37%) are comparable. A 1000× cheaper refresh can't come from optimizing one phase; it needs **a different refresh altogether**, which confirms the theoretical floor in note 01. Linear transforms scale with the slot count (√slots rotations with BSGS), while EvalMod is per-ciphertext. At full packing (32768 slots), EvalMod's per-slot share drops 8× and the linear transforms dominate.
