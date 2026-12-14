@@ -8,19 +8,20 @@ static double now() { return std::chrono::duration<double>(std::chrono::steady_c
 int main(int argc, char** argv) {
     uint32_t after = argc > 1 ? std::stoi(argv[1]) : 10;      // levels available after bootstrap
     uint32_t lb = argc > 2 ? std::stoi(argv[2]) : 4;          // level budget per linear transform
+    SecretKeyDist dist = (argc > 3 && std::string(argv[3]) == "sparse") ? SPARSE_ENCAPSULATED : UNIFORM_TERNARY;
     CCParams<CryptoContextCKKSRNS> p;
-    p.SetSecretKeyDist(UNIFORM_TERNARY);
+    p.SetSecretKeyDist(dist);
     p.SetSecurityLevel(HEStd_128_classic);
     p.SetScalingModSize(59); p.SetFirstModSize(60);
     p.SetScalingTechnique(FLEXIBLEAUTO);
     std::vector<uint32_t> levelBudget = {lb, lb};
-    uint32_t depth = after + FHECKKSRNS::GetBootstrapDepth(levelBudget, UNIFORM_TERNARY);
+    uint32_t depth = after + FHECKKSRNS::GetBootstrapDepth(levelBudget, dist);
     p.SetMultiplicativeDepth(depth);
     auto cc = GenCryptoContext(p);
     for (auto f : {PKE, KEYSWITCH, LEVELEDSHE, ADVANCEDSHE, FHE}) cc->Enable(f);
     uint32_t N = cc->GetRingDimension(), slots = N / 2;
     std::cout << "N=" << N << " slots=" << slots << " depth=" << depth << " levelsAfter=" << after
-              << " logQ=" << cc->GetModulus().GetMSB() << std::endl;
+              << " dist=" << (dist == SPARSE_ENCAPSULATED ? "sparse_encap" : "uniform_ternary") << " logQ=" << cc->GetModulus().GetMSB() << std::endl;
     double t0 = now();
     cc->EvalBootstrapSetup(levelBudget);
     auto kp = cc->KeyGen();
