@@ -54,3 +54,24 @@ Cost of this: upload and refresh bandwidth grow by B·d ciphertexts per value (4
 **Next steps:**
 - a radix mode in compileJS: digit inputs, digitwise comparisons of digit values with constants and with each other, and cuts placed before comparisons of computed values;
 - re-measure the scoring program.
+
+## Progress on the scoring program
+
+`min(income · risk(age), 4500)`, full 16384-slot batch, 4 pool threads. Time includes client encryption, server and decryption.
+
+| step | time |
+|---|---|
+| plain encrypted inputs, wide LUTs (age ≤ 99, income ≤ 200) | 2280 ms |
+| digit inputs, nested one-hot tables, product re-digitized at a refresh (income ≤ 3000) | 1155 ms |
+| + piecewise-linear functions as digitwise thresholds | 744 ms |
+| + Montgomery-form secret in encryption (2.33 ms per L6 ciphertext, was 4.6) | 393 ms |
+| + client encryption on the libuv pool | 185 ms |
+| + lazy constant comparisons and case splits: one segment, no refresh | 113 ms (server 46 ms) |
+
+Plain JS takes 0.11 ms, so this is ~1000× native end to end and ~420× on the server alone.
+
+How the last step works: `risk(age)` takes 3 values, so `income · risk` stays a case split Σ_v [risk = v]·(income·v). `min(·, 4500)` applies per branch. Each branch is a piecewise-linear function of income's digits, and each indicator is a step function of age's digits.
+
+What remains:
+- **Client:** 80 one-hot encryptions per batch. Possible cuts: seed-compressed masks, or deriving the last indicator as 1 − Σ others.
+- **Server:** about 10 products at L=5.

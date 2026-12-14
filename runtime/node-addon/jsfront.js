@@ -73,7 +73,11 @@ class R { // an encrypted integer lo + sum B^k d_k held as one-hot digits d_k in
   constructor(digits, B, lo, hi) { this.digits = digits; this.B = B; this.lo = lo; this.hi = hi; }
   [Symbol.toPrimitive]() { return E.prototype[Symbol.toPrimitive](); }
 }
-const isSym = (v) => v instanceof E || v instanceof U || v instanceof R;
+class C { // a case split: sum over v of [sel = v] * branch_v, sel a lazy function with few values (kept lazy)
+  constructor(sel, branches) { this.sel = sel; this.branches = branches; } // branches: Map value -> number | E | U | R
+  [Symbol.toPrimitive]() { return E.prototype[Symbol.toPrimitive](); }
+}
+const isSym = (v) => v instanceof E || v instanceof U || v instanceof R || v instanceof C;
 const isNum = (v) => typeof v === 'number' || typeof v === 'boolean';
 const num = (v) => (typeof v === 'boolean' ? +v : v);
 
@@ -139,12 +143,7 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
   const not01 = (c) => (isNum(c) ? 1 - num(c) : new E(c.sym.neg().add(1), 0, 1));
   // comparison involving a digit value, or null
   const radixCmp = (op, a, b) => {
-    if (a instanceof R && isNum(b) || isNum(a) && b instanceof R) {
-      if (isNum(a)) { op = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' }[op] ?? op; [a, b] = [b, a]; }
-      const c = num(b);
-      switch (op) { case '>': return radixGt(a, Math.floor(c)); case '>=': return radixGt(a, Math.ceil(c) - 1);
-        case '<': return not01(radixGt(a, Math.ceil(c) - 1)); case '<=': return not01(radixGt(a, Math.floor(c)));
-        case '==': case '===': return radixEq(a, c); case '!=': case '!==': return not01(radixEq(a, c)); } }
+    // (with a constant: left lazy; when forced, a step function becomes digitwise thresholds)
     if (sameLayout(a, b)) switch (op) { case '>': return radixGt2(a, b); case '<': return radixGt2(b, a);
       case '>=': return not01(radixGt2(b, a)); case '<=': return not01(radixGt2(a, b));
       case '==': case '===': return radixEq2(a, b); case '!=': case '!==': return not01(radixEq2(a, b)); }
@@ -156,7 +155,28 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     const nd = Math.max(1, Math.ceil(Math.log(n) / Math.log(B) - 1e-9));
     const r = new R(Array.from({ length: nd }, (_, k) => new LSym('digits', [e.sym], { lo: 0, hi: B - 1, B, off: e.lo, k })), B, e.lo, e.hi);
     digCache.set(e, r); return r; };
+  // distinct values of a lazy function over its base's domain (null when too many or not enumerable)
+  const valuesOf = (u, max = 4) => { if (!(u instanceof U)) return null; const b = u.base; if (b.hi - b.lo + 1 > 4096) return null;
+    const set = new Set(); for (let x = b.lo; x <= b.hi; x++) { set.add(num(u.f(x))); if (set.size > max) return null; } return [...set]; };
+  // x op y where x is a few-valued lazy function and y depends on another digit value: a case split
+  const makeCase = (op, a, b) => { for (const [x, y, sw] of [[a, b, false], [b, a, true]]) {
+      const vs = valuesOf(x); if (!vs || !vs.every(Number.isInteger)) continue;
+      const yb = y instanceof R ? y : y instanceof U && y.base instanceof R ? y.base : null; if (!yb || (x.base === yb)) continue;
+      const br = new Map(); for (const v of vs) br.set(v, h.op(op, sw ? y : v, sw ? v : y));
+      return new C(x, br); } return null; };
+  const forceCase = (c) => { let acc = null; let lo = Infinity, hi = -Infinity;
+    for (const [v, b] of c.branches) { const fb = force(b); const ind = force(new U(c.sel.base, (x) => +(num(c.sel.f(x)) === v)));
+      const [bl, bh] = isNum(fb) ? [num(fb), num(fb)] : [fb.lo, fb.hi]; lo = Math.min(lo, bl, 0); hi = Math.max(hi, bh, 0);
+      if (isNum(ind) && !ind) continue; let term;
+      if (isNum(ind)) term = fb; else if (isNum(fb)) { if (!num(fb)) continue; term = new E(ind.sym.mul(num(fb)), 0, 0); } else term = new E(ind.sym.mul(fb.sym), 0, 0);
+      if (isNum(term)) { acc = acc === null ? num(term) : isNum(acc) ? acc + num(term) : new E(acc.sym.add(num(term)), 0, 0); }
+      else acc = acc === null ? term : isNum(acc) ? new E(term.sym.add(acc), 0, 0) : new E(acc.sym.add(term.sym), 0, 0); }
+    if (acc === null) return 0; if (isNum(acc)) return acc;
+    // exact range: the union of the branch ranges (exactly one indicator is 1)
+    let l2 = Infinity, h2 = -Infinity; for (const [, b] of c.branches) { const fb = force(b); const [bl, bh] = isNum(fb) ? [num(fb), num(fb)] : [fb.lo, fb.hi]; l2 = Math.min(l2, bl); h2 = Math.max(h2, bh); }
+    void lo; void hi; return mk(acc.sym, l2, h2, 'case'); };
   const force = (v) => {
+    if (v instanceof C) return forceCase(v);
     if (v instanceof R) return toE(v);
     if (!(v instanceof U)) return v;
     if (v.base instanceof R) return radixTable(v.base, v.f);
@@ -171,6 +191,10 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
   };
   // apply a plain JS operation lazily when every symbolic operand shares one base
   const lazy = (args, f) => {
+    // a case split with constants (or itself): apply per branch
+    { const cs = args.filter((a) => a instanceof C); if (cs.length && cs.every((c) => c === cs[0]) && args.every((a) => a === cs[0] || isNum(a))) { const c = cs[0];
+        const br = new Map(); for (const [v, b] of c.branches) { const r = lazy(args.map((a) => (a === c ? b : a)), f); if (r === null) return null; br.set(v, r); } return new C(c.sel, br); }
+      if (cs.length) return null; }
     const syms = args.filter(isSym); if (!syms.length) return f(...args.map(num));
     const bases = new Set(syms.map((s) => (s instanceof U ? s.base : s)));
     if (bases.size === 1) { const base = [...bases][0];
@@ -191,11 +215,12 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
       if (!isSym(a) && !isSym(b)) { switch (op) { case '+': return a + b; case '-': return a - b; case '*': return a * b; default: return JSOP[op](a, b); } }
       if (op === '+' || op === '-' || op === '*') {
         if ((op === '+') && (typeof a === 'string' || typeof b === 'string')) throw new FheError('an encrypted value cannot be put in a string');
+        { const c = makeCase(op, a, b); if (c) return c; }
         const l = lazy([a, b], (x, y) => ({ '+': x + y, '-': x - y, '*': x * y })[op]); // stays lazy if one base and already lazy
         // stays a table when already lazy, or when the base is one-hot (any function of it costs no product)
         // (x * x of one small-range value also stays lazy: a later table absorbs it, and an early product would
         // widen the range past what a table can hold)
-        if (l instanceof U && (a instanceof U || b instanceof U || (l.base instanceof E && (l.base.sym.onehot || (isSym(a) && isSym(b) && l.base.hi - l.base.lo < MAX_TABLE))))) return l;
+        if (l instanceof U && (a instanceof U || b instanceof U || l.base instanceof R || (l.base instanceof E && (l.base.sym.onehot || (isSym(a) && isSym(b) && l.base.hi - l.base.lo < MAX_TABLE))))) return l;
         return arith(op, a, b); }
       { const rc = radixCmp(op, a, b); if (rc !== null) return rc; }
       if ((op === '/' || op === '%') && isSym(b)) throw new FheError(`dividing by an encrypted value is not supported (${op})`);
@@ -224,9 +249,6 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
   // Math with encrypted-aware functions (min/max with several bases use one table of a difference)
   const M = Object.create(Math);
   for (const k of Object.getOwnPropertyNames(Math)) if (typeof Math[k] === 'function') M[k] = (...xs) => { if (!xs.some(isSym)) return Math[k](...xs);
-    if ((k === 'max' || k === 'min') && xs.length === 2 && (xs[0] instanceof R && isNum(xs[1]) || isNum(xs[0]) && xs[1] instanceof R)) {
-      const [x, c] = xs[0] instanceof R ? xs : [xs[1], xs[0]]; const g = radixCmp('>', x, num(c)); // x > c
-      return k === 'max' ? h.op('+', h.op('*', g, h.op('-', toE(x), num(c))), num(c)) : h.op('-', toE(x), h.op('*', g, h.op('-', toE(x), num(c)))); }
     if ((k === 'max' || k === 'min') && xs.length === 2 && sameLayout(xs[0], xs[1])) { const [x, y] = xs; const c = radixGt2(x, y); // c ? x : y for max
       const [p, q] = k === 'max' ? [x, y] : [y, x]; return h.op('+', h.op('*', c, h.op('-', toE(p), toE(q))), toE(q)); }
     { const l = lazy(xs, Math[k]); if (l !== null) return l; }
