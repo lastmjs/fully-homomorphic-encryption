@@ -1,11 +1,11 @@
 # Roadmap toward near-native general FHE (updated 2026-12-14)
 
-## Measured position (this machine, 1 core, vs plain Node.js)
+## Measured position (this machine, 1 core, vs warmed plain Node.js for-loops; corrected 2026-12-14)
 | Program feature | Today | Gap to ≤ 10× | Door |
 |---|---|---|---|
-| Sums and dot products with plaintext weights | 5–8× | **done** | — |
-| Encrypted · encrypted dot products (lazy relin, tuned) | 2× streaming, 5–12× total | **done / close** | — |
-| Elementwise encrypted × encrypted (relin) | ≈ 42× (tuned) | ≈ 4× | engineering + compiler (lazy relin) |
+| Sums and dot products with plaintext weights | ≈ 27–32× (OpenFHE; corrected baseline) | ≈ 3× | engineering (tuned kernels) |
+| Encrypted · encrypted dot products (lazy relin, tuned) | ≈ 12× streaming, 30–70× total | ≈ 1.2–7× | engineering (tuned key switch) |
+| Elementwise encrypted × encrypted (relin) | ≈ 60× (tuned) | ≈ 4× | engineering + compiler (lazy relin) |
 | Polynomial / multiplicative chains (PS-tree, compiler) | CPU boot ≈ 10⁴–10⁵; GPU boot (0.3 µs/slot, published) ≈ 10–50× | CPU 10³; **GPU ≈ 1–5×** | **2** on CPU; GPU path is engineering |
 | Data-dependent branches and comparisons | ≈ 10⁴–10⁶ | 10³–10⁵ | **2** (cheap selector conversion / LUT) |
 | Random memory access (heap) | ≈ 10⁵ at 2^20 | 10⁴ | **3** (sublinear oblivious access) |

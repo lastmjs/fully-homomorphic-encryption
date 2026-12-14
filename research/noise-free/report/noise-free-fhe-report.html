@@ -207,7 +207,7 @@ The one exception is iO-based FHE, which is secure but impractical.</div>
 <p><b>The ≤ 10× rung is not yet reached on one core.</b> The closest are the streaming rates of linear kernels (≈ 12×). A working Node.js N-API binding (runtime/node-addon) runs encrypted sum, add, multiply and dot from JavaScript with verified-correct results, currently at library speed (25–520×).</p>
 <h2>13. Where the floors are</h2>
 <ul>
-<li><b>Multiplication-heavy code under RLWE:</b> each relinearization costs Ω(log N) per slot. Measured with a tuned kernel: 97 ns per element for encrypted×encrypted+relin, ≈ 42× vs Node, 83% of it key switching. Below ≈ 10× needs lazy relinearization (sums of products are free) or a degree-preserving multiplication (door 1).</li>
+<li><b>Multiplication-heavy code under RLWE:</b> each relinearization costs Ω(log N) per slot. Measured with a tuned kernel: 97 ns per element for encrypted×encrypted+relin, ≈ 60× vs a warmed Node loop, 83% of it key switching. Below ≈ 10× needs lazy relinearization (sums of products are free) or a degree-preserving multiplication (door 1).</li>
 <li><b>Door 1 reformulated:</b> a self-bilinear map is equivalent to an efficient isomorphism from the pairing target group back to the curve group (Verheul's isomorphism, i.e. pairing inversion) at composite order. Such a map cannot be a rational map (a rational curve maps to a genus-1 curve only constantly), so it must be genuinely algorithmic, consistent with Theorem 13.</li>
 <li><b>Oblivious reads:</b> ≈ 17 ns × n per read with the tuned kernel, so ≈ 10<sup>5</sup>× at n = 2<sup>20</sup>. Small tables are fine, but heap-sized random access needs door 3, or interactive ORAM with an online client.</li>
 </ul>
