@@ -168,5 +168,16 @@ The one exception is iO-based FHE, which is secure but impractical.</div>
 <tr><td>Modulus cost per multiplicative level (toy BGV)</td><td>≈ 26 bits</td><td>—</td></tr>
 </table>
 <p>Before refresh, packed arithmetic already sits at the 10–100× rung for additions and scalar operations. Ciphertext multiplications (≈ 10<sup>3</sup>×, dominated by the NTTs in key switching) and refresh (≈ 10<sup>4</sup>–10<sup>6</sup> cycles per slot, amortized over a few levels) carry the remaining gap. The ≈ 26 bits each level costs is the price of noise: log t + ½ log N plus a margin. A noise-free packed scheme would remove both that cost and the refresh.</p>
+
+<h2>10. Measured refresh and the three doors</h2>
+<p><b>CKKS bootstrapping on this machine</b> (OpenFHE, 128-bit, N = 2<sup>16</sup>, 4096 slots): <b>12.0 s</b> single-threaded and 5.4 s on 12 threads. That is ≈ 1.3–2.9 ms per slot, or ≈ 0.5 ms per slot at full packing (published; full packing exceeds the 6 GB memory cap here). Functional bootstrapping for 8-bit LUTs (comparisons, branches) is published at ≈ 0.75 ms per value.</p>
+<table>
+<tr><th>Program class</th><th>Slowdown today (packed RLWE)</th><th>Bottleneck</th></tr>
+<tr><td>Aggregation, linear maps</td><td>≈ 10–30×</td><td>none: <b>near-native now</b></td></tr>
+<tr><td>Dense linear algebra / ML</td><td>≈ 10<sup>2</sup>×</td><td>tensor products, key switching</td></tr>
+<tr><td>Branchy general code</td><td>≈ 10<sup>3</sup>–10<sup>5</sup>×</td><td>refresh and comparisons (doors 1 and 2)</td></tr>
+<tr><td>Pointer-heavy code (heap)</td><td>≈ 10<sup>5</sup>–10<sup>6</sup>× per random access</td><td>oblivious memory (door 3)</td></tr>
+</table>
+<p><b>Door 3 (new):</b> data-dependent memory access must be oblivious. A linear scan costs n slot-operations per read. Doubly-efficient PIR reaches about 21 ms amortized per query today (single-server, public). Secret-key candidates from permuted codes (Chen–Ishai–Jain–Mour–Rosen–Xing 2026) promise constant storage and n<sup>o(1)</sup> work, but they rest on new assumptions, which makes them a natural attack target.</p>
 <p class="small">Many citations are from abstracts or search summaries. Several key PDFs (on ePrint) were not reachable from this environment. Items marked [cited] should be checked against the full papers before publication.</p>
 </body></html>
