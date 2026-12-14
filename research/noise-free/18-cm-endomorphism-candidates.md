@@ -20,3 +20,11 @@
 - **Dead (compactness).**
 
 **General moral.** Endomorphism algebras of CM curves are commutative quadratic orders. Any faithful finite representation exposes the characteristic polynomial (Tr, Nm), which equals the plaintext. Non-commutative (quaternion) endomorphism rings of supersingular curves avoid "Tr determines α", but the reduced norm and trace still leak, and Prop. 9 (composition algebras) applies.
+
+## C19: permuted Reed–Solomon encodings with coordinatewise arithmetic (from the permuted-puzzles literature)
+- RS codes are closed under coordinatewise product (degrees add), so "encode m as a permuted, noisy RS codeword whose constant term is m" supports coordinatewise + and ×.
+- Three problems:
+  1. Degree doubles at each multiplication (leveled only).
+  2. The noisy positions accumulate.
+  3. Decisively, **homomorphism requires the per-coordinate alphabet to keep its field structure**, so no alphabet permutations. Without alphabet permutation, Christ–Golowich–Gunn–Moitra–Wichs Thm 4.5 distinguishes noisy, index-permuted RS codewords via low-degree annihilating polynomials. Their remark that "the alphabet permutation is necessary" is exactly the obstruction.
+- **Dead:** the security mechanism (alphabet permutation) is incompatible with the homomorphism (field operations per coordinate). This is another instance of L5: the plaintext ring is a quotient of a public ring.
