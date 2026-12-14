@@ -61,6 +61,15 @@ class LSym {
     const [lo, hi] = ohDomain(out); for (const v of vals) if (v < lo || v > hi) throw new Error(`map: value ${v} outside the one-hot output domain [${lo}, ${hi}]`);
     return new LSym('ohmapoh', [this], { vals, lo, hi }); }
   lut(lo, hi, f) { if (this.onehot) return this.map(f);
+    // affine folding: lut over A*b + B (scales and constant adds) is a lut over b on the preimage domain, with
+    // table g(v) = f(A v + B): saves the scale's level and shrinks the table (values of b outside the preimage would
+    // have been outside [lo, hi] anyway)
+    { let b = this, A = 1, B = 0;
+      while (b.op === 'addc' || (b.op === 'scale' && b.extra !== 0)) { if (b.op === 'addc') B += A * b.extra; else A *= b.extra; b = b.args[0]; }
+      if (b !== this && Number.isSafeInteger(A) && Number.isSafeInteger(B) && Math.abs(A) < 2 ** 20 && Math.abs(B) < 2 ** 40) {
+        const l2 = A > 0 ? Math.ceil((lo - B) / A) : Math.ceil((hi - B) / A), h2 = A > 0 ? Math.floor((hi - B) / A) : Math.floor((lo - B) / A);
+        if (h2 < l2) throw new Error('lut: no value of the operand maps into the table domain');
+        return b.lut(l2, h2, (v) => f(A * v + B)); } }
     if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || hi < lo || hi - lo > 1024) throw new Error('lut domain: integers lo <= hi, at most 1025 points');
     const vals = new Int32Array(hi - lo + 1);
     for (let i = 0; i < vals.length; i++) { const r = f(lo + i); const v = typeof r === 'boolean' ? +r : r; if (!Number.isSafeInteger(v)) throw new TypeError('lut: f must return integers or booleans'); vals[i] = ((v % T) + T) % T > T / 2 ? ((v % T) + T) % T - T : ((v % T) + T) % T; }
@@ -391,4 +400,4 @@ class LServer {
   }
 }
 
-module.exports = { compileLeveled, fromJSON, select, table, ohDomain, encodeInput, checkInput, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };
+module.exports = { LSym, compileLeveled, fromJSON, select, table, ohDomain, encodeInput, checkInput, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };

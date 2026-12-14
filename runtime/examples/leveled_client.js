@@ -27,6 +27,15 @@ async function post(p, body) { const r = await fetch(URL_ + p, { method: 'POST',
     console.log(`stored one-hot column + fresh one-hot input: exact=${bad2 === 0}, ${ms2} ms`);
     const r3 = await fetch(URL_ + '/leveled/col/oh_x', { method: 'DELETE', headers: auth }); console.log(r3.status === 204 ? 'ok stored column deleted' : 'FAIL delete');
     const r4 = await fetch(URL_ + `/leveled/run/${id2}`, { method: 'POST', body: L.encodeRun(plan2, [{ stored: 'oh_x' }, { stored: 'oh_x' }]), headers: auth }); console.log(r4.status === 400 ? 'ok missing column refused' : 'FAIL missing column'); }
+  // a program deeper than one plan: segments, each its own key session; the client refreshes between them
+  { const { compileSegmented, SegClient } = require(path.join(__dirname, '../node-addon/segmented.js'));
+    const prog = compileSegmented((x) => { for (let i = 0; i < 4; i++) x = x.mul(3).add(-1).lut(-28, 28, (v) => Math.max(-8, Math.min(8, v))); return x; }, { maxDepth: 8 });
+    const sc = new SegClient(prog); const ids = [];
+    for (let k = 0; k < prog.segments.length; k++) ids.push((await post('/leveled/keys', L.encodeKeys(prog.segments[k].plan, sc.keys(k)))).toString());
+    const Xs = Int32Array.from({ length: 20000 }, (_, i) => (i % 19) - 9);
+    const t2 = Date.now(); const out3 = await sc.run([Xs], async (k, enc) => L.decodeOut(await post(`/leveled/run/${ids[k]}`, L.encodeRun(prog.segments[k].plan, enc)))); const ms3 = Date.now() - t2;
+    let bad3 = 0; for (let i = 0; i < Xs.length; i++) { let v = Xs[i]; for (let k = 0; k < 4; k++) v = Math.max(-8, Math.min(8, 3 * v - 1)); if (out3[i] !== v) bad3++; }
+    console.log(`segmented over HTTP: ${prog.segments.length} segments, ${sc.stats.refreshed} client refreshes, exact=${bad3 === 0}, ${ms3} ms`); if (bad3) console.log('FAIL segmented'); }
   // bad requests
   const r = await fetch(URL_ + '/leveled/keys', { method: 'POST', body: Buffer.from('nonsense'), headers: auth }); console.log(r.status === 400 ? 'ok bad keys refused' : 'FAIL bad keys accepted');
   const r2 = await fetch(URL_ + `/leveled/run/${'0'.repeat(32)}`, { method: 'POST', body: Buffer.alloc(4), headers: auth }); console.log(r2.status === 404 ? 'ok unknown id refused' : 'FAIL unknown id');
