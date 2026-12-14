@@ -22,7 +22,7 @@ function expr(d, vars) {
   for (let t = 0; t < COUNT; t++) {
     const nv = ri(1, 3), vars = ['a', 'b', 'c'].slice(0, nv); const body = expr(ri(2, 4), vars); const src = `(${vars.join(', ')}) => ${body}`;
     const inputs = {}; const cols = []; const N = 3000;
-    for (const v of vars) { const lo = ri(-30, 10), hi = lo + ri(0, 60); const dig = rnd() < 0.4; inputs[v] = dig ? { digits: [lo, hi] } : [lo, hi];
+    const W = !!process.env.WIDE; for (const v of vars) { const lo = W ? ri(-300, 100) : ri(-30, 10), hi = lo + (W ? ri(0, 1200) : ri(0, 60)); const dig = rnd() < 0.4; inputs[v] = dig ? { digits: [lo, hi] } : [lo, hi];
       cols.push(Int32Array.from({ length: N }, () => ri(lo, hi))); }
     const fn = eval(src); // eslint-disable-line no-eval
     let prog; try { prog = compileJS(src, { inputs }); } catch (e) { if (e instanceof FheError) { refused++; if (process.env.SHOW) console.log(`refused ${src}: ${e.message.slice(0, 100)}`); continue; } fails++; console.log(`FAIL compile ${src}: ${e.stack.split('\n').slice(0, 3).join(' | ')}`); continue; }

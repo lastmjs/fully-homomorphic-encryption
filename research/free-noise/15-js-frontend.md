@@ -96,3 +96,13 @@ What remains:
 | scoring with plain inputs | 2280 ms | 57 ms |
 | `v = (v·y) % 13 + x`, 4 times | 1500 ms | 305 ms |
 | tax brackets with a dependants deduction (digit inputs) | — | 215 ms (2 segments) |
+
+## Fuzzing
+
+`tests/jsfuzz.js` generates random programs over arithmetic, comparisons, ternaries, `&&`/`||`, min/max/abs, and `/` and `%` by constants. Inputs are 1–3 values, plain or digit-encoded. Each program is compiled, run and compared exactly with native JS.
+- **Narrow ranges:** 210 programs across 16 seeds, all exact. Identity and constant results now compile to encrypted outputs instead of being refused.
+- **Wide ranges (`WIDE=1`, up to ~1500 values):** 34 of 40 exact. The 6 refusals are all possible wraps: an intermediate or result outside ±32768 under t = 65537.
+
+**Known limit:** values must fit in 16 bits signed. The ways past it are:
+- CRT over several plaintext moduli, with one plan per t (needs leveled builds for other t);
+- digit arithmetic with carries, so that a wide value never exists as one slot value.
