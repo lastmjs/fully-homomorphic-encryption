@@ -378,17 +378,17 @@ class LServer {
         const flat = yield* self.#all(each(k * nb, (z) => { const t = Math.floor(z / nb), i = z % nb; return self.#dotTable(a[0].oh, a[1].oh, i, ka, kb, Int32Array.from(vals, (u) => (u === lo + t ? 1 : 0)), rowSwitch); }));
         return { oh: each(k, (t) => flat.slice(t * nb, (t + 1) * nb)), bcast: false }; }
       case 'oh2': { const { ka, kb, vals, rowSwitch } = s.extra; return { blocks: yield* self.#all(each(nb, (i) => self.#dotTable(a[0].oh, a[1].oh, i, ka, kb, vals, rowSwitch))), bcast: false }; }
-      case 'add': case 'sub': { const fn = s.op === 'add' ? n.lAdd : n.lSub;
+      case 'add': case 'sub': { const fn = s.op === 'add' ? 'lAdd' : 'lSub';
         if (a[0].plain || a[1].plain) { const e = a[0].plain ? a[1] : a[0], p = a[0].plain ? a[0] : a[1];
           const neg = (q) => Int32Array.from(q, (v) => -v);
           if (s.op === 'add') return { blocks: each(nb, (i) => n.lAddPlain(c, e.blocks[i], p.raw[i])), bcast: false };
           if (a[1].plain) return { blocks: each(nb, (i) => n.lAddPlain(c, e.blocks[i], neg(p.raw[i]))), bcast: false }; // enc - plain
           return { blocks: each(nb, (i) => n.lAddPlain(c, n.lMulScalar(c, e.blocks[i], -1), p.raw[i])), bcast: false }; } // plain - enc
-        const b = a[0].bcast && a[1].bcast; return { blocks: each(b ? 1 : nb, (i) => fn(c, blk(a[0], i), blk(a[1], i))), bcast: b }; }
+        const b = a[0].bcast && a[1].bcast; return { blocks: yield each(b ? 1 : nb, (i) => [fn, c, blk(a[0], i), blk(a[1], i)]), bcast: b }; }
       case 'mul': {
         if (a[0].plain || a[1].plain) { const [e, p] = a[0].plain ? [a[1], a[0]] : [a[0], a[1]]; return { blocks: each(nb, (i) => n.lMulPlain(c, blk(e, i), p.plain[i])), bcast: false }; }
         const b = a[0].bcast && a[1].bcast; return { blocks: yield each(b ? 1 : nb, (i) => (s.raw ? ['lMulRaw', c, blk(a[0], i), blk(a[1], i)] : ['lMul', c, blk(a[0], i), blk(a[1], i), this.evk])), bcast: b }; }
-      case 'scale': return { blocks: a[0].blocks.map((x) => { const y = n.lMulScalar(c, x, s.extra); return Math.abs(s.extra) > 1 ? n.lModSwitch(c, y) : y; }), bcast: a[0].bcast };
+      case 'scale': return { blocks: yield a[0].blocks.map((x) => ['lScale', c, x, s.extra, Math.abs(s.extra) > 1]), bcast: a[0].bcast };
       case 'addc': return { blocks: a[0].blocks.map((x) => n.lAddPlain(c, x, this.#const(s.extra))), bcast: a[0].bcast };
       case 'lut': return { blocks: yield a[0].blocks.map((x) => ['lLut', c, x, s.extra.lo, s.extra.vals, this.evk]), bcast: a[0].bcast };
       case 'sum': {
