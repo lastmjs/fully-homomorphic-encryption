@@ -5,6 +5,7 @@
 use tfhe_ntt::prime32::Plan;
 pub mod chacha;
 pub mod pool;
+pub mod leveled;
 #[global_allocator]
 static GLOBAL: pool::Pool = pool::Pool;
 
@@ -1087,6 +1088,9 @@ mod ntt_bench {
         for _ in 0..2 { let t = std::time::Instant::now(); for _ in 0..reps { c.plans[0].inv(std::hint::black_box(&mut v)); } println!("tfhe-ntt prime32 inv N=2^14: {:.2} ns/coef", t.elapsed().as_secs_f64() / (reps * N) as f64 * 1e9); }
         let mut seedst = chacha::Stream::new([7u8; 32], [0u8; 12]);
         let t = std::time::Instant::now(); let mut acc = 0u32; for _ in 0..reps * N / 16 { acc = acc.wrapping_add(seedst.below(q)); } std::hint::black_box(acc);
+        { let step = 2 * N as u64; let mut p = (1431655765u64 / step) * step + 1; while !is_prime(p) { p -= step } let pl = Plan::try_new(N, p as u32).unwrap();
+          let mut w: Vec<u32> = (0..N).map(|_| rng.below(p as u32)).collect();
+          for _ in 0..2 { let t = std::time::Instant::now(); for _ in 0..reps { pl.fwd(std::hint::black_box(&mut w)); } println!("fwd with q = {p} (< 1431655766, fast path): {:.2} ns/coef", t.elapsed().as_secs_f64() / (reps * N) as f64 * 1e9); } }
         println!("chacha Stream::below: {:.2} ns/word", t.elapsed().as_secs_f64() / (reps * N / 16) as f64 * 1e9);
     }
 }

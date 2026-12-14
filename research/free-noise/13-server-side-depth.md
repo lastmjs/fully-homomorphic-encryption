@@ -1,0 +1,50 @@
+# Server-side depth: relinearization and modulus switching (measured)
+
+*2026-12-14. Code: `runtime/bgv31/src/leveled.rs`. Tests: `relin_and_mod_switch_exact`, `deep_squaring_chain`.*
+
+**Why both are needed.** In the relin-free runtime, ciphertext degree grows with each product and noise multiplies: a degree-d program needs about d − 1 limbs. Relinearization alone keeps ciphertexts at two parts but does **not** add depth, because noise still multiplies. Modulus switching is what turns noise B² back into about B after each product. Leveled BGV needs both.
+
+## Construction
+Moduli: L ciphertext limbs q₀ > … > q_{L−1} (31-bit, NTT-friendly) plus a special prime P used only during key switching.
+
+**Relinearization: hybrid key switching, one digit per RNS limb.**
+1. Digit i is [c₂]_{qᵢ}, as coefficients.
+2. The key holder generates evkᵢ = (bᵢ, aᵢ) over the L + 1 moduli, with bᵢ + aᵢ s = t eᵢ + P·s²·gᵢ, where gᵢ ≡ 1 (mod qᵢ) and ≡ 0 (mod the other qⱼ). Because evk entries are per limb, the same key works at every level: drop the limbs that are gone.
+3. The server computes Σ dᵢ·evkᵢ, then divides by P.
+
+**Mod switch:** drop the last limb, dividing by q_k.
+
+**Both divisions use the BGV correction.** Let δ = t·[t⁻¹x]_d, so δ ≡ x (mod d) and δ ≡ 0 (mod t). Then (x − δ)/d is exact, and the plaintext survives. The two cases differ in one respect:
+- For the P division, the factor P cancels: the evk carries P·s².
+- For mod switching, the message picks up a factor q_k⁻¹ (mod t). The ciphertext tracks it (`fac`), and decryption removes it.
+
+## Results
+**Correctness, all exact:**
+- With L = 8 limbs, the server squares 7 times in a row (x^128), with a relinearization and a mod switch after every product. Every intermediate level decrypts exactly.
+- The 3-part product, the relinearized product and the mod-switched product all decrypt exactly.
+
+**Cost per slot, one core, this machine (i7-9750H, AVX2; NTT 3.0 ns per coefficient):**
+
+| L | tensor | relin | mod switch | one relinearized product + switch |
+|---|---|---|---|---|
+| 3 | 28.5 ns | 208 ns | 82 ns | ≈ 320 ns |
+| 6 | 48 ns | 513 ns | 126 ns | ≈ 690 ns |
+| 10 | 80 ns | 1017 ns | 243 ns | ≈ 1.3 µs |
+
+These are division-free Montgomery kernels, but not yet fused: about 80 memory passes per relinearization around ≈ L² + 3L + 2 NTTs. A fully fused, NTT-bound version would be about 2–3× faster.
+
+## What this means for the goal
+- **Server-side nonlinear depth costs about 10² ns per slot per level:** roughly 600× a native multiply at L = 3, and worse at higher levels because relin is ≈ L². This is door-2 territory, the gap the roadmap names.
+- **Comparisons:**
+  - OpenFHE's BGV multiply measured earlier at ≈ 1.1 µs per slot; this is ≈ 3.6× better at L = 3, unoptimized.
+  - Client-aided refresh is 135 ns per element of client time per refresh, which covers two levels at default capacity. That makes it ≈ 2× cheaper per level than server-side relin + mod switch, but it needs the key holder online.
+- **The runtime now has three tiers:**
+  - relin-free arithmetic at 1–2× JS;
+  - client-aided depth;
+  - fully server-side depth at ≈ 0.3–1.3 µs per slot per level.
+
+  A planner can choose per program.
+- **Next:**
+  - fuse the passes (lift + NTT + accumulate, fold N⁻¹ into constants);
+  - lazy relinearization, so sums of products relinearize once;
+  - wire `LCt` into the C ABI and the tracer (choosing per node between mod switch, client refresh and relin-free).
