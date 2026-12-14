@@ -129,7 +129,9 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     } else throw new FheError(`a function of an encrypted value with ${n} digits: at most 3 digits (B^3 values)`);
     return mk(sym, lo, hi, 'table'); };
   // digitwise comparison of a digit value with a constant: [x > c] as 0/1, n - 1 products
-  const radixGt = (r, c) => { const u = c - r.lo; if (u < 0) return 1; if (u >= r.B ** r.digits.length - 1 || c >= r.hi) return 0;
+  const gtMemo = new WeakMap();
+  const radixGt = (r, c) => { let m = gtMemo.get(r); if (!m) gtMemo.set(r, (m = new Map())); if (!m.has(c)) m.set(c, radixGt0(r, c)); return m.get(c); };
+  const radixGt0 = (r, c) => { const u = c - r.lo; if (u < 0) return 1; if (u >= r.B ** r.digits.length - 1 || c >= r.hi) return 0;
     const cd = r.digits.map((_, k) => Math.floor(u / r.B ** k) % r.B);
     let g = null; r.digits.forEach((d, k) => { const gt = d.map((z) => +(z > cd[k])); g = g ? gt.add(d.map((z) => +(z === cd[k])).mul(g)) : gt; });
     return new E(g, 0, 1); };

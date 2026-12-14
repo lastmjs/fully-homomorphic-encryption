@@ -117,6 +117,14 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {}, elideRelin =
       return null; };
     for (const s of topo()) if (s.op === 'add') { const t0 = terms(s.args[0]), t1 = terms(s.args[1]);
       if (t0 && t1 && t0.length + t1.length <= 1024) { const all = [...t0, ...t1]; s.op = 'dotp'; s.args = [...all.map((t) => t[0]), ...all.map((t) => t[1])]; } }
+    // encrypted dots: an add tree of (encrypted x encrypted) products, each used only there, becomes one lDot
+    // (products accumulated unrelinearized, one relinearization and switch for the sum)
+    { const nuse = new Map(); for (const x of topo()) for (const a of x.args) nuse.set(a, (nuse.get(a) ?? 0) + 1);
+      const encOp = (x) => !isPlain(x) && !x.onehot;
+      const eterms = (x) => { if (nuse.get(x) !== 1) return null; if (x.op === 'dote') { const k = x.args.length / 2; return x.args.slice(0, k).map((e, i) => [e, x.args[k + i]]); }
+        if (x.op === 'mul' && encOp(x.args[0]) && encOp(x.args[1])) return [[x.args[0], x.args[1]]]; return null; };
+      for (const s of topo()) if (s.op === 'add') { const t0 = eterms(s.args[0]), t1 = eterms(s.args[1]);
+        if (t0 && t1 && t0.length + t1.length <= 1024) { const all = [...t0, ...t1]; s.op = 'dote'; s.args = [...all.map((t) => t[0]), ...all.map((t) => t[1])]; } } }
     // scalar combinations: an add/sub tree with scalar products (|k| > 1 somewhere) becomes one lin_comb (one switch)
     // terms of a linear tree (through add/sub/scale/lcomb nodes, up to 1024 terms), with whether any |k| > 1 occurs
     const lt = (x, sign, budget = { n: 1024 }) => {
@@ -156,6 +164,8 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {}, elideRelin =
         if (a[0].plain || a[1].plain) { const e = a[0].plain ? a[1] : a[0]; if (e.bcast) throw new Error('adding a plaintext array to a total: not supported'); r = { depth: e.depth, clean: e.clean, bcast: false }; break; }
         r = { depth: Math.max(a[0].depth, a[1].depth), clean: a[0].clean && a[1].clean, bcast: a[0].bcast && a[1].bcast }; break; }
       case 'dotp': { const k = s.args.length / 2; r = { depth: Math.max(...a.slice(0, k).map((x) => x.depth)) + 1, clean: true, bcast: false }; break; }
+      case 'dote': { const k = s.args.length / 2; r = { depth: Math.max(...a.map((x) => x.depth)) + 1, clean: a.slice(0, k).every((x, i) => x.clean || a[k + i].clean),
+        bcast: a.every((x) => x.bcast) }; break; }
       case 'lcomb': { if (a.some((x) => x.plain)) throw new Error('internal: plaintext in lcomb'); const bc = a.every((x) => x.bcast);
         // mixed totals and arrays are fine: the server broadcasts totals per block. A constant c0 dirties the padding.
         r = { depth: Math.max(...a.map((x) => x.depth)) + 1, clean: a.every((x) => x.clean) && !s.extra.c0, bcast: bc }; break; }
@@ -202,7 +212,7 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {}, elideRelin =
       if (s.op === 'ohinput') o.index = s.index; return o; }) }; };
   return plan;
 }
-const ARITY = { dotp: -1, lcomb: -2, input: 0, plain: 0, ohinput: 0, add: 2, sub: 2, mul: 2, scale: 1, addc: 1, lut: 1, sum: 1, ohmap: 1, oh2: 2, ohmapoh: 1, ohgen: 2 };
+const ARITY = { dotp: -1, dote: -1, lcomb: -2, input: 0, plain: 0, ohinput: 0, add: 2, sub: 2, mul: 2, scale: 1, addc: 1, lut: 1, sum: 1, ohmap: 1, oh2: 2, ohmapoh: 1, ohgen: 2 };
 /** Rebuild a plan from toJSON() output (untrusted input: validated, then recompiled with the same checks). */
 function fromJSON(j, { maxNodes = 2000 } = {}) {
   if (!j || j.v !== 1 || j.kind !== 'leveled' || !Number.isInteger(j.inputs) || j.inputs < 1 || j.inputs > 64 || !Array.isArray(j.nodes) || j.nodes.length < 1 || j.nodes.length > maxNodes) throw new Error('bad leveled plan');
@@ -229,7 +239,7 @@ function fromJSON(j, { maxNodes = 2000 } = {}) {
         case 'lut': v.push(a(0).lut(nd.lo, nd.lo + nd.vals.length - 1, (x) => nd.vals[x - nd.lo])); break;
         case 'sum': v.push(a(0).sum()); break;
         case 'lcomb': { let acc = null; nd.args.forEach((_, t) => { const p = a(t).mul(nd.ks[t]); acc = acc ? acc.add(p) : p; }); v.push(nd.c0 ? acc.add(nd.c0) : acc); break; }
-        case 'dotp': { const k = nd.args.length / 2; let acc = null; for (let t = 0; t < k; t++) { const p = a(t).mul(a(k + t)); acc = acc ? acc.add(p) : p; }
+        case 'dote': case 'dotp': { const k = nd.args.length / 2; let acc = null; for (let t = 0; t < k; t++) { const p = a(t).mul(a(k + t)); acc = acc ? acc.add(p) : p; }
           if (k === 1) throw new Error('bad dotp'); v.push(acc); break; }
       } }
     if (j.outs === undefined) return v[v.length - 1];
@@ -356,6 +366,8 @@ class LServer {
         return { raw, plain: raw.map((q) => n.lEncodePlain(c, q)), bcast: false }; }
       case 'lcomb': { const bc = a.every((x) => x.bcast); const blk = (v, i) => (v.bcast ? v.blocks[0] : v.blocks[i]);
         return { blocks: yield each(bc ? 1 : nb, (i) => ['lLinComb', c, a.map((x) => blk(x, i)), s.extra.ks, s.extra.c0, true]), bcast: bc }; }
+      case 'dote': { const k = s.args.length / 2; const bc = a.every((x) => x.bcast);
+        return { blocks: yield each(bc ? 1 : nb, (i) => ['lDot', c, a.slice(0, k).map((x) => blk(x, i)), a.slice(k).map((x) => blk(x, i)), this.evk]), bcast: bc }; }
       case 'dotp': { const k = s.args.length / 2; for (let t = 0; t < k; t++) if (a[t].bcast) throw new Error('dot of a total with a plaintext array: not supported');
         return { blocks: yield each(nb, (i) => ['lDotPlain', c, a.slice(0, k).map((e) => e.blocks[i]), a.slice(k).map((p) => p.plain[i])]), bcast: false }; }
       case 'ohmap': return { blocks: yield each(nb, (i) => ['lLinComb', c, a[0].oh.map((p) => p[i]), s.extra.vals, 0, true]), bcast: false };
