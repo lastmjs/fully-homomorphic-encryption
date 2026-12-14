@@ -1,0 +1,23 @@
+# Door 1 is the Verheul isomorphism (pairing inversion) at composite order
+
+*Research log, 2026-12-14.*
+
+## Statement
+Let G = ⟨g⟩ ⊂ E(Z_M) have squarefree order N with hidden factorization (BGN setting), with a pairing e: G × G → G_T ⊂ (Z_M[ζ])^*, |G_T| = N.
+
+**Claim.** An efficient homomorphism ψ: G_T → G that is an isomorphism gives door 1: a self-bilinear map.
+- **Proof:** Ê(x, y) := ψ(e(x, y)). Then Ê(g^a, g^b) = ψ(e(g, g))^{ab} = g^{c·ab} with c := log_g ψ(e(g, g)), a unit mod N.
+- Route B uses e_c(x, y) = g^{c·ab}, and encoding plaintexts as a·c⁻¹ absorbs c (YYHK's definition allows the constant).
+- Conversely, a self-bilinear map on G gives a "pairing" G × G → G with the identity as ψ.
+
+## Literature: Verheul's theorem and pairing inversion
+- **Verheul (EUROCRYPT 2001, JoC 2004):** for supersingular curves, the existence of an efficiently computable isomorphism from G_T back to G would make **CDH easy in both G and G_T**. This was offered as evidence that such isomorphisms don't exist, since CDH in F_{p^k}^* subgroups is believed hard.
+- **Galbraith–Hess–Vercauteren, "Aspects of pairing inversion" (IEEE-IT 2008) and follow-ups:** pairing inversion is believed hard and is studied as a reduction target.
+- **For door 1 that "evidence" is the goal.** We *want* CDH easy, and the open question is whether DL stays hard. In prime order, easy CDH plus Maurer's reduction gives DL ≈ CDH with an auxiliary curve (Boneh–Lipton / Maurer–Wolf), so DL becomes easy. At **composite order with hidden factors**, Maurer's reduction needs a smooth auxiliary group order modulo the unknown p, which is ECM-hard (Prop. 14). So composite order is where a Verheul map could be useful.
+
+## What this buys
+- A precise, well-studied **mathematical** formulation of door 1: invert a pairing efficiently (find ψ) at composite order while keeping DL hard.
+- Known approaches to pairing inversion (exponentiation inversion, Miller inversion) are all believed infeasible in prime order. Composite order adds unknown-factor constraints but no new tools.
+- **New angle:** ψ need only exist *for a specially constructed curve with trapdoor*, and its evaluation algorithm may be published (obfuscated or structured). That gives "trapdoor pairing inversion": the keyholder knows the factors and builds ψ via CRT, and the published ψ must not leak them. **This is equivalent to the door-1 problem (Route B′) and inherits its iO-hardness status (YYHK).**
+
+**Status:** a reformulation, not a solution. It does link door 1 to an established cryptanalytic problem (pairing inversion), so any future pairing-inversion breakthrough feeds directly into noise-free FHE.
