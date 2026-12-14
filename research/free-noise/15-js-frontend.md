@@ -257,3 +257,28 @@ The test: 64×64 small-integer weights times 64 encrypted columns of 16384 rows 
 **Cost per slot-multiply-add:** ~0.35 ns against C's 0.1 ns, and FHE does 4 of them per native one (two ciphertext parts, two limbs). The ~12× is that product. The kernel still runs ~3× above my port-count estimate; without `perf` (blocked by the machine's `perf_event_paranoid`) I left it there.
 
 **So:** for linear algebra with plaintext weights, encrypted data runs within ~12× of vectorized C and faster than plain Node. The ≤10× target is in reach for this class of work. It is not in reach for branchy logic (see the status above).
+
+## Packed small runs: one ciphertext per request
+
+**The problem:** a request with one row costs as much as one with 16384. Premium: 17 MB upload (or 19.7 MB of masks), ~50 ms server. Each of the ~44 input parts (one-hot digit indicators) fills a whole ciphertext to carry one value.
+
+**The fix:** for runs of n ≤ W rows, put all C parts into one ciphertext.
+- Part c goes at rotation positions [cW, cW + n), in the order of one orbit of X → X³ (`slot_orbit`, derived from the t-NTT like `aut_perm`).
+- W = 2^⌊log2(8192 / C)⌋, fixed at key time, so the keys do not depend on n.
+- The server rotates part c to positions [0, n) with the Galois element 3^(cW), one key per part (`galois_keys_for`).
+- Results are read from the same orbit positions; the other slots hold other parts' values and are ignored. Plans with slot sums are refused.
+- Plaintext inputs are placed in orbit order by the server.
+
+**Noise:** a key switch leaves noise near the post-mod-switch floor. Two rotated inputs in one product overflowed at L=2 (measured), so packed contexts take one spare level, like masked ones. The rotation's mod-down by P also drops that level (P·q_last at once).
+
+**Hoisting:** all C−1 rotations of the one ciphertext share the digit decomposition and basis extension (the automorphism permutes NTT slots per modulus, so it commutes with both). Each rotation pays only the key products and the merged mod-down. Rotations are split into one chunk per pool thread.
+
+Premium app, one row:
+
+| | ordinary | packed |
+|---|---|---|
+| upload per request | 16.9 MB | **459 KB** (37×) |
+| server | ~50 ms | ~120 ms (151 before hoisting) |
+| one-time key upload | | 79 MB (43 rotation keys at L7) |
+
+Fewer keys are possible (baby-step/giant-step: ~2√C keys, two rotations per part); not done.

@@ -205,6 +205,9 @@ client.decrypt(out);                                // Int32Array, exact (values
   - `new SegClient(app, { masked: true })`, then `remote.prepare(rows)` ahead of time.
   - `remote.run(cols)` then sends log2(B) bits per one-hot value and log2(t) bits per plain value, the inputs blinded by one-time random masks whose encryptions went up earlier.
   - Premium app, 16384 rows: online upload 16.9 MB → 49 KB; the server pays one extra level and ~3 ms per digit.
+- **Packed small runs** (research/free-noise/15) put a whole request in one ciphertext; the server rotates the inputs apart.
+  - `new SegClient(app, { packed: true })`: runs of at most `packRows()` rows (128 for the premium app) then upload one ciphertext.
+  - Premium app, one row: 459 KB instead of 17 MB per request; server ~120 ms; 79 MB of rotation keys, uploaded once.
 - **Concurrency.** `await server.runAsync(...)` gives the same result as `run`. It runs the heavy operations (products, dots, tables, slot sums, deserialization) on the libuv pool, so independent nodes and blocks overlap. Size the pool with `UV_THREADPOOL_SIZE`, for example the vCPU count. A 24-bit compare takes about 13 µs per element with `run`, 6 µs on 4 threads and 5.4 µs on 12. `FHE_THREADS=n` also splits each operation's limbs across n rayon threads, which mostly helps single large operations. It defaults to 1.
 - **Ordinary JavaScript** (`node-addon/jsfront.js`, `require('fhe-runtime/js')`). `compileJS(fn, { inputs: { age: [0, 99], income: [0, 200] } })` parses the function with acorn and rewrites only its operators. Loops, local functions and plain constants run at compile time.
   - `+ - *` on encrypted values are real products, with the value ranges tracked. A possible wrap mod t is refused unless `{ wrap: true }`.

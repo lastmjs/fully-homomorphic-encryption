@@ -96,7 +96,9 @@ function compileSegmented1(fn, { arity, plainInputs = [], onehot = {}, maxDepth 
 /** Key holder for a segmented program: keys per segment; run() drives the segments, refreshing between them. */
 class SegClient {
   /** masked: inputs can go up as offline masks (prepare) plus a few bits per value online (see LClient.mask). */
-  constructor(prog, { masked = false } = {}) { this.prog = prog; this.masked = !!masked; this.clients = prog.segments.map((s) => new LClient(s.plan, { masked }));
+  /** packed: runs of at most packRows(k) rows go up as one ciphertext per segment (see LClient.encryptPacked). */
+  constructor(prog, { masked = false, packed = false } = {}) { this.prog = prog; this.masked = !!masked; this.packed = !!packed;
+    this.clients = prog.segments.map((s) => new LClient(s.plan, { masked, packed: packed && !s.plan.usesSum }));
     this.pool = prog.segments.map((s) => s.ins.map(() => [])); }
   /** Offline: masks for one later run over `length` rows (every encrypted input of every segment). Returns
    *  [{ segment, offline }] for the server (LServer.storeMask); the secrets stay here and are used up by run. */
@@ -120,14 +122,18 @@ class SegClient {
     for (const [i, v] of leaves) plainVal.set(v, Int32Array.from(inputs[i]));
     let stats = { segments: prog.segments.length, refreshed: 0, ms: 0 };
     for (let k = 0; k < prog.segments.length; k++) { const sg = prog.segments[k], cl = this.clients[k];
-      const enc = await Promise.all(sg.ins.map((v, j) => {
+      // each input's plaintext and kind; then one packed bundle (small runs) or one upload per input
+      const vals = sg.ins.map((v) => {
         if (v.op === 'digits') { const src = plainVal.get(v.args[0]); if (!src) throw new Error('internal: missing value'); const { B, off, k: dk, lo: dl, hi: dh } = v.extra;
           stats.refreshed++; const p = B ** dk, dg = new Int32Array(src.length); for (let i = 0; i < src.length; i++) dg[i] = Math.floor((src[i] - off) / p) % B;
-          return this.#enc(k, j, dg, { onehot: [dl, dh] }); }
+          return [dg, { onehot: [dl, dh] }]; }
         const x = plainVal.get(v); if (!x) throw new Error('internal: missing value');
-        if (v.op === 'plain') return x; if (v.op === 'input') return this.#enc(k, j, x, {});
-        if (v.onehot) { if (v.op !== 'ohinput') stats.refreshed++; return this.#enc(k, j, x, { onehot: [v.extra.lo, v.extra.hi] }); }
-        stats.refreshed++; return this.#enc(k, j, x, {}); }));
+        if (v.op === 'plain') return [x, null]; if (v.op === 'input') return [x, {}];
+        if (v.onehot) { if (v.op !== 'ohinput') stats.refreshed++; return [x, { onehot: [v.extra.lo, v.extra.hi] }]; }
+        stats.refreshed++; return [x, {}]; });
+      const len = vals.length ? vals[0][0].length : 0;
+      const enc = cl.packed && len <= cl.packRows() ? await cl.encryptPacked(...vals.map(([x]) => x))
+        : await Promise.all(vals.map(([x, o], j) => (o === null ? x : this.#enc(k, j, x, o))));
       const t0 = Date.now(); let res = await server(k, enc); stats.ms += Date.now() - t0;
       if (!sg.plan.multi) res = [res];
       const dec = cl.decrypt(res); sg.outs.forEach((s, i) => plainVal.set(s, dec[i]));

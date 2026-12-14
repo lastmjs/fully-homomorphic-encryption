@@ -601,6 +601,41 @@ impl LCtx {
         assert!(x.parts.len() == 2);
         let a = self.aut(x, g); let [p0, p1] = self.key_switch(&a[1], k, Some(&a[0]), None, false); LCt { parts: vec![p0, p1], fac: x.fac }
     }
+    /// Many rotations of one ciphertext with the key-switching decomposition done once (hoisting): the automorphism
+    /// permutes NTT slots modulus by modulus, so it commutes with the digit split and the basis extension, and only
+    /// the key products and the mod-down are paid per rotation. With `switch`, the mod-down also drops the last limb
+    /// (P q_last in one step): the outputs are at level - 1 with the factor times q_last^-1.
+    pub fn rotate_hoisted(&self, x: &LCt, rots: &[(usize, &Evk)], switch: bool) -> Vec<LCt> {
+        assert!(x.parts.len() == 2 && (!switch || x.level() >= 2));
+        let d = &x.parts[1]; let (l, lv, al) = (d.len(), self.levels(), self.pp.len());
+        let idx: Vec<usize> = (0..l).chain(lv..lv + al).collect();
+        // dn[g][slot]: digit g of d in NTT form at modulus idx[slot]
+        let dn: Vec<Vec<Vec<u32>>> = (0..l.div_ceil(al)).map(|g| {
+            let grp: Vec<usize> = (g * al..((g + 1) * al).min(l)).collect();
+            let ys: Vec<Vec<u32>> = pmap(grp.len(), |gi| { let i = grp[gi]; let q = self.qs[i];
+                let qh = grp.iter().filter(|&&i2| i2 != i).fold(1u32, |a, &i2| mm(a, self.qs[i2] % q, q));
+                let w = mm(inv(N as u64, q as u64) as u32, inv(qh as u64, q as u64) as u32, q);
+                let mut v = d[i].clone(); self.plans[i].inv(&mut v); scale_vec(&mut v, w, q); v });
+            pmap(idx.len(), |slot| { let j = idx[slot]; if grp.contains(&j) { return d[j].clone() }
+                let m = self.ms[j]; let p = self.modulus(j); let mut a64 = vec![0u64; N];
+                for (t, &i) in grp.iter().enumerate() { let qh = grp.iter().filter(|&&i2| i2 != i).fold(1u32, |a, &i2| mm(a, self.qs[i2] % p, p));
+                    let cr = mm(qh, ((1u64 << 32) % p as u64) as u32, p) as u64; mac_c(&mut a64, &ys[t], cr, m) }
+                let mut r = reduce_u64(&a64, m); self.plans[j].fwd(&mut r); r }) }).collect();
+        let fac = if switch { mm(x.fac, tinv(self.qs[l - 1] as u64, self.t), self.t) } else { x.fac };
+        rots.iter().map(|&(g, k)| {
+            let perms: Vec<std::sync::Arc<Vec<u32>>> = idx.iter().map(|&j| self.aut_perm(g, j)).collect();
+            let acc: Vec<(Vec<u64>, Vec<u64>)> = pmap(idx.len(), |slot| { let j = idx[slot]; let m = self.ms[j]; let pm = &perms[slot];
+                let (mut a0, mut a1) = (vec![0u64; N], vec![0u64; N]);
+                for (g2, dg) in dn.iter().enumerate() { let v: Vec<u32> = pm.iter().map(|&z| dg[slot][z as usize]).collect(); mac2(&mut a0, &mut a1, &v, &k.b[g2][j], &k.a[g2][j], m) }
+                (a0, a1) });
+            let (acc0, acc1): (Vec<Vec<u64>>, Vec<Vec<u64>>) = acc.into_iter().unzip();
+            let red = |acc: Vec<Vec<u64>>| -> Vec<Vec<u32>> { pmap(acc.len(), |slot| reduce_u64(&acc[slot], self.ms[idx[slot]])) };
+            let a0: Vec<Vec<u32>> = (0..l).map(|j| { let pm = self.aut_perm(g, j); pm.iter().map(|&z| x.parts[0][j][z as usize]).collect() }).collect();
+            let md = |acc, add| if switch { self.mod_down_pq(&red(acc), l, add) } else { self.mod_down_p(&red(acc), l, add) };
+            let (o0, o1) = pjoin(|| md(acc0, Some(&a0[..])), || md(acc1, None));
+            LCt { parts: vec![o0, o1], fac }
+        }).collect()
+    }
     /// Every slot := the sum of all slots (log2(N) key switches; independent of the slot order because the
     /// Galois group acts transitively on the slots). No level is used.
     pub fn sum_slots(&self, x: &LCt, gk: &GKeys) -> LCt {
@@ -1006,12 +1041,33 @@ impl GKeys {
     pub fn to_bytes(&self) -> Vec<u8> { let mut o = b"BGG1".to_vec(); o.extend_from_slice(&(self.keys.len() as u32).to_le_bytes());
         for (g, k) in &self.keys { let b = k.to_bytes(); o.extend_from_slice(&(*g as u32).to_le_bytes()); o.extend_from_slice(&(b.len() as u64).to_le_bytes()); o.extend_from_slice(&b) } o }
     pub fn from_bytes(b: &[u8], ctx: &LCtx) -> Option<GKeys> {
-        if b.get(0..4)? != b"BGG1" { return None } let n = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?) as usize; if n > 64 { return None }
+        if b.get(0..4)? != b"BGG1" { return None } let n = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?) as usize; if n == 0 || n > 256 { return None }
         let mut pos = 8; let mut keys = vec![];
         for _ in 0..n { let g = u32::from_le_bytes(b.get(pos..pos + 4)?.try_into().ok()?) as usize; let len = u64::from_le_bytes(b.get(pos + 4..pos + 12)?.try_into().ok()?) as usize; pos += 12;
             if g % 2 == 0 || g >= 2 * N { return None } let k = Evk::from_bytes(b.get(pos..pos.checked_add(len)?)?, ctx)?; pos += len; keys.push((g, k)) }
-        if pos != b.len() || keys.iter().map(|k| k.0).collect::<Vec<_>>() != LCtx::sum_elements() { return None } Some(GKeys { keys })
+        let mut gs: Vec<usize> = keys.iter().map(|k| k.0).collect(); gs.sort(); gs.dedup();
+        if pos != b.len() || gs.len() != keys.len() { return None } Some(GKeys { keys })
     }
+    /// The key for Galois element g, if present.
+    pub fn get(&self, g: usize) -> Option<&Evk> { self.keys.iter().find(|k| k.0 == g).map(|k| &k.1) }
+    /// Whether this is exactly the set sum_slots needs, in its order.
+    pub fn is_sum_set(&self) -> bool { self.keys.iter().map(|k| k.0).collect::<Vec<_>>() == LCtx::sum_elements() }
+}
+impl LCtx {
+    /// Slots in rotation order: o[m] for m < N/2 is one orbit of the automorphism X -> X^3 on the plaintext slots,
+    /// with X -> X^(3^k) moving the value at o[m + k] to o[m] (indices mod N/2). The other N/2 slots form the second
+    /// orbit. Public (depends on N and t only).
+    pub fn slot_orbit(&self) -> Vec<u32> {
+        let tn = |v: &[i64]| -> Vec<u32> { let mut p: Vec<u32> = v.iter().map(|&x| x.rem_euclid(self.t as i64) as u32).collect(); self.tplan.fwd(&mut p); p };
+        let mut a = vec![0i64; N]; a[1] = 1; let fa = tn(&a); let fb = tn(&aut_coeffs(&a, 3));
+        let pos: std::collections::HashMap<u32, u32> = fa.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+        let pm: Vec<u32> = fb.iter().map(|v| pos[v]).collect(); // after X -> X^3, slot i holds the old slot pm[i]
+        let mut o = Vec::with_capacity(N / 2); let mut i = 0u32; for _ in 0..N / 2 { o.push(i); i = pm[i as usize] } o
+    }
+    /// Galois element for a left rotation by k positions in slot_orbit order: 3^k mod 2N.
+    pub fn rot_element(k: usize) -> usize { let mut g = 1usize; for _ in 0..k % (N / 2) { g = g * 3 % (2 * N) } g }
+    /// Galois keys for the given elements (odd, < 2N, distinct, at most 256).
+    pub fn galois_keys_for(&mut self, gs: &[usize]) -> GKeys { GKeys { keys: gs.iter().map(|&g| (g, self.galois_key(g))).collect() } }
 }
 impl LCtx {
     /// Server-side context: moduli and NTT plans only, no secret (encrypt/decrypt must not be called).
@@ -1165,8 +1221,27 @@ unsafe fn dot_small_tile_avx2(acc: &mut [u64; 64], ys: &[&[u32]], row: &[(usize,
 #[no_mangle] pub unsafe extern "C" fn lbgv_load_galois(c: *const LCtx, p: *const u8, n: usize) -> *mut GKeys { if c.is_null() { return std::ptr::null_mut() } let b = lsl(p, n); lguard(std::ptr::null_mut(), || GKeys::from_bytes(b, &*c).map_or(std::ptr::null_mut(), |g| Box::into_raw(Box::new(g)))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_free_galois(g: *mut GKeys) { if !g.is_null() { drop(Box::from_raw(g)) } }
 /// Every slot := the total of all slots (no level used).
+/// Rotation order of the slots (see slot_orbit): writes N/2 indices.
+#[no_mangle] pub unsafe extern "C" fn lbgv_slot_orbit(c: *const LCtx, out: *mut u32) -> bool { if c.is_null() || out.is_null() { return false }
+    lguard(false, || { for (i, v) in (*c).slot_orbit().into_iter().enumerate() { *out.add(i) = v } true }) }
+/// Galois keys for n given elements (BGG1 bytes).
+#[no_mangle] pub unsafe extern "C" fn lbgv_galois_keys_for(c: *mut LCtx, gs: *const u32, n: usize, len: *mut usize) -> *mut u8 {
+    if c.is_null() || gs.is_null() || len.is_null() || n == 0 || n > 256 || (*c).keyless { return std::ptr::null_mut() }
+    let mut v: Vec<usize> = lsl(gs, n).iter().map(|&g| g as usize).collect(); if v.iter().any(|&g| g % 2 == 0 || g >= 2 * N || g == 1) { return std::ptr::null_mut() }
+    v.sort(); v.dedup(); if v.len() != n { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || out_bytes((*c).galois_keys_for(&v).to_bytes(), len)) }
+/// n rotations of x sharing one decomposition (see rotate_hoisted); `switch` also drops one level. False if a key is missing.
+#[no_mangle] pub unsafe extern "C" fn lbgv_rotate_hoisted(c: *const LCtx, x: *const LCt, gk: *const GKeys, gs: *const u32, n: usize, switch: bool, out: *mut *mut LCt) -> bool {
+    if c.is_null() || x.is_null() || gk.is_null() || gs.is_null() || out.is_null() || n == 0 || n > 256 || (*x).parts.len() != 2 || (switch && (*x).level() < 2) { return false }
+    let mut rots = vec![]; for &g in lsl(gs, n) { match (*gk).get(g as usize) { Some(k) if k.b.len() == (*c).digits() => rots.push((g as usize, k)), _ => return false } }
+    lguard(false, || { for (j, y) in (*c).rotate_hoisted(&*x, &rots, switch).into_iter().enumerate() { *out.add(j) = Box::into_raw(Box::new(y)) } true }) }
+/// x(X) -> x(X^g) with the key for g from gk (null if absent).
+#[no_mangle] pub unsafe extern "C" fn lbgv_rotate(c: *const LCtx, x: *const LCt, gk: *const GKeys, g: u32) -> *mut LCt {
+    if c.is_null() || x.is_null() || gk.is_null() || (*x).parts.len() != 2 { return std::ptr::null_mut() }
+    let k = match (*gk).get(g as usize) { Some(k) => k, None => return std::ptr::null_mut() }; if k.b.len() != (*c).digits() { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).rotate(&*x, g as usize, k)))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_sum_slots(c: *const LCtx, x: *const LCt, g: *const GKeys) -> *mut LCt {
-    if c.is_null() || x.is_null() || g.is_null() || (*x).parts.len() != 2 || (*g).keys.iter().any(|k| k.1.b.len() != (*c).digits()) { return std::ptr::null_mut() }
+    if c.is_null() || x.is_null() || g.is_null() || (*x).parts.len() != 2 || !(*g).is_sum_set() || (*g).keys.iter().any(|k| k.1.b.len() != (*c).digits()) { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).sum_slots(&*x, &*g)))) }
 /// sum_i c_i x^i (coefficients mod t); null if the depth does not fit the remaining levels.
 #[no_mangle] pub unsafe extern "C" fn lbgv_poly(c: *const LCtx, x: *const LCt, cs: *const i32, n: usize, e: *const Evk) -> *mut LCt {
@@ -1399,5 +1474,35 @@ mod lin_prof {
         let t = std::time::Instant::now(); for _ in 0..3 { std::hint::black_box(c.mat_small(&xr, &w, 64)); } let e = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
         eprintln!("mat_small 64x64 L2: {e:.2} ms ({:.3} ns per slot-mac)", e * 1e6 / (64.0 * 64.0 * 4.0 * N as f64));
         eprintln!("64-term L2: lin_comb_sw {a:.3} ms, lin_raw {b:.3} ms, bare 64 mac_small over one limb-part {d:.3} ms (x4 = {:.3})", d * 4.0);
+    }
+}
+#[cfg(test)]
+mod packed {
+    use super::*;
+    #[test] fn pack_and_rotate() {
+        let mut c = LCtx::new(3); let o = c.slot_orbit(); assert_eq!(o.len(), N / 2);
+        let mut seen = vec![false; N]; for &i in &o { assert!(!seen[i as usize]); seen[i as usize] = true }
+        let (cols, n, w) = (5usize, 7usize, 16usize); let t = c.t as i64;
+        let mut m = vec![0i64; N]; for j in 0..cols { for r in 0..n { m[o[j * w + r] as usize] = (j * 100 + r) as i64 } }
+        let x = c.encrypt(&m); let gs: Vec<usize> = (1..cols).map(|j| LCtx::rot_element(j * w)).collect(); let gk = c.galois_keys_for(&gs);
+        for j in 0..cols { let y = if j == 0 { x.clone_ct() } else { c.rotate(&x, gs[j - 1], gk.get(gs[j - 1]).unwrap()) }; let d = c.decrypt(&y);
+            for r in 0..n { assert_eq!(d[o[r] as usize].rem_euclid(t), (j * 100 + r) as i64, "column {j} row {r}") } }
+        let ser = GKeys::from_bytes(&gk.to_bytes(), &c).unwrap(); assert!(!ser.is_sum_set() && ser.get(gs[0]).is_some());
+    }
+}
+#[cfg(test)]
+mod hoist {
+    use super::*;
+    #[test] fn hoisted_matches_rotate() {
+        let mut c = LCtx::new(4); let o = c.slot_orbit(); let t = c.t as i64;
+        let mut m = vec![0i64; N]; for j in 0..6 { for r in 0..9 { m[o[j * 32 + r] as usize] = (j * 1000 + r * 7) as i64 - 3000 } }
+        let x = c.encrypt(&m); let gs: Vec<usize> = (1..6).map(|j| LCtx::rot_element(j * 32)).collect(); let gk = c.galois_keys_for(&gs);
+        let rots: Vec<(usize, &Evk)> = gs.iter().map(|&g| (g, gk.get(g).unwrap())).collect();
+        for sw in [false, true] { let hs = c.rotate_hoisted(&x, &rots, sw);
+            for (j, h) in hs.iter().enumerate() { assert_eq!(h.level(), if sw { 3 } else { 4 }); let d = c.decrypt(h);
+                for r in 0..9 { let want = ((j + 1) * 1000 + r * 7) as i64 - 3000; assert_eq!((d[o[r] as usize] - want).rem_euclid(t), 0, "sw {sw} col {} row {r}", j + 1) } } }
+        // a product of two switched rotations at the remaining levels stays exact
+        let ev = c.evk(); let hs = c.rotate_hoisted(&x, &rots, true); let p = c.mul(&hs[0], &hs[1], &ev); let d = c.decrypt(&p);
+        for r in 0..9 { let a = 1000 + r as i64 * 7 - 3000; let b = 2000 + r as i64 * 7 - 3000; assert_eq!((d[o[r] as usize] - a * b).rem_euclid(t), 0) }
     }
 }
