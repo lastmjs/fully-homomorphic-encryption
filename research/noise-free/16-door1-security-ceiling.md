@@ -25,3 +25,10 @@ So door-1 security is at most **ECM-hard**. With N having ≥ 1536-bit prime fac
 - **(a) Class groups of real quadratic or higher-degree orders.** The infrastructure (distance function) of real quadratic orders is an algorithmic structure: "Shanks' infrastructure" has a group-like law with a real-valued distance. Is there any natural *bilinear* datum computable from reduced ideals?
 - **(b) Groups from rewriting with hidden finite quotient structure** (presentation-based, as in Nuida and GRAFHEN). These are algorithmic by nature, but satisfy 1–6 only if subgroup membership is hard (see the critique in notes 01, 04 and the GRAFHEN literature).
 - **(c) Hecke-algebra actions on spaces of modular forms mod N.** Hecke operators commute and act on a finite module. They are algorithmic (via Brandt matrices or modular symbols), but given explicitly as matrices they are linear, which would put them in B1/B2 territory.
+
+## Checked (2026-12-14)
+- **(a) Real quadratic infrastructure: dead for door 1.** The infrastructure of a real quadratic order is a "circle" ℝ/Rℤ, with R the regulator (hard to compute), carrying reduced principal ideals with distances. Giant steps (compose, then reduce) add distances, so it is group-like. But ℝ/Rℤ is a circle group with **no ring structure**: products of distances aren't defined modulo R. Adding the infrastructure to a hidden-order group still gives only +.
+- **(c) Hecke actions: dead.** Explicit Hecke matrices are linear (B1/B2). Implicit actions through isogeny walks lead back to class-group-type structure (+ only).
+
+## Packing under door 1 (link to free-noise note 01, P-pack)
+Packing several plaintext slots into one door-1 ciphertext means CRT over several hidden prime factors rᵢ of the group order. ECM finds each rᵢ in time L_{rᵢ}[1/2], so **every slot prime must be about 1000 bits or more**, and the rate stays low. Door 1 can't be the packed, near-native object. P-pack needs something different.
