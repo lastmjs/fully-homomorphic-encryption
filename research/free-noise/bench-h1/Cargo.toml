@@ -1,0 +1,12 @@
+[package]
+name = "bench-h1"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Uses tfhe-ntt from the local tfhe-rs clone (external/, not committed); see ../../../baseline/Cargo.toml.
+[dependencies]
+tfhe-ntt = { path = "../../../external/tfhe-rs/tfhe-ntt" }
+
+[profile.release]
+codegen-units = 1
