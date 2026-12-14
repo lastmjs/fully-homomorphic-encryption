@@ -222,3 +222,20 @@ The server time grows because the client's encryption work moved into the shift.
 - Precomputing the keystream offline helps, but then it is no better than masks, which are simpler and need no new cipher assumption.
 
 API: `new SegClient(app, { masked: true })`, `remote.prepare(rows)` (offline), then `remote.run(cols)` as before. Server route: `POST /leveled/mask/<key id>`.
+
+## Status against the ≤10× goal (2026-12-14)
+
+Premium app, 16384 rows, one 4-thread machine:
+
+| | time | vs native |
+|---|---|---|
+| native JS | 0.063 ms | 1× |
+| FHE server | ~42 ms | **~660×** |
+
+The FHE server runs at L6 with 9 relinearized products and 29 linear combinations. Its critical path is the chain of products that ANDs digit comparisons together.
+
+A floor for this design: every ciphertext operation reads and writes 2·L·N words. At L≈6 that is ~12 words, ≥ 3 ns per slot per operation, before any key switching. A branchy function compiles to tens of such operations, so ~100+ ns per row against ~4 ns native: about 30× even if every key switch were free.
+
+For branchy scalar logic, the 10× target is therefore out of reach with packed RLWE at these parameters; the remaining factor (660 → ~30) is key switching and the product chain.
+
+Where 10× is plausible: arithmetic-dense work in which one ciphertext operation stands for many native operations, e.g. a plaintext-matrix by encrypted-vector product (one `dot_plain` per output, no key switch). Measuring that against native is the next honest check.
