@@ -14,6 +14,11 @@
 //   x.sum()            every element := the total of x (server-side; the result can be used further)
 //   select(c, a, b)    c ? a : b for c in {0, 1}
 // Plaintext (server-known) inputs: compileLeveled(fn, { plainInputs: [i] }); x.mul(p) with p plaintext.
+// One-hot inputs (cheap logic, free-noise note 14): compileLeveled(fn, { onehot: { i: [lo, hi] } }) and
+// client.encrypt(values, { onehot: [lo, hi] }) uploads one indicator array per domain value. Then
+//   x.map(f)            any unary function, NO ciphertext product (a scalar combination)
+//   table(x, y, f)      any binary function f(x, y) of two one-hot inputs, ONE product (lazy relin)
+// and arithmetic on a one-hot input uses its value (x.map(v => v)).
 //
 // Depth model (levels consumed; the plan picks L = depth + 1, at most 13):
 //   ciphertext product +1 (relinearize, switch); plaintext product +1; scale by |k| > 1 +1 (switch);
@@ -32,14 +37,18 @@ const lutDepth = (pts) => { let mx = 0; for (let d = 0; d < pts; d++) mx = Math.
 
 class LSym {
   constructor(op, args, extra) { this.op = op; this.args = args; this.extra = extra; }
-  #v(o) { if (o instanceof LSym) return o; if (Number.isSafeInteger(o)) return o; throw new TypeError('expected an encrypted value or a safe integer'); }
-  add(o) { o = this.#v(o); return typeof o === 'number' ? new LSym('addc', [this], o) : new LSym('add', [this, o]); }
-  sub(o) { o = this.#v(o); return typeof o === 'number' ? new LSym('addc', [this], -o) : new LSym('sub', [this, o]); }
-  mul(o) { o = this.#v(o); return typeof o === 'number' ? new LSym('scale', [this], o) : new LSym('mul', [this, o]); }
-  neg() { return new LSym('scale', [this], -1); }
-  square() { return this.mul(this); }
-  sum() { return new LSym('sum', [this]); }
-  lut(lo, hi, f) {
+  #v(o) { if (o instanceof LSym) return o.#val(); if (Number.isSafeInteger(o)) return o; throw new TypeError('expected an encrypted value or a safe integer'); }
+  #val() { if (this.op !== 'ohinput') return this; if (!this.asValue) this.asValue = this.map((v) => v); return this.asValue; }
+  add(o) { const t = this.#val(); o = this.#v(o); return typeof o === 'number' ? new LSym('addc', [t], o) : new LSym('add', [t, o]); }
+  sub(o) { const t = this.#val(); o = this.#v(o); return typeof o === 'number' ? new LSym('addc', [t], -o) : new LSym('sub', [t, o]); }
+  mul(o) { const t = this.#val(); o = this.#v(o); return typeof o === 'number' ? new LSym('scale', [t], o) : new LSym('mul', [t, o]); }
+  neg() { return new LSym('scale', [this.#val()], -1); }
+  square() { const t = this.#val(); return t.mul(t); }
+  sum() { return new LSym('sum', [this.#val()]); }
+  /** Unary function of a one-hot input: a scalar combination of its indicators (no ciphertext product). */
+  map(f) { if (this.op !== 'ohinput') throw new Error('map(f) needs a one-hot input (use lut for other values)');
+    return new LSym('ohmap', [this], { vals: tableVals(this.extra.hi - this.extra.lo + 1, (i) => f(this.extra.lo + i)) }); }
+  lut(lo, hi, f) { if (this.op === 'ohinput') return this.map(f);
     if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || hi < lo || hi - lo > 1024) throw new Error('lut domain: integers lo <= hi, at most 1025 points');
     const vals = new Int32Array(hi - lo + 1);
     for (let i = 0; i < vals.length; i++) { const r = f(lo + i); const v = typeof r === 'boolean' ? +r : r; if (!Number.isSafeInteger(v)) throw new TypeError('lut: f must return integers or booleans'); vals[i] = ((v % T) + T) % T > T / 2 ? ((v % T) + T) % T - T : ((v % T) + T) % T; }
@@ -47,12 +56,28 @@ class LSym {
   }
 }
 const select = (c, a, b) => c.mul(a.sub(b)).add(b);
+const centered = (v) => { const r = ((v % T) + T) % T; return r > T / 2 ? r - T : r; };
+function tableVals(len, f) { const vals = new Int32Array(len);
+  for (let i = 0; i < len; i++) { const r = f(i); const v = typeof r === 'boolean' ? +r : r; if (!Number.isSafeInteger(v)) throw new TypeError('table entries must be integers or booleans'); vals[i] = centered(v); } return vals; }
+/** Any binary function of two one-hot inputs: f(x, y) = sum_i [x = i] * (sum_j f(i, j) [y = j]); one ciphertext product. */
+function table(x, y, f) {
+  if (!(x instanceof LSym) || !(y instanceof LSym) || x.op !== 'ohinput' || y.op !== 'ohinput') throw new Error('table(x, y, f) needs two one-hot inputs');
+  const ka = x.extra.hi - x.extra.lo + 1, kb = y.extra.hi - y.extra.lo + 1;
+  return new LSym('oh2', [x, y], { ka, kb, vals: tableVals(ka * kb, (t) => f(x.extra.lo + Math.floor(t / kb), y.extra.lo + (t % kb))) });
+}
+const growth = (vals) => vals.reduce((a, v) => a + Math.abs(v), 0);
+const MAP_SWITCH = 16, ROW_NOSWITCH = 1 << 10; // noise growth (sum |k|) thresholds: see lin_comb_sw and note 14
 
-function compileLeveled(fn, { arity, plainInputs = [] } = {}) {
+function compileLeveled(fn, { arity, plainInputs = [], onehot = {} } = {}) {
   const plainSet = new Set(plainInputs);
-  const inputs = Array.from({ length: arity ?? fn.length }, (_, i) => Object.assign(new LSym(plainSet.has(i) ? 'plain' : 'input', []), { index: i }));
+  const oh = new Map(Object.entries(onehot).map(([k, d]) => { const i = Number(k);
+    if (!Number.isInteger(i) || plainSet.has(i) || !Array.isArray(d) || d.length !== 2 || !d.every(Number.isSafeInteger) || d[1] < d[0] || d[1] - d[0] > 255) throw new Error('onehot: { index: [lo, hi] } with at most 256 values');
+    return [i, { lo: d[0], hi: d[1] }]; }));
+  const inputs = Array.from({ length: arity ?? fn.length }, (_, i) => Object.assign(oh.has(i) ? new LSym('ohinput', [], oh.get(i)) : new LSym(plainSet.has(i) ? 'plain' : 'input', []), { index: i }));
+  for (const i of oh.keys()) if (i >= inputs.length) throw new Error('onehot index out of range');
   const out = fn(...inputs);
   if (!(out instanceof LSym) || out.op === 'plain') throw new TypeError('function must return an encrypted value');
+  if (out.op === 'ohinput') throw new Error('returning a one-hot input as is: use x.map(v => v)');
   // topological order (iterative)
   const order = [], seen = new Set(), stack = [[out, 0]];
   while (stack.length) { const top = stack[stack.length - 1], [s, i] = top;
@@ -63,6 +88,10 @@ function compileLeveled(fn, { arity, plainInputs = [] } = {}) {
     const a = s.args.map((x) => info.get(x)); let r;
     switch (s.op) {
       case 'input': r = { depth: 0, clean: true, bcast: false }; break;
+      case 'ohinput': r = { depth: 0, clean: true, bcast: false, onehot: true }; break;
+      case 'ohmap': r = { depth: growth(s.extra.vals) > MAP_SWITCH ? 1 : 0, clean: true, bcast: false }; break;
+      case 'oh2': { let mx = 0; for (let i = 0; i < s.extra.ka; i++) mx = Math.max(mx, growth(s.extra.vals.subarray(i * s.extra.kb, (i + 1) * s.extra.kb)));
+        s.extra.rowSwitch = mx > ROW_NOSWITCH; r = { depth: s.extra.rowSwitch ? 2 : 1, clean: true, bcast: false }; break; }
       case 'plain': r = { depth: 0, clean: true, bcast: false, plain: true }; break;
       case 'add': case 'sub': { if (a[0].plain && a[1].plain) throw new Error('both operands are plaintext: compute that in ordinary JS');
         r = { depth: Math.max(a[0].depth, a[1].depth), clean: a[0].clean && a[1].clean, bcast: a[0].bcast && a[1].bcast }; break; }
@@ -82,36 +111,44 @@ function compileLeveled(fn, { arity, plainInputs = [] } = {}) {
   const depth = Math.max(...order.map((s) => info.get(s).depth));
   const levels = Math.max(2, depth + 1);
   if (levels > MAX_LEVELS) throw new Error(`program needs ${depth} levels of depth; at most ${MAX_LEVELS - 1} fit (N = 2^14, 128-bit security). Split it, or refresh through the key holder.`);
-  const plan = { levels, depth, usesSum, order, info, out, arity: inputs.length, plainInputs: [...plainSet] };
+  for (const s of order) if (s.op !== 'ohinput' && s.op !== 'ohmap' && s.op !== 'oh2' && s.args.some((a) => a.op === 'ohinput')) throw new Error('internal: one-hot input used directly');
+  const plan = { levels, depth, usesSum, order, info, out, arity: inputs.length, plainInputs: [...plainSet], onehot: Object.fromEntries([...oh].map(([i, d]) => [i, [d.lo, d.hi]])) };
   plan.toJSON = () => { const id = new Map(order.map((s, i) => [s, i]));
-    return { v: 1, kind: 'leveled', inputs: inputs.length, plainInputs: [...plainSet], nodes: order.map((s) => {
+    return { v: 1, kind: 'leveled', inputs: inputs.length, plainInputs: [...plainSet], onehot: plan.onehot, nodes: order.map((s) => {
       const o = { op: s.op, args: s.args.map((a) => id.get(a)) };
       if (s.op === 'input' || s.op === 'plain') o.index = s.index; if (s.op === 'scale' || s.op === 'addc') o.k = s.extra;
-      if (s.op === 'lut') { o.lo = s.extra.lo; o.vals = Array.from(s.extra.vals); } return o; }) }; };
+      if (s.op === 'lut') { o.lo = s.extra.lo; o.vals = Array.from(s.extra.vals); }
+      if (s.op === 'ohmap') o.vals = Array.from(s.extra.vals); if (s.op === 'oh2') { o.vals = Array.from(s.extra.vals); }
+      if (s.op === 'ohinput') o.index = s.index; return o; }) }; };
   return plan;
 }
-const ARITY = { input: 0, plain: 0, add: 2, sub: 2, mul: 2, scale: 1, addc: 1, lut: 1, sum: 1 };
+const ARITY = { input: 0, plain: 0, ohinput: 0, add: 2, sub: 2, mul: 2, scale: 1, addc: 1, lut: 1, sum: 1, ohmap: 1, oh2: 2 };
 /** Rebuild a plan from toJSON() output (untrusted input: validated, then recompiled with the same checks). */
 function fromJSON(j, { maxNodes = 2000 } = {}) {
   if (!j || j.v !== 1 || j.kind !== 'leveled' || !Number.isInteger(j.inputs) || j.inputs < 1 || j.inputs > 64 || !Array.isArray(j.nodes) || j.nodes.length < 1 || j.nodes.length > maxNodes) throw new Error('bad leveled plan');
   const plainInputs = j.plainInputs ?? []; if (!Array.isArray(plainInputs) || !plainInputs.every((i) => Number.isInteger(i) && i >= 0 && i < j.inputs)) throw new Error('bad plainInputs');
+  const onehot = j.onehot ?? {}; if (typeof onehot !== 'object' || onehot === null || Array.isArray(onehot)) throw new Error('bad onehot');
   j.nodes.forEach((nd, i) => {
     if (!nd || typeof nd !== 'object' || typeof nd.op !== 'string' || !Object.hasOwn(ARITY, nd.op) || !Array.isArray(nd.args) || nd.args.length !== ARITY[nd.op] || !nd.args.every((a) => Number.isInteger(a) && a >= 0 && a < i)) throw new Error(`bad node ${i}`);
-    if ((nd.op === 'input' || nd.op === 'plain') && (!Number.isInteger(nd.index) || nd.index < 0 || nd.index >= j.inputs || (nd.op === 'plain') !== plainInputs.includes(nd.index))) throw new Error(`bad input node ${i}`);
+    if ((nd.op === 'input' || nd.op === 'plain' || nd.op === 'ohinput') && (!Number.isInteger(nd.index) || nd.index < 0 || nd.index >= j.inputs || (nd.op === 'plain') !== plainInputs.includes(nd.index) || (nd.op === 'ohinput') !== Object.hasOwn(onehot, String(nd.index)))) throw new Error(`bad input node ${i}`);
+    if ((nd.op === 'ohmap' || nd.op === 'oh2') && (!Array.isArray(nd.vals) || !nd.vals.every((v) => Number.isInteger(v) && Math.abs(v) <= 32768))) throw new Error(`bad table at ${i}`);
     if ((nd.op === 'scale' || nd.op === 'addc') && !Number.isSafeInteger(nd.k)) throw new Error(`bad constant at ${i}`);
     if (nd.op === 'lut' && (!Number.isSafeInteger(nd.lo) || !Array.isArray(nd.vals) || nd.vals.length < 1 || nd.vals.length > 1025 || !nd.vals.every((v) => Number.isInteger(v) && Math.abs(v) <= 32768))) throw new Error(`bad table at ${i}`);
   });
   const fn = (...ins) => { const v = [];
     for (const nd of j.nodes) { const a = (k) => v[nd.args[k]];
       switch (nd.op) {
-        case 'input': case 'plain': v.push(ins[nd.index]); break;
+        case 'input': case 'plain': case 'ohinput': v.push(ins[nd.index]); break;
+        case 'ohmap': { const x = a(0); if (nd.vals.length !== x.extra.hi - x.extra.lo + 1) throw new Error('bad table size'); v.push(x.map((u) => nd.vals[u - x.extra.lo])); break; }
+        case 'oh2': { const x = a(0), y = a(1), kb = y.extra.hi - y.extra.lo + 1; if (nd.vals.length !== (x.extra.hi - x.extra.lo + 1) * kb) throw new Error('bad table size');
+          v.push(table(x, y, (p, q) => nd.vals[(p - x.extra.lo) * kb + (q - y.extra.lo)])); break; }
         case 'add': v.push(a(0).add(a(1))); break; case 'sub': v.push(a(0).sub(a(1))); break; case 'mul': v.push(a(0).mul(a(1))); break;
         case 'scale': v.push(a(0).mul(nd.k)); break; case 'addc': v.push(a(0).add(nd.k)); break;
         case 'lut': v.push(a(0).lut(nd.lo, nd.lo + nd.vals.length - 1, (x) => nd.vals[x - nd.lo])); break;
         case 'sum': v.push(a(0).sum()); break;
       } }
     return v[v.length - 1]; };
-  return compileLeveled(fn, { arity: j.inputs, plainInputs });
+  return compileLeveled(fn, { arity: j.inputs, plainInputs, onehot });
 }
 // Wire formats (little endian). Keys: [u32 jsonLen][plan JSON][u32 evkLen][evk][u32 galLen][galois]
 // Run request: [u32 count] then per input: [u8 kind 0 = encrypted, 1 = plaintext Int32][u32 length]
@@ -127,12 +164,17 @@ function decodeKeys(buf, opts) { const r = reader(buf); const jl = r.u32(); if (
   const plan = fromJSON(JSON.parse(r.bytes(jl).toString()), opts); const evk = r.bytes(r.u32()); const galois = r.bytes(r.u32());
   if (!r.done()) throw new Error('trailing bytes'); return { plan, keys: { levels: plan.levels, evk, galois: galois.length ? galois : null } }; }
 function encodeRun(plan, inputs) { const plain = new Set(plan.plainInputs); const parts = [u32(inputs.length)];
-  inputs.forEach((x, i) => { if (plain.has(i)) { const a = Int32Array.from(x); parts.push(Buffer.from([1]), u32(a.length), Buffer.from(a.buffer, a.byteOffset, a.byteLength)); }
+  inputs.forEach((x, i) => { if (x && x.onehot) { const lo = Buffer.alloc(4); lo.writeInt32LE(x.onehot.lo); parts.push(Buffer.from([2]), u32(x.length), lo, u32(x.parts.length));
+      for (const p of x.parts) { parts.push(u32(p.blocks.length)); for (const b of p.blocks) parts.push(u32(b.length), b); } return; }
+    if (plain.has(i)) { const a = Int32Array.from(x); parts.push(Buffer.from([1]), u32(a.length), Buffer.from(a.buffer, a.byteOffset, a.byteLength)); }
     else { parts.push(Buffer.from([0]), u32(x.length), u32(x.blocks.length)); for (const b of x.blocks) parts.push(u32(b.length), b); } });
   return Buffer.concat(parts); }
 function decodeRun(buf, maxElems = 1 << 24) { const r = reader(buf); const k = r.u32(); if (k > 64) throw new Error('too many inputs'); const ins = [];
   for (let i = 0; i < k; i++) { const kind = r.u8(), len = r.u32(); if (len < 1 || len > maxElems) throw new Error('bad length');
     if (kind === 1) { const b = r.bytes(len * 4); const a = new Int32Array(len); for (let j = 0; j < len; j++) a[j] = b.readInt32LE(4 * j); ins.push(a); }
+    else if (kind === 2) { const lo = r.u32() | 0, k = r.u32(); if (k < 1 || k > 256) throw new Error('bad one-hot size'); const parts = [];
+      for (let t = 0; t < k; t++) { const nb = r.u32(); if (nb !== Math.ceil(len / S)) throw new Error('bad block count'); const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); parts.push({ length: len, blocks }); }
+      ins.push({ length: len, onehot: { lo, k }, parts }); }
     else if (kind === 0) { const nb = r.u32(); if (nb !== Math.ceil(len / S)) throw new Error('bad block count'); const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); ins.push({ length: len, blocks }); }
     else throw new Error('bad input kind'); }
   if (!r.done()) throw new Error('trailing bytes'); return ins; }
@@ -143,7 +185,10 @@ function decodeOut(buf) { const r = reader(buf); const length = r.u32(), nb = r.
 class LClient {
   constructor(plan) { this.plan = plan; this.ctx = n.lContext(plan.levels); }
   keys() { return { levels: this.plan.levels, evk: n.lEvk(this.ctx), galois: this.plan.usesSum ? n.lGaloisKeys(this.ctx) : null }; }
-  encrypt(arr) { const a = Int32Array.from(arr); const blocks = [];
+  encrypt(arr, { onehot } = {}) {
+    if (onehot) { const [lo, hi] = onehot; const a = Int32Array.from(arr); for (const v of a) if (v < lo || v > hi) throw new Error(`one-hot value ${v} outside [${lo}, ${hi}]`);
+      return { length: a.length, onehot: { lo, k: hi - lo + 1 }, parts: Array.from({ length: hi - lo + 1 }, (_, t) => this.encrypt(Int32Array.from(a, (v) => (v === lo + t ? 1 : 0)))) }; }
+    const a = Int32Array.from(arr); const blocks = [];
     for (let o = 0; o < Math.max(a.length, 1); o += S) blocks.push(n.lSerialize(n.lEncrypt(this.ctx, a.subarray(o, Math.min(o + S, a.length)))));
     return { length: a.length, blocks }; }
   decrypt(enc) { const out = new Int32Array(enc.length);
@@ -161,7 +206,7 @@ class LServer {
   run(...args) {
     const { plan } = this; if (args.length !== plan.arity) throw new Error(`expected ${plan.arity} inputs`);
     const plain = new Set(plan.plainInputs); let len = null;
-    for (let i = 0; i < args.length; i++) { const l = plain.has(i) ? args[i].length : args[i].length;
+    for (let i = 0; i < args.length; i++) { const l = args[i] && args[i].length;
       if (!Number.isSafeInteger(l) || l < 1) throw new Error('bad input length'); if (len !== null && l !== len) throw new Error('all inputs must have the same length'); len = l; }
     const nb = Math.ceil(len / S), val = new Map(), c = this.ctx;
     const blk = (v, i) => (v.bcast ? v.blocks[0] : v.blocks[i]);
@@ -171,6 +216,17 @@ class LServer {
     for (const s of plan.order) {
       const a = s.args.map((x) => val.get(x)); let r;
       switch (s.op) {
+        case 'ohinput': { const e = args[s.index], d = plan.onehot[s.index];
+          if (!e || !e.onehot || e.onehot.lo !== d[0] || e.onehot.k !== d[1] - d[0] + 1 || e.parts.length !== e.onehot.k) throw new Error(`input ${s.index} must be one-hot over [${d[0]}, ${d[1]}]`);
+          r = { oh: e.parts.map((p) => { if (!Array.isArray(p.blocks) || p.blocks.length !== nb) throw new Error('input block count mismatch');
+            return p.blocks.map((b) => { const x = n.lDeserialize(c, b); if (n.lInfo(x).level !== plan.levels) throw new Error('inputs must be fresh encryptions for this plan'); return x; }); }), bcast: false }; break; }
+        case 'ohmap': r = { blocks: Array.from({ length: nb }, (_, i) => n.lLinComb(c, a[0].oh.map((p) => p[i]), s.extra.vals, 0, true)), bcast: false }; break;
+        case 'oh2': { const { ka, kb, vals, rowSwitch } = s.extra;
+          r = { blocks: Array.from({ length: nb }, (_, i) => { const xs = [], gs = [];
+            for (let p = 0; p < ka; p++) { const row = vals.subarray(p * kb, (p + 1) * kb); if (!row.some((v) => v !== 0)) continue;
+              xs.push(a[0].oh[p][i]); gs.push(n.lLinComb(c, a[1].oh.map((q) => q[i]), row, 0, rowSwitch)); }
+            if (!xs.length) return n.lMulScalar(c, a[0].oh[0][i], 0); // f == 0 everywhere
+            return n.lDot(c, xs, gs, this.evk); }), bcast: false }; break; }
         case 'input': { const e = args[s.index]; if (!Array.isArray(e.blocks) || e.blocks.length !== nb) throw new Error('input block count mismatch');
           r = { blocks: e.blocks.map((b) => n.lDeserialize(c, b)), bcast: false }; for (const b of r.blocks) if (n.lInfo(b).level !== plan.levels) throw new Error('inputs must be fresh encryptions for this plan'); break; }
         case 'plain': { const p = Int32Array.from(args[s.index]); r = { plain: Array.from({ length: nb }, (_, i) => { const q = new Int32Array(S); q.set(p.subarray(i * S, Math.min((i + 1) * S, len))); return n.lEncodePlain(c, q); }), bcast: false }; break; }
@@ -202,4 +258,4 @@ class LServer {
   }
 }
 
-module.exports = { compileLeveled, fromJSON, select, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };
+module.exports = { compileLeveled, fromJSON, select, table, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };

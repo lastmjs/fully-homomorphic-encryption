@@ -5,11 +5,11 @@ const T = 65537, red = (v) => { let r = Number(((BigInt(v) % 65537n) + 65537n) %
 const rnd = ((seed) => () => (seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32)(11);
 const ints = (len, lo, hi) => Int32Array.from({ length: len }, () => lo + Math.floor(rnd() * (hi - lo + 1)));
 function check(name, fn, inputs, ref, opts = {}) {
-  const plan = compileLeveled(fn, opts); const cl = new LClient(plan); const sv = new LServer(plan, cl.keys());
-  const plain = new Set(opts.plainInputs ?? []); const enc = inputs.map((x, i) => (plain.has(i) ? x : cl.encrypt(x)));
-  const t0 = process.hrtime.bigint(); const out = cl.decrypt(sv.run(...enc)); const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  const { encodeOpts, ...copts } = opts; const plan = compileLeveled(fn, copts); const cl = new LClient(plan); const sv = new LServer(plan, cl.keys());
+  const plain = new Set(opts.plainInputs ?? []); const enc = inputs.map((x, i) => (plain.has(i) ? x : cl.encrypt(x, (opts.encodeOpts ?? {})[i])));
+  const t0 = process.hrtime.bigint(); const res = sv.run(...enc); const ms = Number(process.hrtime.bigint() - t0) / 1e6; const out = cl.decrypt(res);
   const len = inputs[0].length; let bad = 0; for (let i = 0; i < len; i++) if (out[i] !== red(ref(i))) bad++;
-  console.log(bad ? `FAIL ${name}: ${bad}/${len} wrong` : `ok ${name}`, `(L = ${plan.levels}, ${len} elements, ${ms.toFixed(0)} ms)`);
+  console.log(bad ? `FAIL ${name}: ${bad}/${len} wrong` : `ok ${name}`, `(L = ${plan.levels}, ${len} elements, server ${ms.toFixed(0)} ms)`);
 }
 const refuse = (name, f) => { try { f(); console.log(`FAIL ${name} accepted`); } catch (e) { console.log(`ok ${name} refused: ${e.message.slice(0, 60)}`); } };
 { const A = ints(20000, 0, 7), B = ints(20000, 0, 7);
@@ -30,3 +30,21 @@ refuse('too deep', () => compileLeveled((x) => { let y = x; for (let i = 0; i < 
 refuse('plaintext only', () => compileLeveled((p, q) => p.add(q), { plainInputs: [0, 1] }));
 refuse('sum of a total', () => compileLeveled((x) => x.sum().sum()));
 refuse('lut f returns non-integer', () => compileLeveled((x) => x.lut(0, 3, (v) => v / 2)));
+// one-hot inputs: cheap logic
+{ const { table } = require(path.join(__dirname, '../node-addon/leveled.js'));
+  const A = ints(20000, 0, 7), B = ints(20000, 0, 7);
+  const f = (a, b) => (a > b ? (a - b) * (a - b) : -3 * b + a * b);
+  for (const via of ['direct', 'json']) {
+    let plan = compileLeveled((a, b) => table(a, b, f), { onehot: { 0: [0, 7], 1: [0, 7] } });
+    if (via === 'json') plan = require(path.join(__dirname, '../node-addon/leveled.js')).fromJSON(JSON.parse(JSON.stringify(plan.toJSON())));
+    const cl = new LClient(plan), sv = new LServer(plan, cl.keys()); const ea = cl.encrypt(A, { onehot: [0, 7] }), eb = cl.encrypt(B, { onehot: [0, 7] });
+    const t0 = process.hrtime.bigint(); const res = sv.run(ea, eb); const ms = Number(process.hrtime.bigint() - t0) / 1e6; const out = cl.decrypt(res);
+    let bad = 0; for (let i = 0; i < A.length; i++) if (out[i] !== f(A[i], B[i])) bad++;
+    console.log(bad ? `FAIL one-hot table (${via}) ${bad}` : `ok one-hot binary table (${via})`, `(L = ${plan.levels}, 20000 elements, server ${ms.toFixed(0)} ms)`); }
+  // unary maps (no product), arithmetic on one-hot values, mixing with ordinary inputs
+  const X = ints(10000, -4, 4), Y = ints(10000, -50, 50);
+  check('one-hot map + arithmetic', (x, y) => x.map((v) => v * v * v - v).add(y.mul(x)).sub(x.map((v) => v > 0)), [X, Y],
+    (i) => X[i] ** 3 - X[i] + Y[i] * X[i] - (X[i] > 0 ? 1 : 0), { onehot: { 0: [-4, 4] }, encodeOpts: { 0: { onehot: [-4, 4] } } });
+  refuse('one-hot value outside domain', () => new LClient(compileLeveled((x) => x.map((v) => v), { onehot: { 0: [0, 3] } })).encrypt([5], { onehot: [0, 3] }));
+  refuse('table of non-one-hot', () => compileLeveled((x, y) => table(x, y, (a, b) => a)));
+}

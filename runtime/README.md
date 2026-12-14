@@ -191,6 +191,10 @@ client.decrypt(out);                                // Int32Array, exact (values
 ```
 - **Operations:** `add`, `sub` and `mul` (with values or integers), `neg`, `square`, `lut(lo, hi, f)` (any function on a small integer domain), `sum()` (the total, usable further on the server) and `select(c, a, b)`. Plaintext server-side inputs are declared with `{ plainInputs: [i] }`.
 - **The compiler** tracks depth and picks the number of levels; it refuses programs deeper than 12. It also tracks whether the padding slots are still zero, and masks them before a `sum` when they may not be.
+- **One-hot inputs** make logic cheap (research/free-noise/14). Declare them with `compileLeveled(fn, { onehot: { 0: [0, 7], 1: [0, 7] } })` and upload with `client.encrypt(values, { onehot: [0, 7] })`, one indicator array per domain value.
+  - `x.map(f)` applies any unary function with **no** ciphertext product.
+  - `table(x, y, f)` applies **any** binary function with one product at depth 1. For two 3-bit inputs that is about 4 ms per 16384 elements at L = 2, roughly 250 ns per element, against about 4 µs through `lut`.
+  - The cost is k× more upload.
 - **Over HTTP** (`examples/server.js`): `POST /leveled/keys` takes the plan JSON and the evaluation keys and returns a key id. `POST /leveled/run/<id>` takes encrypted inputs and returns the encrypted result. `DELETE /leveled/keys/<id>` drops a key set, and at most `MAX_LKEYS` key sets are held. Plans arrive as JSON and are validated and recompiled (`fromJSON`), so no client code runs on the server. `examples/leveled_client.js` runs compare, select, square, total and subtract over 25000 elements, exact, in about 0.3 s per round trip.
 - `tests/leveled_compiler.js` checks seven programs exactly against plain JS: comparisons and select over 2 blocks, polynomials, sums with masking, ReLU, plaintext weights, and x^8.
 

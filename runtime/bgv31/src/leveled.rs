@@ -952,6 +952,13 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
 #[no_mangle] pub unsafe extern "C" fn lbgv_sub(c: *const LCtx, x: *const LCt, y: *const LCt) -> *mut LCt {
     if c.is_null() || x.is_null() || y.is_null() { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || { let c = &*c; let (a, b) = c.align(&*x, &*y); Box::into_raw(Box::new(c.add(&a, &c.mul_const(&b, -1)))) }) } // -1, not t - 1: the noise is multiplied by the integer
+/// c0 + sum_i k_i x_i (result factor 1). switch: 1 = mod switch after (unless the noise growth is tiny), 0 = never.
+#[no_mangle] pub unsafe extern "C" fn lbgv_lin_comb(c: *const LCtx, xs: *const *const LCt, ks: *const i32, n: usize, c0: i64, switch: bool) -> *mut LCt {
+    if c.is_null() || xs.is_null() || ks.is_null() || n == 0 || n > 1 << 16 { return std::ptr::null_mut() }
+    let xs = lsl(xs, n); if xs.iter().any(|p| p.is_null()) { return std::ptr::null_mut() }
+    let xs: Vec<&LCt> = xs.iter().map(|&p| &*p).collect(); let ks: Vec<i64> = lsl(ks, n).iter().map(|&v| v as i64).collect();
+    if xs.iter().any(|x| x.parts.len() != 2) { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).lin_comb_sw(&xs, &ks, c0, xs[0], switch)))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_mod_switch(c: *const LCtx, x: *const LCt) -> *mut LCt {
     if c.is_null() || x.is_null() || (*x).level() < 2 { return std::ptr::null_mut() } lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).mod_switch(&*x)))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_serialize(x: *const LCt, len: *mut usize) -> *mut u8 { if x.is_null() || len.is_null() { return std::ptr::null_mut() } out_bytes((*x).to_bytes(), len) }
