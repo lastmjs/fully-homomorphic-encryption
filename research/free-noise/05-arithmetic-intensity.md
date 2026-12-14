@@ -65,3 +65,15 @@ Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't inc
 
 - **Shape decides everything.** Sums of products amortize relinearization and are near-native. Sequential multiplication chains pay relin + modswitch (≈ 106 ns) plus a share of refresh at every step, so ≈ 70–90× **even with the cheap client-aided refresh.** With CKKS bootstrapping as the refresh, chains would be ≈ 10³–10⁴×.
 - For chains, the lever is a multiplication without relinearization or refresh: door 1, or a GSW chain with input-controlled selectors.
+
+## Program shape matters for chains too: Paterson–Stockmeyer (cost model, plaintext coefficients)
+| Degree | Horner vs Node | Paterson–Stockmeyer vs Node |
+|---|---|---|
+| 8 | 84× | 47× |
+| 32 | 104× | 53× |
+| 128 | 109× | **30×** |
+
+- PS cuts the number of ct×ct multiplications from d to ≈ 2√d. The rest are plaintext-scalar mul-adds, which are cheap and need no relinearization.
+- The overhead **falls with degree**, toward a few × for large d once the giant steps are done as a tree (lower depth, fewer refreshes; not modeled yet).
+- So "polynomial approximation of non-polynomial functions" (activations, exp, division by Newton iteration) is **not** stuck at the ≈ 100× chain rate. A compiler that rewrites sequential chains into PS / tree form recovers ≈ 2–4×.
+- **This is the second compiler pass the runtime needs**, after lazy relinearization.

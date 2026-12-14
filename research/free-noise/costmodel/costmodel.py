@@ -62,3 +62,40 @@ if __name__ == '__main__':
                        ('Horner degree 32', horner(32)), ('affine stream 32 rounds', affine_stream(32))]:
         f, n = run(prog)
         print(f"{name:34s} fhe={f:8.1f} ns/elem  node={n:6.1f} ns/elem  slowdown vs Node = {f / n:6.1f}x")
+
+def paterson_stockmeyer(d, plain_coeffs=True):
+    """Degree-d polynomial: baby steps x^1..x^k (k ~ sqrt d), giant steps in y = x^k.
+    Inner blocks are linear combinations of baby steps (plaintext coeffs -> mulc+add, no relin)."""
+    import math
+    k = max(1, int(math.isqrt(d)))
+    m = (d + 1 + k - 1) // k
+    p = [('x1', 'in')]
+    for i in range(2, k + 1):
+        a, b = 'x%d' % (i // 2), 'x%d' % (i - i // 2)
+        p.append(('x%d' % i, 'mul', a, b))
+    blocks = []
+    for j in range(m):
+        acc = None
+        for i in range(1, k):
+            t = 'b%d_%d' % (j, i); p.append((t, 'mulc', 'x%d' % i))
+            if acc is None: acc = t
+            else: p.append((t + 's', 'add', acc, t)); acc = t + 's'
+        blocks.append(acc or 'x1')
+    # Horner in y = x^k over blocks
+    cur = blocks[-1]
+    for j in range(m - 2, -1, -1):
+        p.append(('g%d' % j, 'mul', cur, 'x%d' % k)); p.append(('h%d' % j, 'add', 'g%d' % j, blocks[j])); cur = 'h%d' % j
+    return p
+
+def horner_plain(d):  # Horner with plaintext coefficients: chain of ct x ct (x) and mulc
+    p = [('x', 'in'), ('a0', 'mulc', 'x')]
+    for i in range(1, d): p += [('m%d' % i, 'mul', 'a%d' % (i - 1), 'x'), ('a%d' % i, 'mulc', 'm%d' % i)]
+    return p
+
+if __name__ == '__main__':
+    print('--- plaintext-coefficient polynomials (typical: activations, approximations) ---')
+    for d in (8, 32, 128):
+        for name, prog in [('Horner', horner_plain(d)), ('Paterson-Stockmeyer', paterson_stockmeyer(d))]:
+            f, n = run(prog)
+            node_d = 2 * d * 1.7
+            print(f"deg {d:4d} {name:20s} fhe={f:8.1f} ns/elem  vs Node Horner ({node_d:.0f} ns) = {f / node_d:6.1f}x")
