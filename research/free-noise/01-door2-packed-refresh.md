@@ -44,3 +44,16 @@ where:
 ## Measurement plan
 - Measure TFHE PBS on this CPU: the scalar baseline, building now through the capped wrapper.
 - Then measure CKKS/BGV packed ops and bootstrap with an open library (OpenFHE or Lattigo), if they can be built within the memory cap, to replace the (est.) figures above.
+
+## Structural decomposition of the refresh (why noise is the root cost)
+- **Packed bootstrapping:** CoeffToSlot (a linear map, O(log N) rotation levels with BSGS), then EvalMod (a polynomial approximation of x mod q, depth about 8–12), then SlotToCoeff. Each level costs about one ciphertext multiplication or rotation.
+  - So **c_refresh ≈ (15–30) · c_mul** per slot, and amortized over L ≈ 15 levels, the refresh costs about **1–2 c_mul per slot per level**.
+- **A ciphertext multiplication** with key switching costs about O(ℓ²·log N) word operations per slot, where ℓ = number of RNS limbs. ℓ grows with the noise budget needed (depth): ℓ ≈ 10–30.
+- **So both terms trace back to the noise budget.** A packed scheme whose noise doesn't grow would need ℓ = O(1) limbs and no bootstrapping. The cost per slot would drop from about ℓ²·log N ≈ 10³–10⁴ cycles to about log N ≈ 16 operations: **near-native.**
+
+**This gives the quantitative case for packed noise-free (or non-accumulating-noise) FHE: about ℓ² ≈ 10²–10³× in per-slot cost.** It also explains why near-native requires *both* packing *and* noise-freedom, and why door 1 alone (unpacked, RSA-scale) reaches only 10³.
+
+**A sharpened open problem (P-pack).** A ring R_q with S slots, ciphertexts of O(S) words, and + and × costing O(polylog) word operations per slot, such that encryptions of 0 are not recognizable and correctness holds at unbounded depth.
+- By Theorem 11, the ciphertext structure needs hidden subgroup structure with hard DL, and Theorem 13 rules out algebraic encodings.
+- Lattice structure is public-order (Z_q^N), which explains noise growth (Thm 11).
+- **So P-pack needs a lattice-like rate with a hidden-order-like group structure.** That is a new kind of object, and one way to state precisely what "noise-free and near-native" would require.
