@@ -99,7 +99,8 @@ class SegClient {
     if (inputs.length !== prog.arity) throw new Error(`expected ${prog.arity} inputs`);
     const plainVal = new Map(); // node -> plaintext Int32Array (originals and every value handed back)
     const leaves = new Map(); // input nodes by index
-    for (const s of prog.segments) for (const v of s.ins) if (v.index !== undefined && ['input', 'plain', 'ohinput'].includes(v.op)) leaves.set(v.index, v);
+    const isLeaf = (v) => v.index !== undefined && ['input', 'plain', 'ohinput'].includes(v.op);
+    for (const s of prog.segments) for (const v of s.ins) { if (isLeaf(v)) leaves.set(v.index, v); if (v.op === 'digits' && isLeaf(v.args[0])) leaves.set(v.args[0].index, v.args[0]); }
     for (const [i, v] of leaves) plainVal.set(v, Int32Array.from(inputs[i]));
     let stats = { segments: prog.segments.length, refreshed: 0, ms: 0 };
     for (let k = 0; k < prog.segments.length; k++) { const sg = prog.segments[k], cl = this.clients[k];

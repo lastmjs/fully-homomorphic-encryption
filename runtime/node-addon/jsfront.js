@@ -74,7 +74,9 @@ class R { // an encrypted integer lo + sum B^k d_k held as one-hot digits d_k in
   [Symbol.toPrimitive]() { return E.prototype[Symbol.toPrimitive](); }
 }
 class C { // a case split: sum over v of [sel = v] * branch_v, sel a lazy function with few values (kept lazy)
-  constructor(sel, branches) { this.sel = sel; this.branches = branches; } // branches: Map value -> number | E | U | R
+  // branches: Map value -> number | E | U | R. origin (optional): { lin, f }, value = f(lin()) where lin() computes the
+  // linear expression the split came from as one encrypted value (the alternative when branches are costly)
+  constructor(sel, branches, origin = null) { this.sel = sel; this.branches = branches; this.origin = origin; }
   [Symbol.toPrimitive]() { return E.prototype[Symbol.toPrimitive](); }
 }
 const isSym = (v) => v instanceof E || v instanceof U || v instanceof R || v instanceof C;
@@ -158,15 +160,31 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     const r = new R(Array.from({ length: nd }, (_, k) => new LSym('digits', [e.sym], { lo: 0, hi: k === nd - 1 ? Math.min(B - 1, Math.floor((e.hi - e.lo) / B ** k)) : B - 1, B, off: e.lo, k })), B, e.lo, e.hi);
     digCache.set(e, r); return r; };
   // distinct values of a lazy function over its base's domain (null when too many or not enumerable)
-  const valuesOf = (u, max = 4) => { if (!(u instanceof U)) return null; const b = u.base; if (b.hi - b.lo + 1 > 4096) return null;
+  const valuesOf = (u, max = 8) => { if (!(u instanceof U)) return null; const b = u.base; if (b.hi - b.lo + 1 > 4096) return null;
     const set = new Set(); for (let x = b.lo; x <= b.hi; x++) { set.add(num(u.f(x))); if (set.size > max) return null; } return [...set]; };
   // x op y where x is a few-valued lazy function and y depends on another digit value: a case split
-  const makeCase = (op, a, b) => { for (const [x, y, sw] of [[a, b, false], [b, a, true]]) {
+  const selCache = new WeakMap(); // a small digit value as a selector (one shared object, so cases over it combine)
+  const asSel = (x) => { if (x instanceof R && x.hi - x.lo < 8) { if (!selCache.has(x)) selCache.set(x, new U(x, (v) => v)); return selCache.get(x); } return x; };
+  const makeCase = (op, a, b) => { for (const [x0, y, sw] of [[a, b, false], [b, a, true]]) { const x = asSel(x0);
       const vs = valuesOf(x); if (!vs || !vs.every(Number.isInteger)) continue;
       const yb = y instanceof R ? y : y instanceof U && y.base instanceof R ? y.base : null; if (!yb || (x.base === yb)) continue;
       const br = new Map(); for (const v of vs) br.set(v, h.op(op, sw ? y : v, sw ? v : y));
-      return new C(x, br); } return null; };
-  const forceCase = (c) => { let acc = null; let lo = Infinity, hi = -Infinity;
+      let memo = null; const lin = () => (memo ??= arith(op, a, b));
+      return new C(x, br, { lin, f: (z) => z }); } return null; };
+  // rough cost (in relinearized products) of forcing a function f of a digit value r
+  const estR = (r, f) => { const n = r.digits.length; const vals = []; for (let x = r.lo; x <= r.hi; x++) vals.push(num(f(x)));
+    let P = 0, st = 0; while (st < vals.length) { let en = st; if (en + 1 < vals.length) { const sl = vals[en + 1] - vals[en]; en++; while (en + 1 < vals.length && vals[en + 1] - vals[en] === sl) en++; } P++; st = en + 1; }
+    if (P === 1 || n === 1) return 0; if ((P - 1) * n <= 3 * n + 2) return (P - 1) * n;
+    return n === 2 ? 2 : 2 * (Math.floor((r.hi - r.lo) / r.B ** 2) + 1) + 1; };
+  const estU = (u) => { if (isNum(u)) return 0; if (u instanceof R) return 0; if (u instanceof U && u.base instanceof R) return estR(u.base, u.f); return 4; };
+  const REFRESH = 12; // a client refresh (round trip + re-encrypting digits), in products
+  const forceCase = (c) => {
+    if (c.origin) { let costCase = estU(c.sel) * 0 + c.branches.size; for (const [, b] of c.branches) costCase += estU(b);
+      const e = force(c.origin.lin()); if (e instanceof E) { const n = e.hi - e.lo + 1; let B = radix; while (B ** 3 < n) B++;
+        const nd = Math.max(1, Math.ceil(Math.log(n) / Math.log(B) - 1e-9));
+        const costRe = REFRESH + estR(new R(Array(nd), B, e.lo, e.hi), c.origin.f);
+        if (costRe < costCase) return force(new U(e, c.origin.f)); } }
+    let acc = null; let lo = Infinity, hi = -Infinity;
     for (const [v, b] of c.branches) { const fb = force(b); const ind = force(new U(c.sel.base, (x) => +(num(c.sel.f(x)) === v)));
       const [bl, bh] = isNum(fb) ? [num(fb), num(fb)] : [fb.lo, fb.hi]; lo = Math.min(lo, bl, 0); hi = Math.max(hi, bh, 0);
       if (isNum(ind) && !ind) continue; let term;
@@ -184,6 +202,9 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     if (v.base instanceof R) return radixTable(v.base, v.f);
     const b = v.base, n = b.hi - b.lo + 1;
     if (n > MAX_TABLE) return radixTable(redigit(b), v.f);
+    // a wide table (about 2 sqrt(n) products, deep) vs digits: free for a raw input (the client encodes them), else a refresh
+    if (n > 32 && !b.sym.onehot) { const lutCost = 2 * Math.ceil(Math.sqrt(n)); const r = redigit(b);
+      const reCost = (b.sym.op === 'input' ? 0 : REFRESH) + estR(r, v.f); if (reCost < lutCost) return radixTable(r, v.f); }
     if (n > MAX_TABLE) throw new FheError(`a comparison or function of an encrypted value in [${b.lo}, ${b.hi}] needs a table of ${n} entries (at most ${MAX_TABLE}). Narrow its range (input ranges, or Math.min/Math.max to clamp first)`);
     const vals = []; for (let x = b.lo; x <= b.hi; x++) { const r = num(v.f(x)); if (!Number.isInteger(r)) throw new FheError(`a function of an encrypted value gave ${r} for input ${x}: only integers can be encrypted (use Math.floor/Math.round)`); vals.push(r); }
     if (vals.every((r) => r === vals[0])) return vals[0]; // constant function: no table needed
@@ -194,8 +215,11 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
   // apply a plain JS operation lazily when every symbolic operand shares one base
   const lazy = (args, f) => {
     // a case split with constants (or itself): apply per branch
-    { const cs = args.filter((a) => a instanceof C); if (cs.length && cs.every((c) => c === cs[0]) && args.every((a) => a === cs[0] || isNum(a))) { const c = cs[0];
-        const br = new Map(); for (const [v, b] of c.branches) { const r = lazy(args.map((a) => (a === c ? b : a)), f); if (r === null) return null; br.set(v, r); } return new C(c.sel, br); }
+    // (several case splits over the same selector combine branch by branch)
+    { const cs = args.filter((a) => a instanceof C); if (cs.length && cs.every((c) => c.sel === cs[0].sel) && args.every((a) => a instanceof C || isNum(a))) { const c = cs[0];
+        const br = new Map(); for (const [v] of c.branches) { const r = lazy(args.map((a) => (a instanceof C ? a.branches.get(v) : a)), f); if (r === null) return null; br.set(v, r); }
+        const og = cs.every((d) => d.origin && d.origin.lin === c.origin?.lin) ? { lin: c.origin.lin, f: (z) => f(...args.map((a) => (a instanceof C ? a.origin.f(z) : a))) } : null;
+        return new C(c.sel, br, og); }
       if (cs.length) return null; }
     const syms = args.filter(isSym); if (!syms.length) return f(...args.map(num));
     const bases = new Set(syms.map((s) => (s instanceof U ? s.base : s)));
@@ -219,6 +243,7 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
         if ((op === '+') && (typeof a === 'string' || typeof b === 'string')) throw new FheError('an encrypted value cannot be put in a string');
         { const c = makeCase(op, a, b); if (c) return c; }
         const l = lazy([a, b], (x, y) => ({ '+': x + y, '-': x - y, '*': x * y })[op]); // stays lazy if one base and already lazy
+        if (l instanceof C) return l; // case splits stay lazy branch by branch
         // stays a table when already lazy, or when the base is one-hot (any function of it costs no product)
         // (x * x of one small-range value also stays lazy: a later table absorbs it, and an early product would
         // widen the range past what a table can hold)
