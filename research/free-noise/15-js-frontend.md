@@ -29,3 +29,28 @@ Runtime: `node-addon/segmented.js` and `node-addon/jsfront.js`. Tests: `tests/se
   - cheaper wide-range nonlinearity (digit decomposition, then one-hot digits and tables over digits);
   - or accepting client refreshes as the nonlinearity itself: the key holder evaluates the step during the refresh. That is client-aided computation, not FHE, and would be labelled as such.
 - Next experiment: digit-decomposed comparison. Split p ∈ [0, 600] into base-25 digits with two small LUTs, then compare digitwise with one-hot tables. Measure it against the single 601-entry LUT.
+
+## Result: radix one-hot beats the wide LUT by 170×
+
+Benchmark: `examples/radix_compare.js`, a full 16384-slot batch, 4 pool threads.
+
+| method | range | levels | time | vs plain JS (0.17 ms) |
+|---|---|---|---|---|
+| single LUT, `min(x, 500)` | x ∈ [0, 1024] | L = 13 | 4468 ms | ~26 000× |
+| 3 one-hot hex digits, `min(x, 2000)` | x ∈ [0, 4095] | L = 4 | 26 ms | ~150× |
+
+How the radix version works:
+- Per digit, `gt_k = [d_k > c_k]` and `eq_k = [d_k = c_k]` are free unary maps on one-hot digits.
+- `x > C` is `gt2 + eq2·(gt1 + eq1·gt0)`: 2 products.
+- `x` itself is `Σ 16^k d_k`, also free.
+- The select costs 1 product.
+
+So the nonlinear step costs 3 products whatever the range.
+
+**Consequence for the architecture.** A segment cut is already a client refresh. Each refresh can re-encode a crossing value as one-hot digits instead of as one ciphertext. Inside a segment, arithmetic then stays on values and comparisons stay digitwise. Only the digits of a *computed* wide value would need an expensive server-side extraction. The planner should cut right there.
+
+Cost of this: upload and refresh bandwidth grow by B·d ciphertexts per value (48 for 3 hex digits).
+
+**Next steps:**
+- a radix mode in compileJS: digit inputs, digitwise comparisons of digit values with constants and with each other, and cuts placed before comparisons of computed values;
+- re-measure the scoring program.
