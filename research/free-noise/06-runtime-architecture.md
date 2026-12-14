@@ -50,3 +50,9 @@ Known ways out:
 - **Attack-track target, door 3.** The secret-key setting also needs a full answer to *writes* (updates re-permute).
 
 Also noted: "Doubly-Efficient PIR from Modular Forms" (arXiv 2611.11859), a new algebraic route; to read.
+
+**Henzinger–Ragavan, "DEPIR from Modular Forms" (arXiv 2611.11859):**
+- **Multi-server, information-theoretic** (s ≥ 2 non-colluding servers).
+- Server work n^0.82 (s = 2), n^0.61 (s = 10); storage n + 1 bits per server. The tool is sparse "cone-delta" functions built from theta functions and the valence formula.
+- **Not applicable to the single-cloud, single-server goal** unless one accepts non-colluding providers. Even then, writes appear to need recomputing the whole table (n·polylog n).
+- Still, beautiful mathematics: modular forms giving sparse Fourier representations is a technique worth remembering for the noise-free track. A "degree-two in the exponent" trick is exactly what door 1 lacks for multiplication.
