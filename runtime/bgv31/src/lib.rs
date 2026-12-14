@@ -45,7 +45,7 @@ impl Rng {
         self.left -= 1; self.st.next()
     }
     /// Uniform in [0, q) by rejection.
-    fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - u32::MAX % q; loop { let x = self.u32(); if x < lim { return chacha::rem_small(x, q) } } }
+    fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - chacha::rem_small(u32::MAX, q); loop { let x = self.u32(); if x < lim { return chacha::rem_small(x, q) } } }
     /// Centered binomial, eta = 21 (variance 10.5, sigma ≈ 3.24), the usual RLWE error width.
     fn cbd(&mut self) -> i64 { let a = self.u32() & 0x1f_ffff; let b = self.u32() & 0x1f_ffff; a.count_ones() as i64 - b.count_ones() as i64 }
     fn ternary(&mut self) -> i64 { loop { let x = self.u32() & 3; if x < 3 { return x as i64 - 1 } } }
@@ -137,8 +137,13 @@ impl Ctx {
     pub const MAX_PARTS: usize = 13;
     /// Small signed coefficients -> NTT form in every limb.
     fn lift_ntt(&self, v: &[i64]) -> Vec<Vec<u32>> {
+        // usual case (fresh encryptions at t = 65537, encoded plaintexts): every |x| < min q, so x mod q is
+        // x + (q if x < 0): branchless and vectorized. Otherwise a general reduction per limb.
+        let qmin = *self.qs.iter().min().unwrap() as i64;
+        let small = v.iter().fold(true, |ok, &x| ok & (x > -qmin) & (x < qmin));
         (0..ELL).map(|l| { let q = self.qs[l] as i64;
-            let mut p: Vec<u32> = v.iter().map(|&x| if x >= 0 && x < q { x as u32 } else if x < 0 && x > -q { (x + q) as u32 } else { x.rem_euclid(q) as u32 }).collect();
+            let mut p: Vec<u32> = if small { v.iter().map(|&x| (x + ((x >> 63) & q)) as u32).collect() }
+                else { v.iter().map(|&x| x.rem_euclid(q) as u32).collect() };
             self.plans[l].fwd(&mut p); p }).collect()
     }
     /// Encode up to N slot values (mod t) into plaintext polynomial coefficients (centered).
@@ -1069,5 +1074,19 @@ mod lazy_factor {
         let back = EVec::from_bytes(&m2.to_bytes(), &k.qs).unwrap(); assert_eq!(back.rk, 0); chk(&back, &|i| a3[i], "serialize");
         // deep chain of products keeps factors bounded and correct (degree 4 needs ell >= 4 at t = 65537)
         if ELL >= 4 && T == 65537 { let m3 = k.mul_any(&m, &m); assert_eq!(m3.rk, 3); chk(&m3, &|i| ab[i] * ab[i], "mul_any deg 4"); }
+    }
+}
+#[cfg(test)]
+mod ntt_bench {
+    use super::*;
+    #[test] #[ignore] fn ntt_bench() {
+        let c = Ctx::new(); let q = c.qs[0]; let mut rng = Rng::new();
+        let mut v: Vec<u32> = (0..N).map(|_| rng.below(q)).collect();
+        let reps = 3000;
+        for _ in 0..2 { let t = std::time::Instant::now(); for _ in 0..reps { c.plans[0].fwd(std::hint::black_box(&mut v)); } println!("tfhe-ntt prime32 fwd N=2^14: {:.2} ns/coef", t.elapsed().as_secs_f64() / (reps * N) as f64 * 1e9); }
+        for _ in 0..2 { let t = std::time::Instant::now(); for _ in 0..reps { c.plans[0].inv(std::hint::black_box(&mut v)); } println!("tfhe-ntt prime32 inv N=2^14: {:.2} ns/coef", t.elapsed().as_secs_f64() / (reps * N) as f64 * 1e9); }
+        let mut seedst = chacha::Stream::new([7u8; 32], [0u8; 12]);
+        let t = std::time::Instant::now(); let mut acc = 0u32; for _ in 0..reps * N / 16 { acc = acc.wrapping_add(seedst.below(q)); } std::hint::black_box(acc);
+        println!("chacha Stream::below: {:.2} ns/word", t.elapsed().as_secs_f64() / (reps * N / 16) as f64 * 1e9);
     }
 }

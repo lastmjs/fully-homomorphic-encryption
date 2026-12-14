@@ -47,7 +47,8 @@ impl Stream {
         let v = self.buf[self.pos]; self.pos += 1; v }
     /// Uniform in [0, q) by rejection (same rule as the OS-randomness path). For q > 2^30, x % q is at most
     /// three conditional subtractions (x < 2^32 < 4q), so no division.
-    #[inline(always)] pub fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - u32::MAX % q; loop { let x = self.next(); if x < lim { return rem_small(x, q) } } }
+    #[inline(always)] pub fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - rem_small(u32::MAX, q); // no division for q > 2^30
+        loop { let x = self.next(); if x < lim { return rem_small(x, q) } } }
 }
 /// x mod q without division when q > 2^30 (else falls back to %). Bit-identical to x % q.
 #[inline(always)] pub fn rem_small(mut x: u32, q: u32) -> u32 {
