@@ -103,13 +103,13 @@ class SegClient {
     for (const [i, v] of leaves) plainVal.set(v, Int32Array.from(inputs[i]));
     let stats = { segments: prog.segments.length, refreshed: 0, ms: 0 };
     for (let k = 0; k < prog.segments.length; k++) { const sg = prog.segments[k], cl = this.clients[k];
-      const enc = sg.ins.map((v) => {
+      const enc = await Promise.all(sg.ins.map((v) => {
         if (v.op === 'digits') { const src = plainVal.get(v.args[0]); if (!src) throw new Error('internal: missing value'); const { B, off, k: dk, lo: dl, hi: dh } = v.extra;
-          stats.refreshed++; return cl.encrypt(src.map((y) => Math.floor((y - off) / B ** dk) % B), { onehot: [dl, dh] }); }
+          stats.refreshed++; return cl.encryptAsync(src.map((y) => Math.floor((y - off) / B ** dk) % B), { onehot: [dl, dh] }); }
         const x = plainVal.get(v); if (!x) throw new Error('internal: missing value');
-        if (v.op === 'plain') return x; if (v.op === 'input') return cl.encrypt(x);
-        if (v.onehot) { if (v.op !== 'ohinput') stats.refreshed++; return cl.encrypt(x, { onehot: [v.extra.lo, v.extra.hi] }); }
-        stats.refreshed++; return cl.encrypt(x); });
+        if (v.op === 'plain') return x; if (v.op === 'input') return cl.encryptAsync(x);
+        if (v.onehot) { if (v.op !== 'ohinput') stats.refreshed++; return cl.encryptAsync(x, { onehot: [v.extra.lo, v.extra.hi] }); }
+        stats.refreshed++; return cl.encryptAsync(x); }));
       const t0 = Date.now(); let res = await server(k, enc); stats.ms += Date.now() - t0;
       if (!sg.plan.multi) res = [res];
       const dec = cl.decrypt(res); sg.outs.forEach((s, i) => plainVal.set(s, dec[i]));

@@ -37,7 +37,7 @@ struct GKeys; uint8_t* lbgv_galois_keys(LCtx*, size_t*); GKeys* lbgv_load_galois
 LCt* lbgv_poly(const LCtx*, const LCt*, const int32_t*, size_t, const Evk*); LCt* lbgv_lut(const LCtx*, const LCt*, int64_t, const int32_t*, size_t, const Evk*);
 LCt* lbgv_mul_scalar(const LCtx*, const LCt*, int64_t); LCt* lbgv_mod_switch(const LCtx*, const LCt*); LCt* lbgv_mul_raw(const LCtx*, const LCt*, const LCt*); LCt* lbgv_lin_comb(const LCtx*, const LCt* const*, const int32_t*, size_t, int64_t, bool); LCt* lbgv_sub(const LCtx*, const LCt*, const LCt*);
 LCt* lbgv_mul(const LCtx*, const LCt*, const LCt*, const Evk*); LCt* lbgv_dot(const LCtx*, const LCt* const*, const LCt* const*, size_t, const Evk*); LCt* lbgv_add(const LCtx*, const LCt*, const LCt*);
-uint8_t* lbgv_serialize(const LCt*, size_t*); LCt* lbgv_deserialize(const LCtx*, const uint8_t*, size_t);
+uint8_t* lbgv_serialize(const LCt*, size_t*); uint8_t* lbgv_encrypt_bytes(const LCtx*, const int32_t*, size_t, size_t*); LCt* lbgv_deserialize(const LCtx*, const uint8_t*, size_t);
 }
 // One context (key + RNG) per JS thread: worker_threads each get their own, so no RNG state is shared
 // across threads. (Ciphertexts can't cross workers anyway: externals are per-environment.)
@@ -224,6 +224,21 @@ static napi_value LEncrypt(napi_env env, napi_callback_info info) {
     napi_typedarray_type t; size_t n; void* d; napi_value ab; size_t off;
     if (!c || napi_get_typedarray_info(env, a[1], &t, &n, &d, &ab, &off) != napi_ok || t != napi_int32_array || n > LN) return err(env, "lEncrypt(ctx, Int32Array of at most 16384)");
     return wrapLCt(env, lbgv_encrypt(c, static_cast<int32_t*>(d), n)); }
+// lEncryptBytesAsync(ctx, Int32Array) -> Promise<Buffer>: encrypt + serialize on the libuv pool (client side)
+struct BJob { napi_async_work work; napi_deferred def; const LCtx* c; const int32_t* d; size_t n; uint8_t* out = nullptr; size_t len = 0; std::vector<napi_ref> refs; };
+static napi_value LEncryptBytesAsync(napi_env env, napi_callback_info info) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lEncryptBytesAsync(ctx, Int32Array)"); LCtx* c = lctx(env, a[0]);
+    napi_typedarray_type t; size_t n; void* d; napi_value ab; size_t off;
+    if (!c || napi_get_typedarray_info(env, a[1], &t, &n, &d, &ab, &off) != napi_ok || t != napi_int32_array || n > LN) return err(env, "lEncryptBytesAsync(ctx, Int32Array of at most 16384)");
+    auto* j = new BJob(); j->c = c; j->d = static_cast<int32_t*>(d); j->n = n;
+    for (auto v : {a[0], a[1]}) { napi_ref r; if (napi_create_reference(env, v, 1, &r) == napi_ok) j->refs.push_back(r); }
+    napi_value promise, name; napi_create_promise(env, &j->def, &promise); napi_create_string_utf8(env, "fhe31enc", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(env, nullptr, name, [](napi_env, void* p) { auto* j = static_cast<BJob*>(p); j->out = lbgv_encrypt_bytes(j->c, j->d, j->n, &j->len); },
+        [](napi_env env, napi_status, void* p) { auto* j = static_cast<BJob*>(p); for (auto r : j->refs) napi_delete_reference(env, r);
+            napi_value b; void* dd; if (j->out && napi_create_buffer_copy(env, j->len, j->out, &dd, &b) == napi_ok) napi_resolve_deferred(env, j->def, b);
+            else { napi_value m, e; napi_create_string_utf8(env, "encryption failed", NAPI_AUTO_LENGTH, &m); napi_create_error(env, nullptr, m, &e); napi_reject_deferred(env, j->def, e); }
+            if (j->out) bgv_free_bytes(j->out, j->len); napi_delete_async_work(env, j->work); delete j; }, j, &j->work);
+    napi_queue_async_work(env, j->work); return promise; }
 static napi_value LDecrypt(napi_env env, napi_callback_info info) {
     napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lDecrypt(ctx, ct, length)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]); uint32_t n = 0;
     if (!c || !x || napi_get_value_uint32(env, a[2], &n) != napi_ok || n > LN) return err(env, "lDecrypt(ctx, ct, length <= 16384)");
@@ -325,7 +340,7 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"serialize", 0, SerializeT<false>, 0, 0, 0, napi_default, 0}, {"deserialize", 0, DeserializeT<false>, 0, 0, 0, napi_default, 0},
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0},
         {"lContext", 0, LContext, 0, 0, 0, napi_default, 0}, {"lExportKey", 0, LExportKey, 0, 0, 0, napi_default, 0}, {"lEvk", 0, LEvk, 0, 0, 0, napi_default, 0},
-        {"lLoadEvk", 0, LLoadEvk, 0, 0, 0, napi_default, 0}, {"lEncrypt", 0, LEncrypt, 0, 0, 0, napi_default, 0}, {"lDecrypt", 0, LDecrypt, 0, 0, 0, napi_default, 0},
+        {"lLoadEvk", 0, LLoadEvk, 0, 0, 0, napi_default, 0}, {"lEncrypt", 0, LEncrypt, 0, 0, 0, napi_default, 0}, {"lEncryptBytesAsync", 0, LEncryptBytesAsync, 0, 0, 0, napi_default, 0}, {"lDecrypt", 0, LDecrypt, 0, 0, 0, napi_default, 0},
         {"lMul", 0, LMulT<false>, 0, 0, 0, napi_default, 0}, {"lMulRaw", 0, LMulRawT<false>, 0, 0, 0, napi_default, 0}, {"lMulRawAsync", 0, LMulRawT<true>, 0, 0, 0, napi_default, 0}, {"lMulAsync", 0, LMulT<true>, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDotT<false>, 0, 0, 0, napi_default, 0}, {"lDotAsync", 0, LDotT<true>, 0, 0, 0, napi_default, 0}, {"lPoly", 0, LPoly, 0, 0, 0, napi_default, 0}, {"lLut", 0, LLutT<false>, 0, 0, 0, napi_default, 0}, {"lLutAsync", 0, LLutT<true>, 0, 0, 0, napi_default, 0}, {"lMulScalar", 0, LMulScalar, 0, 0, 0, napi_default, 0}, {"lSub", 0, LSub, 0, 0, 0, napi_default, 0}, {"lModSwitch", 0, LModSwitch, 0, 0, 0, napi_default, 0}, {"lLinComb", 0, LLinCombT<false>, 0, 0, 0, napi_default, 0}, {"lLinCombAsync", 0, LLinCombT<true>, 0, 0, 0, napi_default, 0}, {"lGaloisKeys", 0, LGaloisKeys, 0, 0, 0, napi_default, 0}, {"lLoadGaloisKeys", 0, LLoadGalois, 0, 0, 0, napi_default, 0}, {"lSumSlots", 0, LSumSlotsT<false>, 0, 0, 0, napi_default, 0}, {"lSumSlotsAsync", 0, LSumSlotsT<true>, 0, 0, 0, napi_default, 0}, {"lEncodePlain", 0, LEncodePlain, 0, 0, 0, napi_default, 0}, {"lMulPlain", 0, LMulPlain, 0, 0, 0, napi_default, 0}, {"lAddPlain", 0, LAddPlain, 0, 0, 0, napi_default, 0}, {"lDotPlain", 0, LDotPlainT<false>, 0, 0, 0, napi_default, 0}, {"lDotPlainAsync", 0, LDotPlainT<true>, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
         {"lSerialize", 0, LSerialize, 0, 0, 0, napi_default, 0}, {"lDeserialize", 0, LDeserializeT<false>, 0, 0, 0, napi_default, 0}, {"lDeserializeAsync", 0, LDeserializeT<true>, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;

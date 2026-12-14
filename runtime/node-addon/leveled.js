@@ -285,11 +285,23 @@ class LClient {
   constructor(plan) { this.plan = plan; this.ctx = n.lContext(plan.levels); }
   keys() { return { levels: this.plan.levels, evk: n.lEvk(this.ctx), galois: this.plan.usesSum ? n.lGaloisKeys(this.ctx) : null }; }
   encrypt(arr, { onehot } = {}) {
-    if (onehot) { const [lo, hi] = onehot; const a = Int32Array.from(arr); for (const v of a) if (v < lo || v > hi) throw new Error(`one-hot value ${v} outside [${lo}, ${hi}]`);
-      return { length: a.length, onehot: { lo, k: hi - lo + 1 }, parts: Array.from({ length: hi - lo + 1 }, (_, t) => this.encrypt(Int32Array.from(a, (v) => (v === lo + t ? 1 : 0)))) }; }
+    if (onehot) { const [lo, hi] = onehot; const a = arr instanceof Int32Array ? arr : Int32Array.from(arr), len = a.length;
+      for (let i = 0; i < len; i++) { const v = a[i]; if (v < lo || v > hi) throw new Error(`one-hot value ${v} outside [${lo}, ${hi}]`); }
+      const ind = new Int32Array(len); const parts = [];
+      for (let t = lo; t <= hi; t++) { for (let i = 0; i < len; i++) ind[i] = a[i] === t ? 1 : 0; parts.push(this.encrypt(ind)); }
+      return { length: len, onehot: { lo, k: hi - lo + 1 }, parts }; }
     const a = Int32Array.from(arr); const blocks = [];
     for (let o = 0; o < Math.max(a.length, 1); o += S) blocks.push(n.lSerialize(n.lEncrypt(this.ctx, a.subarray(o, Math.min(o + S, a.length)))));
     return { length: a.length, blocks }; }
+  /** Same as encrypt, on the libuv pool (one job per block and per one-hot part): Promise of the same shape. */
+  async encryptAsync(arr, { onehot } = {}) {
+    if (onehot) { const [lo, hi] = onehot; const a = arr instanceof Int32Array ? arr : Int32Array.from(arr), len = a.length;
+      for (let i = 0; i < len; i++) { const v = a[i]; if (v < lo || v > hi) throw new Error(`one-hot value ${v} outside [${lo}, ${hi}]`); }
+      const parts = []; for (let t = lo; t <= hi; t++) { const ind = new Int32Array(len); for (let i = 0; i < len; i++) ind[i] = a[i] === t ? 1 : 0; parts.push(this.encryptAsync(ind)); }
+      return { length: len, onehot: { lo, k: hi - lo + 1 }, parts: await Promise.all(parts) }; }
+    const a = Int32Array.from(arr); const blocks = [];
+    for (let o = 0; o < Math.max(a.length, 1); o += S) blocks.push(n.lEncryptBytesAsync(this.ctx, a.slice(o, Math.min(o + S, a.length))));
+    return { length: a.length, blocks: await Promise.all(blocks) }; }
   decrypt(enc) { if (Array.isArray(enc)) return enc.map((e) => this.decrypt(e)); const out = new Int32Array(enc.length);
     enc.blocks.forEach((b, i) => { const len = Math.min(S, enc.length - i * S); if (len > 0) out.set(n.lDecrypt(this.ctx, n.lDeserialize(this.ctx, b), len), i * S); }); return out; }
 }

@@ -96,6 +96,21 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     if (vals.every((y) => y === vals[0])) return vals[0];
     if (vals.every((y, i) => y === r.lo + i)) return toE(r);
     const lo = Math.min(...vals), hi = Math.max(...vals);
+    // piecewise linear with few pieces (min, max, clamp, relu, steps, ternaries with linear branches):
+    // f = lin_0(x) + sum_p [x >= start_p] (lin_p - lin_{p-1})(x), each indicator digitwise (n - 1 products).
+    // Intermediate values may wrap mod t; the result is exact because it lies in range.
+    {
+      // pieces: greedy maximal runs of constant slope
+      const pcs = []; let st = 0; while (st < vals.length) { let en = st; if (en + 1 < vals.length) { const sl = vals[en + 1] - vals[en]; en++; while (en + 1 < vals.length && vals[en + 1] - vals[en] === sl) en++; } pcs.push(st); st = en + 1; }
+      const lin = (p) => { const a0 = pcs[p], b0 = Math.min(a0 + 1, (pcs[p + 1] ?? vals.length) - 1); const sl = b0 > a0 ? vals[b0] - vals[a0] : 0; return [sl, vals[a0] - sl * (r.lo + a0)]; };
+      const nInd = pcs.length - 1, nMul = pcs.slice(1).filter((_, q) => lin(q + 1)[0] !== lin(q)[0]).length;
+      if (pcs.length === 1 || (r.digits.length >= 2 && (nInd * (r.digits.length - 1) + nMul) <= 3 * r.digits.length + 2)) {
+        const x = toE(r).sym; const [s0, b0] = lin(0); let acc = s0 ? x.mul(s0).add(b0) : null; let c0 = s0 ? 0 : b0;
+        for (let p = 1; p < pcs.length; p++) { const [sp, bp] = lin(p), [sq, bq] = lin(p - 1); const ind = radixGt(r, r.lo + pcs[p] - 1); if (isNum(ind)) continue; // never on (start beyond the range)
+          const term = sp === sq ? ind.sym.mul(bp - bq) : ind.sym.mul(x.mul(sp - sq).add(bp - bq));
+          acc = acc ? acc.add(term) : term; }
+        if (!acc) return c0; if (c0) acc = acc.add(c0);
+        return mk(acc, lo, hi, 'piecewise'); } }
     const [d0, d1, d2] = r.digits; let sym;
     if (n === 1) sym = d0.map((a) => val(a));
     else if (n === 2) sym = table(d1, d0, (a, b) => val(a * B + b));
