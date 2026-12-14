@@ -54,7 +54,7 @@ impl Ctx {
             for i in 0..ell {
                 let q = self.qs[i]; let qi = big_q / q as u128; let qi_mod = (qi % q as u128) as u64;
                 let term = mulmod(c[i][j], inv(qi_mod, q), q) as u128;
-                x = (x + (term * qi) % big_q) % big_q; // term*qi < 2^126*... keep big_q < 2^76 for safety
+                x = (x + (term * qi) % big_q) % big_q; // term < 2^36, qi < 2^72
             }
             if x > big_q / 2 { x as i128 - big_q as i128 } else { x as i128 }
         }).collect()
@@ -66,7 +66,7 @@ struct Ct { c: Vec<Poly> } // c0 + c1 s (+ c2 s^2)
 fn main() {
     let n = 1usize << 12;
     let t: u64 = 65537; // t ≡ 1 mod 2N would give full slots; here just a plaintext modulus
-    let ell = 2usize; // two 36-bit limbs keep Q < 2^76 for exact u128 CRT
+    let ell = 3usize; // three 36-bit limbs keep Q < 2^108 for exact u128 CRT
     let qs = primes(36, n, ell);
     let plans = qs.iter().map(|&q| Plan::try_new(n, q).unwrap()).collect();
     let ctx = Ctx { n, t, qs: qs.clone(), plans };
@@ -99,12 +99,14 @@ fn main() {
         (b, a)
     }).collect();
     let decrypt_noise = |ct: &Ct| -> (Vec<i64>, f64) {
-        let mut acc = ct.c[0].clone(); let mut sp = s.clone();
-        for k in 1..ct.c.len() { acc = ctx.add(&acc, &ctx.mul(&ct.c[k], &sp)); sp = ctx.mul(&sp, &s); }
+        let l = ct.c[0].len(); let sl: Poly = s[..l].to_vec(); let mut acc = ct.c[0].clone(); let mut sp = sl.clone();
+        for k in 1..ct.c.len() { acc = ctx.add(&acc, &ctx.mul(&ct.c[k], &sp)); sp = ctx.mul(&sp, &sl); }
+        let l = acc.len();
         let v = ctx.centered(&acc);
         let m: Vec<i64> = v.iter().map(|x| x.rem_euclid(t as i128) as i64).collect();
         let maxv = v.iter().map(|x| x.unsigned_abs()).max().unwrap() as f64;
-        (m, (big_q as f64 / 2.0).log2() - maxv.log2()) // remaining budget in bits
+        let ql: f64 = qs[..l].iter().map(|&q| (q as f64).log2()).sum();
+        (m, ql - 1.0 - maxv.log2()) // remaining budget in bits
     };
     let tensor = |a: &Ct, b: &Ct| Ct { c: vec![ctx.mul(&a.c[0], &b.c[0]), ctx.add(&ctx.mul(&a.c[0], &b.c[1]), &ctx.mul(&a.c[1], &b.c[0])), ctx.mul(&a.c[1], &b.c[1])] };
     let relin = |ct: &Ct| -> Ct {
@@ -116,6 +118,48 @@ fn main() {
             let dp = ctx.from_signed(&d, ell);
             c0 = ctx.add(&c0, &ctx.mul(&dp, &ksk[i].0));
             c1 = ctx.add(&c1, &ctx.mul(&dp, &ksk[i].1));
+        }
+        Ct { c: vec![c0, c1] }
+    };
+    // BGV modulus switch: drop the top limb q_L; message is multiplied by q_L^{-1} mod t.
+    let modswitch = |ct: &Ct| -> Ct {
+        let l = ct.c[0].len(); let qt = qs[l - 1];
+        let c = ct.c.iter().map(|p| {
+            let co = ctx.to_coeff(p);
+            let tinv = inv(t % qt, qt);
+            // delta = t * [c * t^{-1}]_{q_L} (centered), so delta ≡ c mod q_L and delta ≡ 0 mod t
+            let delta: Vec<i64> = co[l - 1].iter().map(|&x| { let y = mulmod(x, tinv, qt) as i64; let y = if y > (qt / 2) as i64 { y - qt as i64 } else { y }; y * t as i64 }).collect();
+            let dl = ctx.from_signed(&delta, l - 1);
+            let mut out = Vec::new();
+            for i in 0..l - 1 {
+                let q = qs[i]; let qinv = inv(qt % q, q);
+                out.push(p[i].iter().zip(&dl[i]).map(|(a, d)| { let v = if a >= d { a - d } else { a + q - d }; mulmod(v, qinv, q) }).collect::<Vec<u64>>());
+            }
+            out
+        }).collect();
+        Ct { c }
+    };
+    // Relin keys for level ell-1 (Q' = q_0 q_1), built the same way.
+    let lq = ell - 1;
+    let big_q2: u128 = qs[..lq].iter().map(|&q| q as u128).product();
+    let ksk2: Vec<(Poly, Poly)> = (0..lq).map(|i| {
+        let qi_hat = big_q2 / qs[i] as u128;
+        let g: Vec<u64> = qs[..lq].iter().map(|&q| { let qh = (qi_hat % q as u128) as u64; let ih = inv((qi_hat % qs[i] as u128) as u64, qs[i]); mulmod(qh, ih % q, q) }).collect();
+        let a = ctx.uniform(&mut r, lq);
+        let e: Vec<i64> = (0..n).map(|_| r.cbd()).collect();
+        let te = ctx.scale(&ctx.from_signed(&e, lq), &tq[..lq].to_vec());
+        let sl: Poly = s[..lq].to_vec(); let s2l: Poly = s2[..lq].to_vec();
+        let b = ctx.add(&ctx.sub(&te, &ctx.mul(&a, &sl)), &ctx.scale(&s2l, &g));
+        (b, a)
+    }).collect();
+    let relin_l = |ct: &Ct| -> Ct {
+        let c2 = ctx.to_coeff(&ct.c[2]);
+        let mut c0 = ct.c[0].clone(); let mut c1 = ct.c[1].clone();
+        for i in 0..lq {
+            let d: Vec<i64> = c2[i].iter().map(|&x| x as i64).collect();
+            let dp = ctx.from_signed(&d, lq);
+            c0 = ctx.add(&c0, &ctx.mul(&dp, &ksk2[i].0));
+            c1 = ctx.add(&c1, &ctx.mul(&dp, &ksk2[i].1));
         }
         Ct { c: vec![c0, c1] }
     };
@@ -132,6 +176,16 @@ fn main() {
     for i in 0..n { if m1[i] == 0 { continue } for j in 0..n { let k = i + j; let v = m1[i] * m2[j]; if k < n { want[k] += v } else { want[k - n] -= v } } }
     let want: Vec<i64> = want.iter().map(|x| x.rem_euclid(t as i64)).collect();
     println!("after mul+relin: correct={} budget={:.1} bits (consumed {:.1})", d3 == want, b3, b1 - b3);
+    // Same with modulus switching first (standard BGV: switch, then multiply).
+    let s1 = modswitch(&c1); let s2_ = modswitch(&c2);
+    let (_, bs) = decrypt_noise(&s1);
+    let c4 = modswitch(&relin_l(&tensor(&s1, &s2_)));
+    let (d4, b4) = decrypt_noise(&c4);
+    // message factor: each modswitch multiplies by q_top^{-1} mod t
+    let f1 = inv(qs[2] % t, t); let f2 = inv(qs[1] % t, t);
+    let factor = mulmod(mulmod(f1, f1, t), f2, t);
+    let want4: Vec<i64> = want.iter().map(|&x| mulmod(x as u64, factor, t) as i64).collect();
+    println!("modswitch path: fresh budget at ell=3 {:.1}; after switch {:.1}; mul+relin+switch -> ell=1 budget {:.1}, correct={}", b1, bs, b4, d4 == want4);
     let reps = 20;
     let t0 = Instant::now(); for _ in 0..reps { let _ = tensor(&c1, &c2); } let tt = t0.elapsed().as_secs_f64() / reps as f64;
     let c3t = tensor(&c1, &c2);

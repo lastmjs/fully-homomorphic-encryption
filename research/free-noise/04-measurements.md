@@ -34,7 +34,8 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 
 ## Toy BGV noise (`bgv-toy/`, N = 2^12, t = 65537, two 36-bit limbs, no modulus switching)
 - Fresh budget 51.7 bits. After one multiplication + relinearization: correct, budget 10.4 bits (41.3 consumed).
-- With modulus switching and special primes, the consumption should drop toward the ≈ 28 bits per level heuristic. *To do: add mod-switch to the toy and measure.*
+- **With modulus switching** (three 36-bit limbs): fresh budget 87.8 bits. After one switch (ℓ = 2): 49.2 bits, i.e. a noise floor of ≈ 22 bits. After a multiplication, relinearization and a switch (ℓ = 1): 10.3 bits left (noise ≈ 25 bits), and the result decrypts correctly.
+- **Measured: a level costs ≈ 26 bits of modulus at t = 2^16, N = 2^12.** That confirms the ≈ 28 bits/level heuristic (≈ 30 at N = 2^16). One 36-bit limb gives one level; 50-bit limbs give about 1.7.
 
 ## Where the ladder stands, measured
 - Scalar TFHE word ops: ≈ 10⁹–10¹⁰×.
