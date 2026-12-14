@@ -1,0 +1,42 @@
+# Measurements on this CPU (2026-12-14)
+
+The machine has 12 threads and **no AVX-512** (the AVX2 paths ran). Every job ran under the memory-capped runner.
+
+## TFHE-rs v1.9 baseline (`baseline/`, default shortint parameters, 2+2 bits)
+| Quantity | Value |
+|---|---|
+| Keyswitch (single thread) | 3.22 ms |
+| Blind rotation / PBS (single thread) | 25.5 ms |
+| KS + PBS amortized, 12 threads | 6.53 ms |
+| FheUint64 add (12 threads) | **749 ms** |
+| FheUint64 mul (12 threads) | **11.9 s** |
+
+At ≈ 0.3 ns for a native 64-bit add, **today's scalar FHE word add is ≈ 2·10⁹× native** on this machine (≈ 2.5·10¹⁰× for mul). This is the honest starting point of the ladder.
+
+## RNS ring primitives at N = 2^16, 50-bit primes (`bench-h1/`, tfhe-ntt, single thread)
+| Primitive (per limb) | Time | Cycles per coefficient @ 3 GHz |
+|---|---|---|
+| Forward NTT | 637 µs | 29.2 |
+| Inverse NTT | 618 µs | 28 |
+| Pointwise mul-acc | 120 µs | 5.5 |
+| Add | 39 µs | 1.8 |
+
+Composed per-slot costs (32768 slots), in cycles per slot:
+
+| ℓ | ct add | pt-scalar mul | ct mul + relin (hybrid KS, dnum = 3) |
+|---|---|---|---|
+| 2 | 14 | 44 | 1254 |
+| 4 | 28 | 87 | 2990 |
+| 8 | 57 | 175 | 5626 |
+| 16 | 113 | 350 | 11252 |
+
+**Correction to note 03:** a ct-ct multiplication is ≈ 3·10³ cycles per slot at ℓ = 4, not ≈ 256. The NTTs inside key switching dominate (≈ 29 cycles per coefficient-limb, against my implicit ≈ 2). Lazy relinearization (tensor only, ≈ 4ℓ·5.5 ≈ 90 cycles per slot at ℓ = 4) therefore matters a lot.
+
+## Toy BGV noise (`bgv-toy/`, N = 2^12, t = 65537, two 36-bit limbs, no modulus switching)
+- Fresh budget 51.7 bits. After one multiplication + relinearization: correct, budget 10.4 bits (41.3 consumed).
+- With modulus switching and special primes, the consumption should drop toward the ≈ 28 bits per level heuristic. *To do: add mod-switch to the toy and measure.*
+
+## Where the ladder stands, measured
+- Scalar TFHE word ops: ≈ 10⁹–10¹⁰×.
+- Packed BGV, per slot: add ≈ 10–30×, plaintext mul ≈ 40–90×, ct mul ≈ 10³×, before refresh.
+- **For packed word arithmetic, add and scalar ops are already near the 10–100× rung.** The gap to near-native is carried by (i) ct-ct multiplications (≈ 10³) and (ii) refresh.

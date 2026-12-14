@@ -1,0 +1,13 @@
+[package]
+name = "bgv-toy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Minimal RNS BGV to measure noise budget per level and per-slot op costs at small ell.
+# NOT secure as written (toy RNG, no parameter checks); for measurement only.
+[dependencies]
+tfhe-ntt = { path = "../../../external/tfhe-rs/tfhe-ntt" }
+
+[profile.release]
+codegen-units = 1

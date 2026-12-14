@@ -1,0 +1,15 @@
+[package]
+name = "baseline"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# TFHE-rs is used from a local clone (external/, not committed) at commit 3de81d2 (v1.9.0).
+#   git clone https://github.com/zama-ai/tfhe-rs.git external/tfhe-rs && git -C external/tfhe-rs checkout 3de81d2
+[dependencies]
+tfhe = { path = "../external/tfhe-rs/tfhe", default-features = false, features = ["integer"] }
+rayon = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
