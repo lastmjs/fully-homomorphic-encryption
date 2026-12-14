@@ -49,3 +49,12 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 | 50-bit | 27.3 | 6.0 |
 
 **Per bit of modulus**, 31-bit primes are 0.65× the NTT cost and 0.5× the mul-acc cost. Since one level costs ≈ 26–30 bits, a **31-bit limb is about one level**, which makes it the natural unit. Projected ct-mul+relin at an equivalent modulus: ≈ 0.6× the 50-bit figures, i.e. **≈ 1.8·10³ cycles per slot for 4 levels of headroom.**
+
+## Published: functional bootstrapping (comparisons and LUTs) via CKKS
+| Work | Function | Amortized cost |
+|---|---|---|
+| Alexandru–Kim–Polyakov (ePrint 2024/1623) | 8-bit LUT | **0.75 ms per value** (≈ 2·10⁶ cycles) |
+| SI-BTS (ePrint 2024/1637) | 8-bit LUT on 2^12 ciphertexts | 3.75 ms (single thread, 128-bit) |
+| Dumezy–Alexandru–Polyakov et al. (2025/1301) | 16-bit LUT | 47.5× amortized speedup over AKP |
+
+**So a non-polynomial operation (comparison, branch) costs ≈ 10⁶× native, amortized.** This is the bottleneck for branchy code (the door-2 regime in note 05).
