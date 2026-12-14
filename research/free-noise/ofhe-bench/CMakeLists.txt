@@ -1,10 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
 project(ofhe_bench CXX)
 set(CMAKE_CXX_STANDARD 17)
-# Point OpenFHE_DIR at the local build (external/openfhe-development/build, not committed).
-find_package(OpenFHE CONFIG REQUIRED)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenFHE_CXX_FLAGS}")
-include_directories(${OPENMP_INCLUDES} ${OpenFHE_INCLUDE} ${OpenFHE_INCLUDE}/third-party/include ${OpenFHE_INCLUDE}/core ${OpenFHE_INCLUDE}/pke ${OpenFHE_INCLUDE}/binfhe)
-link_directories(${OpenFHE_LIBDIR} ${OPENMP_LIBRARIES})
+# Builds against an in-tree OpenFHE build (external/openfhe-development, not committed).
+set(O "$ENV{HOME}/development/fully-homomorphic-encryption/external/openfhe-development")
+find_package(OpenMP REQUIRED)
+include_directories(${O}/src/pke/include ${O}/src/core/include ${O}/src/binfhe/include
+                    ${O}/build/src/core ${O}/third-party/cereal/include ${O}/third-party/google-test/googletest/include)
+link_directories(${O}/build/lib)
+add_compile_options(-O3 -DMATHBACKEND=4)
 add_executable(ckks_boot ckks_boot.cpp)
-target_link_libraries(ckks_boot ${OpenFHE_SHARED_LIBRARIES})
+target_link_libraries(ckks_boot OPENFHEpke OPENFHEbinfhe OPENFHEcore OpenMP::OpenMP_CXX)
