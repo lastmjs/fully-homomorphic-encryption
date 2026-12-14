@@ -42,9 +42,13 @@ impl Drop for LCtx { fn drop(&mut self) {
 /// Key-switching key for s^2: per digit i, (b_i, a_i) over the L + 1 moduli, stored times R (Montgomery).
 pub struct Evk { b: Vec<Vec<Vec<u32>>>, a: Vec<Vec<Vec<u32>>>, alpha: usize } // [digit][modulus][coeff]
 /// Worker threads for the per-limb loops: FHE_THREADS (default 1, i.e. sequential), set once per process.
-pub fn threads_init() { static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| { let n = std::env::var("FHE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 256);
-        let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }); }
+/// With 1 (the default) no pool is made and loops run sequentially, so concurrent callers (async calls on the
+/// libuv pool) never queue behind one rayon worker.
+fn par() -> bool { static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| { let n = std::env::var("FHE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 256);
+        n > 1 && rayon::ThreadPoolBuilder::new().num_threads(n).build_global().is_ok() }) }
+fn pmap<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> { use rayon::prelude::*; if par() { (0..n).into_par_iter().map(f).collect() } else { (0..n).map(f).collect() } }
+fn pjoin<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) { if par() { rayon::join(a, b) } else { (a(), b()) } }
 #[derive(Clone)]
 pub struct LCt {
     pub parts: Vec<Vec<Vec<u32>>>, // parts x limbs x N, NTT form; limbs = level
@@ -289,12 +293,11 @@ impl LCtx {
         let common = sw.iter().all(|v| v.fac == sw[0].fac); let tfac = if common { sw[0].fac } else { 1 };
         let ops: Vec<(Cow<LCt>, i64)> = sw.into_iter().zip(&used).map(|(v, &i)| { let kk = mm(ks[i].rem_euclid(T as i64) as u32, mm(tfac as u32, tinv(v.fac as u64), T), T); (v, ctr(kk)) }).collect();
         let np = ops.iter().map(|o| o.0.parts.len()).max().unwrap();
-        use rayon::prelude::*; threads_init();
-        let limbs: Vec<Vec<Vec<u32>>> = (0..lo).into_par_iter().map(|j| { let m = self.ms[j]; let rmod = ((1u64 << 32) % m.q as u64) as u32;
+        let limbs: Vec<Vec<Vec<u32>>> = pmap(lo, |j| { let m = self.ms[j]; let rmod = ((1u64 << 32) % m.q as u64) as u32;
             let cs: Vec<u64> = ops.iter().map(|o| mm(o.1.rem_euclid(m.q as i64) as u32, rmod, m.q) as u64).collect(); // k R: mont(x k R) = x k
             (0..np).map(|pi| { let mut acc = vec![0u64; N];
                 for (o, &cr) in ops.iter().zip(&cs) { if let Some(p) = o.0.parts.get(pi) { mac_c(&mut acc, &p[j], cr, m) } }
-                reduce_u64(&acc, m) }).collect() }).collect();
+                reduce_u64(&acc, m) }).collect() });
         let mut parts: Vec<Vec<Vec<u32>>> = vec![vec![]; np];
         for l1 in limbs { for (pi, v) in l1.into_iter().enumerate() { parts[pi].push(v) } }
         let a = LCt { parts, fac: tfac };
@@ -380,12 +383,12 @@ impl LCtx {
             if let Some(b) = self.to_level_fac(y, lo, mm(fo, tinv(fxi as u64), T)) { return (self.to_level_fac(x, lo, fxi).unwrap(), b) }
             let a = self.to_level_fac(x, lo, fxi).unwrap(); let kk = mm(fo, tinv(mm(fxi, fyi, T) as u64), T);
             let mut a2 = self.mul_const(&a, ctr(kk)); a2.fac = mm(fxi, kk, T); (Cow::Owned(a2), self.to_level_fac(y, lo, fyi).unwrap()) }).collect();
-        let parts: Vec<Vec<Vec<u32>>> = { use rayon::prelude::*; threads_init();
-            let limbs: Vec<[Vec<u32>; 3]> = (0..lo).into_par_iter().map(|j| { let m = self.ms[j]; let (mut o0, mut o1, mut o2) = (vec![0u64; N], vec![0u64; N], vec![0u64; N]);
+        let parts: Vec<Vec<Vec<u32>>> = {
+            let limbs: Vec<[Vec<u32>; 3]> = pmap(lo, |j| { let m = self.ms[j]; let (mut o0, mut o1, mut o2) = (vec![0u64; N], vec![0u64; N], vec![0u64; N]);
                 for (a, b) in &pairs { let (a0, a1, b0, b1) = (&a.parts[0][j], &a.parts[1][j], &b.parts[0][j], &b.parts[1][j]);
                     mac2(&mut o0, &mut o1, a0, b0, b1, m); mac2(&mut o2, &mut o1, a1, b1, b0, m); }
                 let r3 = (m.r2 as u128 * ((1u128 << 32) % m.q as u128) % m.q as u128) as u64; // R^3 mod q
-                [reduce_u64_c(&o0, m, r3), reduce_u64_c(&o1, m, r3), reduce_u64_c(&o2, m, r3)] }).collect();
+                [reduce_u64_c(&o0, m, r3), reduce_u64_c(&o1, m, r3), reduce_u64_c(&o2, m, r3)] });
             let mut p = vec![vec![], vec![], vec![]]; for [a, b, c] in limbs { p[0].push(a); p[1].push(b); p[2].push(c) } p };
         debug_assert!(pairs.iter().all(|(a, b)| mm(a.fac, b.fac, T) == fo));
         self.relin_sw(&LCt { parts, fac: fo }, k)
@@ -423,16 +426,15 @@ impl LCtx {
     fn key_switch(&self, dpoly: &[Vec<u32>], k: &Evk, add0: Option<&[Vec<u32>]>, add1: Option<&[Vec<u32>]>, merge: bool) -> [Vec<Vec<u32>>; 2] {
         let (l, lv, al) = (dpoly.len(), self.levels(), self.pp.len());
         let idx: Vec<usize> = (0..l).chain(lv..lv + al).collect(); // moduli in use: q_0..q_{l-1}, then P's primes
-        let mut acc0: Vec<Vec<u64>> = idx.iter().map(|_| vec![0u64; N]).collect(); let mut acc1 = acc0.clone(); // sums of < 2q terms
-        use rayon::prelude::*; threads_init();
+        let mut acc: Vec<(Vec<u64>, Vec<u64>)> = idx.iter().map(|_| (vec![0u64; N], vec![0u64; N])).collect(); // sums of < 2q terms
         for g in 0..l.div_ceil(al) {
             let grp: Vec<usize> = (g * al..((g + 1) * al).min(l)).collect();
             // y_i = [c * N^-1 * Qhat_i^-1]_{q_i} from the unnormalized inverse NTT (N c); Qhat_i = prod of the other group primes
-            let ys: Vec<Vec<u32>> = grp.par_iter().map(|&i| { let q = self.qs[i]; let m = self.ms[i];
+            let ys: Vec<Vec<u32>> = pmap(grp.len(), |gi| { let i = grp[gi]; let q = self.qs[i]; let m = self.ms[i];
                 let qh = grp.iter().filter(|&&i2| i2 != i).fold(1u32, |a, &i2| mm(a, self.qs[i2] % q, q));
                 let w = mm(inv(N as u64, q as u64) as u32, inv(qh as u64, q as u64) as u32, q);
-                let _ = m; let mut d = dpoly[i].clone(); self.plans[i].inv(&mut d); scale_vec(&mut d, w, q); d }).collect();
-            acc0.par_iter_mut().zip(acc1.par_iter_mut()).zip(idx.par_iter()).for_each(|((a0, a1), &j)| {
+                let _ = m; let mut d = dpoly[i].clone(); self.plans[i].inv(&mut d); scale_vec(&mut d, w, q); d });
+            let body = |(a0, a1): &mut (Vec<u64>, Vec<u64>), j: usize| {
                 let m = self.ms[j]; let mut scratch;
                 let dn: &[u32] = if grp.contains(&j) { &dpoly[j] } else {
                     // d mod p_j = sum_i y_i * Qhat_i (mod p_j): exact integer up to a multiple of Q_g (cancels, see ksk)
@@ -442,35 +444,35 @@ impl LCtx {
                         mac_c(&mut a64, &ys[t], cr, m) }
                     scratch = reduce_u64(&a64, m); self.plans[j].fwd(&mut scratch); &scratch };
                 mac2(a0, a1, dn, &k.b[g][j], &k.a[g][j], m);
-            });
+            };
+            if par() { use rayon::prelude::*; acc.par_iter_mut().zip(idx.par_iter()).for_each(|(a, &j)| body(a, j)) } else { for (a, &j) in acc.iter_mut().zip(&idx) { body(a, j) } }
         }
-        let red = |acc: Vec<Vec<u64>>| -> Vec<Vec<u32>> { acc.par_iter().enumerate().map(|(slot, a)| reduce_u64(a, self.ms[idx[slot]])).collect() };
+        let (acc0, acc1): (Vec<Vec<u64>>, Vec<Vec<u64>>) = acc.into_iter().unzip();
+        let red = |acc: Vec<Vec<u64>>| -> Vec<Vec<u32>> { pmap(acc.len(), |slot| reduce_u64(&acc[slot], self.ms[idx[slot]])) };
         let md = |acc, add| if merge { self.mod_down_pq(&red(acc), l, add) } else { self.mod_down_p(&red(acc), l, add) };
-        let (o0, o1) = rayon::join(|| md(acc0, add0), || md(acc1, add1));
+        let (o0, o1) = pjoin(|| md(acc0, add0), || md(acc1, add1));
         [o0, o1]
     }
     /// (x - t r) / P per ciphertext limb (+ addend), r = [t^-1 x]_P by basis conversion from P's primes: the
     /// conversion overflow v P only adds t v (a multiple of t: noise, not message). x: limbs [q_0..q_{l-1}, P's].
     fn mod_down_p(&self, x: &[Vec<u32>], l: usize, add: Option<&[Vec<u32>]>) -> Vec<Vec<u32>> {
         let (lv, al) = (self.levels(), self.pp.len());
-        use rayon::prelude::*;
-        let rs: Vec<Vec<u32>> = (0..al).into_par_iter().map(|i| { let (j, p) = (lv + i, self.pp[i]); let m = self.ms[j];
+        let rs: Vec<Vec<u32>> = pmap(al, |i| { let (j, p) = (lv + i, self.pp[i]); let m = self.ms[j];
             let ph = self.pp.iter().enumerate().filter(|&(i2, _)| i2 != i).fold(1u32, |a, (_, &p2)| mm(a, p2 % p, p));
             let w = mm(mm(inv(N as u64, p as u64) as u32, inv(T as u64 % p as u64, p as u64) as u32, p), inv(ph as u64, p as u64) as u32, p);
-            let _ = m; let mut d = x[l + i].clone(); self.plans[j].inv(&mut d); scale_vec(&mut d, w, p); d }).collect();
-        (0..l).into_par_iter().map(|j| { let (m, q) = (self.ms[j], self.qs[j]);
+            let _ = m; let mut d = x[l + i].clone(); self.plans[j].inv(&mut d); scale_vec(&mut d, w, p); d });
+        pmap(l, |j| { let (m, q) = (self.ms[j], self.qs[j]);
             let mut a64 = vec![0u64; N];
             for i in 0..al { let ph = self.pp.iter().enumerate().filter(|&(i2, _)| i2 != i).fold(1u32, |a, (_, &p2)| mm(a, p2 % q, q));
                 let cr = mm(ph, ((1u64 << 32) % q as u64) as u32, q) as u64; mac_c(&mut a64, &rs[i], cr, m) }
             let mut rt = reduce_u64(&a64, m); self.plans[j].fwd(&mut rt);
             let pinv = inv(self.pp.iter().fold(1u32, |a, &p| mm(a, p % q, q)) as u64, q as u64) as u32; let tpinv = mm(T % q, pinv, q);
-            lincomb(add.map(|c| &c[j][..]), &x[j], pinv, &rt, tpinv, q) }).collect()
+            lincomb(add.map(|c| &c[j][..]), &x[j], pinv, &rt, tpinv, q) })
     }
     /// (P add + x - t r) / (P q_{l-1}) on limbs 0..l-2: key-switch output x (limbs [q_0..q_{l-1}, P's]) plus the
     /// ciphertext part `add`, divided by P and switched down one level in one step. r = [t^-1 y]_D by basis
     /// conversion from D = {q_{l-1}} + P's primes; the conversion overflow adds t v (noise).
     fn mod_down_pq(&self, x: &[Vec<u32>], l: usize, add: Option<&[Vec<u32>]>) -> Vec<Vec<u32>> {
-        use rayon::prelude::*;
         let (lv, al) = (self.levels(), self.pp.len());
         let pmod = |q: u32| self.pp.iter().fold(1u32, |a, &p| mm(a, p % q, q));
         // y on q limbs: x + P add (NTT domain); on P limbs y = x (P add = 0 there)
@@ -478,16 +480,16 @@ impl LCtx {
             lincomb(Some(&x[j]), &c[j], pm, &vec![0u32; N], 0, q) } } };
         let drop: Vec<(usize, usize)> = std::iter::once((l - 1, l - 1)).chain((0..al).map(|i| (lv + i, l + i))).collect(); // (modulus index, slot in x)
         let dm: Vec<u32> = drop.iter().map(|&(mi, _)| self.modulus(mi)).collect();
-        let rs: Vec<Vec<u32>> = drop.par_iter().enumerate().map(|(a, &(mi, slot))| { let d = dm[a];
+        let rs: Vec<Vec<u32>> = pmap(drop.len(), |a| { let (mi, slot) = drop[a]; let d = dm[a];
             let dh = dm.iter().enumerate().filter(|&(b, _)| b != a).fold(1u32, |acc, (_, &d2)| mm(acc, d2 % d, d));
             let w = mm(mm(inv(N as u64, d as u64) as u32, inv(T as u64 % d as u64, d as u64) as u32, d), inv(dh as u64, d as u64) as u32, d);
-            let mut v = if slot == l - 1 { yq(l - 1) } else { x[slot].clone() }; self.plans[mi].inv(&mut v); scale_vec(&mut v, w, d); v }).collect();
+            let mut v = if slot == l - 1 { yq(l - 1) } else { x[slot].clone() }; self.plans[mi].inv(&mut v); scale_vec(&mut v, w, d); v });
         // centered conversion: r = sum r_d D/d - v D with v = round(sum r_d / d), so |r| <= D/2 (+ rare f64 slack).
         // Without it the rounding term t r / D carries a bias up to t (alpha + 1): fine before a later switch, too
         // large when this division is the last one.
         let finv: Vec<f64> = dm.iter().map(|&d| 1.0 / d as f64).collect();
         let vr: Vec<u32> = (0..N).map(|i| { let f: f64 = rs.iter().zip(&finv).map(|(r, fi)| r[i] as f64 * fi).sum(); f.round() as u32 }).collect();
-        (0..l - 1).into_par_iter().map(|j| { let (m, q) = (self.ms[j], self.qs[j]);
+        pmap(l - 1, |j| { let (m, q) = (self.ms[j], self.qs[j]);
             let mut a64 = vec![0u64; N];
             for a in 0..drop.len() { let dh = dm.iter().enumerate().filter(|&(b, _)| b != a).fold(1u32, |acc, (_, &d2)| mm(acc, d2 % q, q));
                 let cr = mm(dh, ((1u64 << 32) % q as u64) as u32, q) as u64; mac_c(&mut a64, &rs[a], cr, m) }
@@ -495,7 +497,7 @@ impl LCtx {
             mac_c(&mut a64, &vr, crv, m);
             let mut rt = reduce_u64(&a64, m); self.plans[j].fwd(&mut rt);
             let dinv = inv(dm.iter().fold(1u32, |acc, &d| mm(acc, d % q, q)) as u64, q as u64) as u32; let tdinv = mm(T % q, dinv, q);
-            lincomb(None, &yq(j), dinv, &rt, tdinv, q) }).collect()
+            lincomb(None, &yq(j), dinv, &rt, tdinv, q) })
     }
     /// Slot permutation of the automorphism X -> X^g on NTT form at modulus index j (cached; public).
     fn aut_perm(&self, g: usize, j: usize) -> std::sync::Arc<Vec<u32>> {

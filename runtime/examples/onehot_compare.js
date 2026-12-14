@@ -15,6 +15,11 @@ const fn = (...ds) => { const s = [], eq = [];
 const plan = L_.compileLeveled(fn, { onehot: Object.fromEntries(Array.from({ length: 2 * D }, (_, i) => [i, [0, 7]])), arity: 2 * D });
 const cl = new L_.LClient(plan), sv = new L_.LServer(plan, cl.keys());
 const enc = [...Array.from({ length: D }, (_, d) => cl.encrypt(digits(A, d), { onehot: [0, 7] })), ...Array.from({ length: D }, (_, d) => cl.encrypt(digits(B, d), { onehot: [0, 7] }))];
+(async () => {
 sv.run(...enc); const t0 = process.hrtime.bigint(); const res = sv.run(...enc); const ms = Number(process.hrtime.bigint() - t0) / 1e6; const out = cl.decrypt(res);
+await sv.runAsync(...enc); const t1 = process.hrtime.bigint(); const out2 = cl.decrypt(await sv.runAsync(...enc)); const ms2 = Number(process.hrtime.bigint() - t1) / 1e6;
 let bad = 0; for (let i = 0; i < len; i++) if (out[i] !== Math.sign(A[i] - B[i])) bad++;
-console.log(`algebraic 24-bit compare: L = ${plan.levels}, depth ${plan.depth}, bad ${bad}, ${ms.toFixed(0)} ms per 16384 = ${(ms * 1e6 / len).toFixed(0)} ns/element`);
+for (let i = 0; i < len; i++) if (out2[i] !== out[i]) bad++;
+console.log(`algebraic 24-bit compare: L = ${plan.levels}, depth ${plan.depth}, bad ${bad}, run ${ms.toFixed(0)} ms = ${(ms * 1e6 / len).toFixed(0)} ns/element; runAsync (UV_THREADPOOL_SIZE=${process.env.UV_THREADPOOL_SIZE || 4}) ${ms2.toFixed(0)} ms = ${(ms2 * 1e6 / len).toFixed(0)} ns/element`);
+if (bad) process.exitCode = 1;
+})();

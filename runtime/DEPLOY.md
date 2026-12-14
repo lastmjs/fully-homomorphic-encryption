@@ -21,3 +21,4 @@
 ## Leveled routes
 `/leveled/keys` holds a plan and its evaluation keys in memory. The evaluation key is about 1–5 MiB; Galois keys, needed only if the plan uses `sum`, are 14–75 MiB. `MAX_LKEYS` (default 8) bounds how many key sets are held; the oldest is evicted. Size the instance's memory to match, and keep `MAX_BODY` above the Galois key size. Runs count against `MAX_SESSIONS` like `/run`. The server never receives a secret key.
 Stored leveled inputs (`PUT /leveled/col/<name>`, `.blv` files in `DATA_DIR`) count against `MAX_STORE`. A one-hot input over k values is k ciphertexts per 16384 elements, about 0.5 MiB each at L = 2–3.
+Leveled runs use the libuv pool: set `UV_THREADPOOL_SIZE` to the instance's vCPU count (default 4). Leave `FHE_THREADS` at 1 unless runs are few and large.

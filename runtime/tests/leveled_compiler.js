@@ -67,3 +67,14 @@ refuse('lut f returns non-integer', () => compileLeveled((x) => x.lut(0, 3, (v) 
     { onehot: { 0: [0, 7], 1: [0, 7] }, encodeOpts: { 0: { onehot: [0, 7] }, 1: { onehot: [0, 7] } } });
   refuse('one-hot output domain too small', () => L_.compileLeveled((x, y) => L_.table(x, y, (a, b) => a + b, [0, 3]), { onehot: { 0: [0, 7], 1: [0, 7] } }));
 }
+// runAsync gives the same result as run (concurrent evaluation on the libuv pool)
+(async () => { const L_ = require(path.join(__dirname, '../node-addon/leveled.js'));
+  const A = ints(20000, -6, 6), B = ints(20000, -6, 6);
+  const progs = [['compare + select + sum', (a, b) => { const d = a.sub(b); return L_.select(d.lut(-12, 12, (x) => x > 0), a.mul(b), d).add(a.sum()); }, {}, [A, B], {}],
+    ['one-hot tables', (x, y) => L_.table(L_.table(x, y, (p, q) => Math.sign(p - q), [-1, 1]), y, (s, q) => s * q), { onehot: { 0: [-6, 6], 1: [-6, 6] } }, [A, B], { onehot: [-6, 6] }]];
+  for (const [name, fn, opts, ins, eo] of progs) { const plan = L_.compileLeveled(fn, opts); const cl = new L_.LClient(plan), sv = new L_.LServer(plan, cl.keys());
+    const enc = ins.map((x) => cl.encrypt(x, opts.onehot ? eo : undefined)); const r1 = cl.decrypt(sv.run(...enc)), r2 = cl.decrypt(await sv.runAsync(...enc));
+    console.log(r1.every((v, i) => v === r2[i]) ? `ok runAsync matches run (${name})` : `FAIL runAsync differs (${name})`); }
+  const plan = L_.compileLeveled((x) => x.mul(x)); const cl = new L_.LClient(plan), sv = new L_.LServer(plan, cl.keys());
+  try { await sv.runAsync({ length: 3, blocks: [Buffer.from('junk')] }); console.log('FAIL runAsync accepted junk'); } catch (e) { console.log('ok runAsync rejects junk:', e.message.slice(0, 50)); }
+})();

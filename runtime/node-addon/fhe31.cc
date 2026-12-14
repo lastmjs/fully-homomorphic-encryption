@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <cstddef>
 #include <vector>
+#include <functional>
+#include <string>
 extern "C" {
 struct Ctx; struct EVec;
 Ctx* bgv_new(); uint32_t bgv_param_t(); uint32_t bgv_param_ell(); Ctx* bgv_new_from_key(const uint8_t*, size_t); uint8_t* bgv_export_key(const Ctx*, size_t*); void bgv_free_ctx(Ctx*); EVec* bgv_encrypt(Ctx*, const int32_t*, size_t); void bgv_free(EVec*); size_t bgv_len(const EVec*); size_t bgv_bytes(const EVec*); size_t bgv_nblocks(const EVec*);
@@ -194,6 +196,23 @@ static napi_value LContext(napi_env env, napi_callback_info info) {
     bool pub = false; if (argc >= 2) napi_get_value_bool(env, a[1], &pub);
     return wrapT(env, pub ? lbgv_new_public(lv) : lbgv_new(lv), &LCTX_TAG, finLCtx, 0, "levels must be in [2, 13]"); }
 static LCtx* lctx(napi_env env, napi_value v) { return argT<LCtx>(env, v, &LCTX_TAG); }
+// Async variants (lXxxAsync -> Promise): the Rust call runs on the libuv pool (UV_THREADPOOL_SIZE threads), so
+// independent operations of a plan run concurrently. Every JS wrapper the call reads is referenced until it ends.
+struct Job { napi_async_work work; napi_deferred def; std::function<LCt*()> fn; LCt* res = nullptr; std::vector<napi_ref> refs; };
+static void jobExec(napi_env, void* d) { auto* j = static_cast<Job*>(d); j->res = j->fn(); }
+static void jobDone(napi_env env, napi_status, void* d) { auto* j = static_cast<Job*>(d);
+    for (auto r : j->refs) napi_delete_reference(env, r);
+    if (j->res) { napi_value v; if (napi_create_external(env, j->res, finLCt, reinterpret_cast<void*>(size_t(lbgv_parts(j->res)) * lbgv_level(j->res) * LN * 4), &v) == napi_ok) {
+            int64_t a; napi_adjust_external_memory(env, int64_t(size_t(lbgv_parts(j->res)) * lbgv_level(j->res) * LN * 4), &a); napi_type_tag_object(env, v, &LCT_TAG); napi_resolve_deferred(env, j->def, v); }
+        else { lbgv_free(j->res); napi_value m, e; napi_create_string_utf8(env, "external", NAPI_AUTO_LENGTH, &m); napi_create_error(env, nullptr, m, &e); napi_reject_deferred(env, j->def, e); } }
+    else { napi_value m, e; napi_create_string_utf8(env, "leveled operation rejected (levels exhausted, mismatched operands, or bad input)", NAPI_AUTO_LENGTH, &m); napi_create_error(env, nullptr, m, &e); napi_reject_deferred(env, j->def, e); }
+    napi_delete_async_work(env, j->work); delete j; }
+template <bool A> static napi_value finish(napi_env env, const std::vector<napi_value>& keep, std::function<LCt*()> fn) {
+    if (!A) return wrapLCt(env, fn());
+    auto* j = new Job(); j->fn = std::move(fn);
+    for (auto v : keep) { napi_ref r; if (napi_create_reference(env, v, 1, &r) == napi_ok) j->refs.push_back(r); }
+    napi_value promise, name; napi_create_promise(env, &j->def, &promise); napi_create_string_utf8(env, "fhe31", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(env, nullptr, name, jobExec, jobDone, j, &j->work); napi_queue_async_work(env, j->work); return promise; }
 static LCt* lct(napi_env env, napi_value v) { return argT<LCt>(env, v, &LCT_TAG); }
 static napi_value LExportKey(napi_env env, napi_callback_info info) { napi_value a[1]; args(env, info, a, 1); LCtx* c = lctx(env, a[0]); if (!c) return err(env, "expected a leveled context"); size_t n = 0; uint8_t* p = lbgv_export_key(c, &n); return bufOut(env, p, n, true); }
 static napi_value LEvk(napi_env env, napi_callback_info info) { napi_value a[1]; args(env, info, a, 1); LCtx* c = lctx(env, a[0]); if (!c) return err(env, "expected a leveled context"); size_t n = 0; uint8_t* p = lbgv_evk(c, &n); return bufOut(env, p, n, false); }
@@ -211,18 +230,18 @@ static napi_value LDecrypt(napi_env env, napi_callback_info info) {
     napi_value ab, out; void* d; if (napi_create_arraybuffer(env, size_t(n) * 4, &d, &ab) != napi_ok) return err(env, "alloc");
     if (!lbgv_decrypt(c, x, static_cast<int32_t*>(d), n)) return err(env, "cannot decrypt (keyless context or malformed)");
     napi_create_typedarray(env, napi_int32_array, n, ab, 0, &out); return out; }
-static napi_value LMul(napi_env env, napi_callback_info info) {
+template <bool A> static napi_value LMulT(napi_env env, napi_callback_info info) {
     napi_value a[4]; if (args(env, info, a, 4) < 4) return err(env, "lMul(ctx, x, y, evk)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]); Evk* e = argT<Evk>(env, a[3], &EVK_TAG);
-    if (!c || !x || !y || !e) return err(env, "lMul(ctx, x, y, evk)"); return wrapLCt(env, lbgv_mul(c, x, y, e)); }
+    if (!c || !x || !y || !e) return err(env, "lMul(ctx, x, y, evk)"); return finish<A>(env, {a[0], a[1], a[2], a[3]}, [=] { return lbgv_mul(c, x, y, e); }); }
 // lDot(ctx, [x...], [y...], evk): sum x_i y_i with a single relinearization
-static napi_value LDot(napi_env env, napi_callback_info info) {
+template <bool A> static napi_value LDotT(napi_env env, napi_callback_info info) {
     napi_value a[4]; if (args(env, info, a, 4) < 4) return err(env, "lDot(ctx, xs, ys, evk)"); LCtx* c = lctx(env, a[0]); Evk* e = argT<Evk>(env, a[3], &EVK_TAG);
     bool ax = false, ay = false; napi_is_array(env, a[1], &ax); napi_is_array(env, a[2], &ay); uint32_t nx = 0, ny = 0;
     if (!c || !e || !ax || !ay || napi_get_array_length(env, a[1], &nx) != napi_ok || napi_get_array_length(env, a[2], &ny) != napi_ok || nx != ny || nx == 0 || nx > (1u << 20)) return err(env, "lDot(ctx, xs, ys, evk): equal-length non-empty arrays");
-    std::vector<const LCt*> px(nx), py(nx);
-    for (uint32_t i = 0; i < nx; i++) { napi_value v; napi_get_element(env, a[1], i, &v); px[i] = lct(env, v); napi_get_element(env, a[2], i, &v); py[i] = lct(env, v);
-        if (!px[i] || !py[i]) return err(env, "lDot: every element must be a leveled ciphertext"); }
-    return wrapLCt(env, lbgv_dot(c, px.data(), py.data(), nx, e)); }
+    std::vector<const LCt*> px(nx), py(nx); std::vector<napi_value> keep{a[0], a[3]};
+    for (uint32_t i = 0; i < nx; i++) { napi_value v, w; napi_get_element(env, a[1], i, &v); px[i] = lct(env, v); napi_get_element(env, a[2], i, &w); py[i] = lct(env, w);
+        if (!px[i] || !py[i]) return err(env, "lDot: every element must be a leveled ciphertext"); if (A) { keep.push_back(v); keep.push_back(w); } }
+    return finish<A>(env, keep, [=] { return lbgv_dot(c, px.data(), py.data(), nx, e); }); }
 static const napi_type_tag LPL_TAG = {0x6c626776706c6e21ULL, 0x3a4b5c6d7e8f90a1ULL};
 static void finLPl(node_api_basic_env env, void* d, void* hint) { int64_t a; napi_adjust_external_memory(env, -static_cast<int64_t>(reinterpret_cast<size_t>(hint)), &a); lbgv_free_plain(static_cast<LPlain*>(d)); }
 static bool i32Arg(napi_env env, napi_value v, int32_t** d, size_t* n) { napi_typedarray_type t; napi_value ab; size_t off; void* p;
@@ -251,15 +270,16 @@ static napi_value LGaloisKeys(napi_env env, napi_callback_info info) { napi_valu
 static napi_value LLoadGalois(napi_env env, napi_callback_info info) {
     napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lLoadGaloisKeys(ctx, bytes)"); LCtx* c = lctx(env, a[0]); void* d; size_t n;
     if (!c || !bytesArg(env, a[1], &d, &n)) return err(env, "lLoadGaloisKeys(ctx, Buffer)"); return wrapT(env, lbgv_load_galois(c, static_cast<uint8_t*>(d), n), &GK_TAG, finGk, n, "invalid Galois keys (or for other parameters)"); }
-static napi_value LSumSlots(napi_env env, napi_callback_info info) {
+template <bool A> static napi_value LSumSlotsT(napi_env env, napi_callback_info info) {
     napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lSumSlots(ctx, x, galoisKeys)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]); GKeys* g = argT<GKeys>(env, a[2], &GK_TAG);
-    if (!c || !x || !g) return err(env, "lSumSlots(ctx, x, galoisKeys)"); return wrapLCt(env, lbgv_sum_slots(c, x, g)); }
+    if (!c || !x || !g) return err(env, "lSumSlots(ctx, x, galoisKeys)"); return finish<A>(env, {a[0], a[1], a[2]}, [=] { return lbgv_sum_slots(c, x, g); }); }
 static napi_value LPoly(napi_env env, napi_callback_info info) {
     napi_value a[4]; if (args(env, info, a, 4) < 4) return err(env, "lPoly(ctx, x, Int32Array coeffs, evk)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]); Evk* e = argT<Evk>(env, a[3], &EVK_TAG); int32_t* d; size_t n;
     if (!c || !x || !e || !i32Arg(env, a[2], &d, &n)) return err(env, "lPoly(ctx, x, Int32Array coeffs, evk)"); return wrapLCt(env, lbgv_poly(c, x, d, n, e)); }
-static napi_value LLut(napi_env env, napi_callback_info info) {
+template <bool A> static napi_value LLutT(napi_env env, napi_callback_info info) {
     napi_value a[5]; if (args(env, info, a, 5) < 5) return err(env, "lLut(ctx, x, lo, Int32Array values, evk)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]); Evk* e = argT<Evk>(env, a[4], &EVK_TAG); int32_t* d; size_t n; int64_t lo;
-    if (!c || !x || !e || napi_get_value_int64(env, a[2], &lo) != napi_ok || !i32Arg(env, a[3], &d, &n)) return err(env, "lLut(ctx, x, lo, Int32Array values, evk)"); return wrapLCt(env, lbgv_lut(c, x, lo, d, n, e)); }
+    if (!c || !x || !e || napi_get_value_int64(env, a[2], &lo) != napi_ok || !i32Arg(env, a[3], &d, &n)) return err(env, "lLut(ctx, x, lo, Int32Array values, evk)");
+    std::vector<int32_t> vals(d, d + n); return finish<A>(env, {a[0], a[1], a[4]}, [=] { return lbgv_lut(c, x, lo, vals.data(), vals.size(), e); }); }
 static napi_value LMulScalar(napi_env env, napi_callback_info info) {
     napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lMulScalar(ctx, x, k)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]); int64_t k;
     if (!c || !x || napi_get_value_int64(env, a[2], &k) != napi_ok) return err(env, "lMulScalar(ctx, x, integer)"); return wrapLCt(env, lbgv_mul_scalar(c, x, k)); }
@@ -270,12 +290,13 @@ static napi_value LModSwitch(napi_env env, napi_callback_info info) {
     napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lModSwitch(ctx, x)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]);
     if (!c || !x) return err(env, "lModSwitch(ctx, x)"); return wrapLCt(env, lbgv_mod_switch(c, x)); }
 // lLinComb(ctx, [x...], Int32Array ks, c0, switch): c0 + sum k_i x_i
-static napi_value LLinComb(napi_env env, napi_callback_info info) {
+template <bool A> static napi_value LLinCombT(napi_env env, napi_callback_info info) {
     napi_value a[5]; if (args(env, info, a, 5) < 5) return err(env, "lLinComb(ctx, xs, Int32Array ks, c0, switch)"); LCtx* c = lctx(env, a[0]);
     bool ax = false; napi_is_array(env, a[1], &ax); uint32_t nx = 0; int32_t* ks; size_t nk; int64_t c0; bool sw = true;
     if (!c || !ax || napi_get_array_length(env, a[1], &nx) != napi_ok || nx == 0 || nx > (1u << 16) || !i32Arg(env, a[2], &ks, &nk) || nk != nx || napi_get_value_int64(env, a[3], &c0) != napi_ok || napi_get_value_bool(env, a[4], &sw) != napi_ok) return err(env, "lLinComb(ctx, xs, Int32Array ks (same length), c0, switch)");
-    std::vector<const LCt*> px(nx); for (uint32_t i = 0; i < nx; i++) { napi_value v; napi_get_element(env, a[1], i, &v); px[i] = lct(env, v); if (!px[i]) return err(env, "lLinComb: elements must be leveled ciphertexts"); }
-    return wrapLCt(env, lbgv_lin_comb(c, px.data(), ks, nx, c0, sw)); }
+    std::vector<const LCt*> px(nx); std::vector<napi_value> keep{a[0]};
+    for (uint32_t i = 0; i < nx; i++) { napi_value v; napi_get_element(env, a[1], i, &v); px[i] = lct(env, v); if (!px[i]) return err(env, "lLinComb: elements must be leveled ciphertexts"); if (A) keep.push_back(v); }
+    std::vector<int32_t> kv(ks, ks + nk); return finish<A>(env, keep, [=] { return lbgv_lin_comb(c, px.data(), kv.data(), nx, c0, sw); }); }
 static napi_value LAdd(napi_env env, napi_callback_info info) {
     napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lAdd(ctx, x, y)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]);
     if (!c || !x || !y) return err(env, "lAdd(ctx, x, y)"); return wrapLCt(env, lbgv_add(c, x, y)); }
@@ -284,9 +305,10 @@ static napi_value LInfo(napi_env env, napi_callback_info info) {
     napi_value o, v; napi_create_object(env, &o); napi_create_uint32(env, lbgv_level(x), &v); napi_set_named_property(env, o, "level", v);
     napi_create_uint32(env, lbgv_parts(x), &v); napi_set_named_property(env, o, "parts", v); return o; }
 static napi_value LSerialize(napi_env env, napi_callback_info info) { napi_value a[1]; args(env, info, a, 1); LCt* x = lct(env, a[0]); if (!x) return err(env, "expected a leveled ciphertext"); size_t n = 0; uint8_t* p = lbgv_serialize(x, &n); return bufOut(env, p, n, false); }
-static napi_value LDeserialize(napi_env env, napi_callback_info info) {
+template <bool A> static napi_value LDeserializeT(napi_env env, napi_callback_info info) {
     napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lDeserialize(ctx, bytes)"); LCtx* c = lctx(env, a[0]); void* d; size_t n;
-    if (!c || !bytesArg(env, a[1], &d, &n)) return err(env, "lDeserialize(ctx, Buffer)"); return wrapLCt(env, lbgv_deserialize(c, static_cast<uint8_t*>(d), n)); }
+    if (!c || !bytesArg(env, a[1], &d, &n)) return err(env, "lDeserialize(ctx, Buffer)"); uint8_t* p = static_cast<uint8_t*>(d);
+    return finish<A>(env, {a[0], a[1]}, [=] { return lbgv_deserialize(c, p, n); }); }
 static napi_value Module(napi_env env, napi_value exports) {
     // free (and wipe) this thread's context when the environment (main thread or worker) shuts down
     napi_add_env_cleanup_hook(env, [](void*) { if (G) { bgv_free_ctx(G); G = nullptr; } }, nullptr);
@@ -300,8 +322,8 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0},
         {"lContext", 0, LContext, 0, 0, 0, napi_default, 0}, {"lExportKey", 0, LExportKey, 0, 0, 0, napi_default, 0}, {"lEvk", 0, LEvk, 0, 0, 0, napi_default, 0},
         {"lLoadEvk", 0, LLoadEvk, 0, 0, 0, napi_default, 0}, {"lEncrypt", 0, LEncrypt, 0, 0, 0, napi_default, 0}, {"lDecrypt", 0, LDecrypt, 0, 0, 0, napi_default, 0},
-        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDot, 0, 0, 0, napi_default, 0}, {"lPoly", 0, LPoly, 0, 0, 0, napi_default, 0}, {"lLut", 0, LLut, 0, 0, 0, napi_default, 0}, {"lMulScalar", 0, LMulScalar, 0, 0, 0, napi_default, 0}, {"lSub", 0, LSub, 0, 0, 0, napi_default, 0}, {"lModSwitch", 0, LModSwitch, 0, 0, 0, napi_default, 0}, {"lLinComb", 0, LLinComb, 0, 0, 0, napi_default, 0}, {"lGaloisKeys", 0, LGaloisKeys, 0, 0, 0, napi_default, 0}, {"lLoadGaloisKeys", 0, LLoadGalois, 0, 0, 0, napi_default, 0}, {"lSumSlots", 0, LSumSlots, 0, 0, 0, napi_default, 0}, {"lEncodePlain", 0, LEncodePlain, 0, 0, 0, napi_default, 0}, {"lMulPlain", 0, LMulPlain, 0, 0, 0, napi_default, 0}, {"lAddPlain", 0, LAddPlain, 0, 0, 0, napi_default, 0}, {"lDotPlain", 0, LDotPlain, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
-        {"lSerialize", 0, LSerialize, 0, 0, 0, napi_default, 0}, {"lDeserialize", 0, LDeserialize, 0, 0, 0, napi_default, 0}};
+        {"lMul", 0, LMulT<false>, 0, 0, 0, napi_default, 0}, {"lMulAsync", 0, LMulT<true>, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDotT<false>, 0, 0, 0, napi_default, 0}, {"lDotAsync", 0, LDotT<true>, 0, 0, 0, napi_default, 0}, {"lPoly", 0, LPoly, 0, 0, 0, napi_default, 0}, {"lLut", 0, LLutT<false>, 0, 0, 0, napi_default, 0}, {"lLutAsync", 0, LLutT<true>, 0, 0, 0, napi_default, 0}, {"lMulScalar", 0, LMulScalar, 0, 0, 0, napi_default, 0}, {"lSub", 0, LSub, 0, 0, 0, napi_default, 0}, {"lModSwitch", 0, LModSwitch, 0, 0, 0, napi_default, 0}, {"lLinComb", 0, LLinCombT<false>, 0, 0, 0, napi_default, 0}, {"lLinCombAsync", 0, LLinCombT<true>, 0, 0, 0, napi_default, 0}, {"lGaloisKeys", 0, LGaloisKeys, 0, 0, 0, napi_default, 0}, {"lLoadGaloisKeys", 0, LLoadGalois, 0, 0, 0, napi_default, 0}, {"lSumSlots", 0, LSumSlotsT<false>, 0, 0, 0, napi_default, 0}, {"lSumSlotsAsync", 0, LSumSlotsT<true>, 0, 0, 0, napi_default, 0}, {"lEncodePlain", 0, LEncodePlain, 0, 0, 0, napi_default, 0}, {"lMulPlain", 0, LMulPlain, 0, 0, 0, napi_default, 0}, {"lAddPlain", 0, LAddPlain, 0, 0, 0, napi_default, 0}, {"lDotPlain", 0, LDotPlain, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
+        {"lSerialize", 0, LSerialize, 0, 0, 0, napi_default, 0}, {"lDeserialize", 0, LDeserializeT<false>, 0, 0, 0, napi_default, 0}, {"lDeserializeAsync", 0, LDeserializeT<true>, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;
 }
 NAPI_MODULE(fhe31, Module)

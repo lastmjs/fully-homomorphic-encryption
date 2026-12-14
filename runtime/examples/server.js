@@ -108,7 +108,7 @@ http.createServer(async (req, res) => {
     const server = lkeys.get(lm[2]); if (!server) { res.writeHead(404).end('unknown key id'); return; }
     if (active >= MAX_SESSIONS) { res.writeHead(503).end('busy'); return; }
     active++;
-    try { const ins = leveled.decodeRun(await readBody(req), undefined, readLcol); reply(200, leveled.encodeOut(server.run(...ins))); }
+    try { const ins = leveled.decodeRun(await readBody(req), undefined, readLcol); reply(200, leveled.encodeOut(await server.runAsync(...ins))); }
     catch (e) { if (!res.headersSent) res.writeHead(400).end(publicError(e)); }
     finally { active--; }
     return;

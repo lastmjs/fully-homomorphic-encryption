@@ -226,68 +226,93 @@ class LServer {
     this.gk = plan.usesSum ? n.lLoadGaloisKeys(this.ctx, keys.galois) : null;
     this.full = new Map();
   }
+  // Heavy native calls are yielded in batches ([[name, ...args], ...]); a driver answers them synchronously (run) or on
+  // the libuv pool (runAsync: a batch runs concurrently, and so do independent nodes).
   // sum_p [x = p] * (sum_q vals[p][q] [y = q]) for block i: one lazy-relin dot
-  #dotTable(xo, yo, i, ka, kb, vals, rowSwitch) { const c = this.ctx, xs = [], gs = [];
+  *#dotTable(xo, yo, i, ka, kb, vals, rowSwitch) { const c = this.ctx, xs = [], gs = [], need = [];
     for (let p = 0; p < ka; p++) { const row = vals.subarray(p * kb, (p + 1) * kb); if (!row.some((v) => v !== 0)) continue;
       const nz = []; for (let q = 0; q < kb; q++) if (row[q] !== 0) nz.push(q);
-      xs.push(xo[p][i]); gs.push(nz.length === 1 && row[nz[0]] === 1 ? yo[nz[0]][i] : n.lLinComb(c, yo.map((q) => q[i]), row, 0, rowSwitch)); } // a lone 1 is the indicator itself
+      xs.push(xo[p][i]); if (nz.length === 1 && row[nz[0]] === 1) gs.push(yo[nz[0]][i]); // a lone 1 is the indicator itself
+      else { need.push([gs.length, ['lLinComb', c, yo.map((q) => q[i]), row, 0, rowSwitch]]); gs.push(null); } }
     if (!xs.length) return n.lModSwitch(c, n.lMulScalar(c, xo[0][i], 0)); // f == 0 everywhere (same level as a product)
-    return n.lDot(c, xs, gs, this.evk); }
+    const got = yield need.map((x) => x[1]); need.forEach(([k], j) => { gs[k] = got[j]; });
+    return (yield [['lDot', c, xs, gs, this.evk]])[0]; }
+  // several sub-generators (e.g. one per block) advanced in lockstep, so their batches merge
+  *#all(gens) { const out = new Array(gens.length); let live = gens.map((g, i) => ({ g, i, next: g.next() }));
+    while (live.length) { const ask = [], who = [];
+      for (const L of live) { if (L.next.done) { out[L.i] = L.next.value; continue } for (const op of L.next.value) { ask.push(op); who.push(L); } }
+      live = live.filter((L) => !L.next.done); if (!live.length) break;
+      const got = ask.length ? yield ask : []; const per = new Map(live.map((L) => [L, []])); who.forEach((L, k) => per.get(L).push(got[k]));
+      for (const L of live) L.next = L.g.next(per.get(L)); }
+    return out; }
   #const(v) { if (!this.full.has(v)) this.full.set(v, new Int32Array(S).fill(v)); return this.full.get(v); }
-  run(...args) {
+  #prep(args) {
     const { plan } = this; if (args.length !== plan.arity) throw new Error(`expected ${plan.arity} inputs`);
-    const plain = new Set(plan.plainInputs); let len = null;
+    let len = null;
     for (let i = 0; i < args.length; i++) { const l = args[i] && args[i].length;
       if (!Number.isSafeInteger(l) || l < 1) throw new Error('bad input length'); if (len !== null && l !== len) throw new Error('all inputs must have the same length'); len = l; }
-    const nb = Math.ceil(len / S), val = new Map(), c = this.ctx;
+    return { len, nb: Math.ceil(len / S) }; }
+  *#node(s, a, args, len, nb, st) {
+    const { plan } = this, c = this.ctx, self = this;
     const blk = (v, i) => (v.bcast ? v.blocks[0] : v.blocks[i]);
-    const map2 = (x, y, f) => ({ blocks: Array.from({ length: x.bcast && y.bcast ? 1 : nb }, (_, i) => f(blk(x, i), blk(y, i))), bcast: x.bcast && y.bcast });
-    const map1 = (x, f) => ({ blocks: x.blocks.map(f), bcast: x.bcast });
-    let mask = null;
-    for (const s of plan.order) {
-      const a = s.args.map((x) => val.get(x)); let r;
-      switch (s.op) {
-        case 'ohinput': { const e = args[s.index], d = plan.onehot[s.index];
-          if (!e || !e.onehot || e.onehot.lo !== d[0] || e.onehot.k !== d[1] - d[0] + 1 || e.parts.length !== e.onehot.k) throw new Error(`input ${s.index} must be one-hot over [${d[0]}, ${d[1]}]`);
-          r = { oh: e.parts.map((p) => { if (!Array.isArray(p.blocks) || p.blocks.length !== nb) throw new Error('input block count mismatch');
-            return p.blocks.map((b) => { const x = n.lDeserialize(c, b); if (n.lInfo(x).level !== plan.levels) throw new Error('inputs must be fresh encryptions for this plan'); return x; }); }), bcast: false }; break; }
-        case 'ohmap': r = { blocks: Array.from({ length: nb }, (_, i) => n.lLinComb(c, a[0].oh.map((p) => p[i]), s.extra.vals, 0, true)), bcast: false }; break;
-        case 'ohmapoh': { const { vals, lo, hi, sw } = s.extra; // sw: see the depth model
-          r = { oh: Array.from({ length: hi - lo + 1 }, (_, t) => { const ind = Int32Array.from(vals, (u) => (u === lo + t ? 1 : 0));
-            return Array.from({ length: nb }, (_, i) => n.lLinComb(c, a[0].oh.map((p) => p[i]), ind, 0, sw)); }), bcast: false }; break; }
-        case 'ohgen': { const { ka, kb, vals, lo, hi } = s.extra;
-          r = { oh: Array.from({ length: hi - lo + 1 }, (_, t) => { const ind = Int32Array.from(vals, (u) => (u === lo + t ? 1 : 0));
-            return Array.from({ length: nb }, (_, i) => this.#dotTable(a[0].oh, a[1].oh, i, ka, kb, ind, s.extra.rowSwitch)); }), bcast: false }; break; }
-        case 'oh2': { const { ka, kb, vals, rowSwitch } = s.extra;
-          r = { blocks: Array.from({ length: nb }, (_, i) => this.#dotTable(a[0].oh, a[1].oh, i, ka, kb, vals, rowSwitch)), bcast: false }; break; }
-        case 'input': { const e = args[s.index]; if (!Array.isArray(e.blocks) || e.blocks.length !== nb) throw new Error('input block count mismatch');
-          r = { blocks: e.blocks.map((b) => n.lDeserialize(c, b)), bcast: false }; for (const b of r.blocks) if (n.lInfo(b).level !== plan.levels) throw new Error('inputs must be fresh encryptions for this plan'); break; }
-        case 'plain': { const p = Int32Array.from(args[s.index]); r = { plain: Array.from({ length: nb }, (_, i) => { const q = new Int32Array(S); q.set(p.subarray(i * S, Math.min((i + 1) * S, len))); return n.lEncodePlain(c, q); }), bcast: false }; break; }
-        case 'add': case 'sub': {
-          const fn = s.op === 'add' ? n.lAdd : n.lSub;
-          if (a[0].plain || a[1].plain) throw new Error('add/sub with a plaintext array: not supported yet (use addc for constants)');
-          r = map2(a[0], a[1], (x, y) => fn(c, x, y)); break; }
-        case 'mul': {
-          if (a[0].plain || a[1].plain) { const [e, p] = a[0].plain ? [a[1], a[0]] : [a[0], a[1]]; r = { blocks: Array.from({ length: nb }, (_, i) => n.lMulPlain(c, blk(e, i), p.plain[i])), bcast: false }; }
-          else r = map2(a[0], a[1], (x, y) => n.lMul(c, x, y, this.evk)); break; }
-        case 'scale': r = map1(a[0], (x) => { const y = n.lMulScalar(c, x, s.extra); return Math.abs(s.extra) > 1 ? n.lModSwitch(c, y) : y; }); break;
-        case 'addc': r = map1(a[0], (x) => n.lAddPlain(c, x, this.#const(s.extra))); break;
-        case 'lut': r = map1(a[0], (x) => n.lLut(c, x, s.extra.lo, s.extra.vals, this.evk)); break;
-        case 'sum': {
-          let blocks = a[0].blocks;
-          if (plan.info.get(s).mask && len % S !== 0) { // zero the padding slots of the last block (one level, like the plan assumed)
-            if (!mask) { const m = new Int32Array(S); m.fill(1, 0, len - (nb - 1) * S); mask = n.lEncodePlain(c, m); }
-            const one = n.lEncodePlain(c, this.#const(1));
-            blocks = blocks.map((b, i) => n.lMulPlain(c, b, i === nb - 1 ? mask : one));
-          }
-          let tot = null; for (const b of blocks) { const t = n.lSumSlots(c, b, this.gk); tot = tot ? n.lAdd(c, tot, t) : t; }
-          r = { blocks: [n.lModSwitch(c, tot)], bcast: true }; break; }
-      }
-      val.set(s, r);
+    const each = (k, f) => Array.from({ length: k }, (_, i) => f(i));
+    const fresh = (x) => { if (n.lInfo(x).level !== plan.levels) throw new Error('inputs must be fresh encryptions for this plan'); return x; };
+    switch (s.op) {
+      case 'ohinput': { const e = args[s.index], d = plan.onehot[s.index];
+        if (!e || !e.onehot || e.onehot.lo !== d[0] || e.onehot.k !== d[1] - d[0] + 1 || e.parts.length !== e.onehot.k) throw new Error(`input ${s.index} must be one-hot over [${d[0]}, ${d[1]}]`);
+        for (const p of e.parts) if (!Array.isArray(p.blocks) || p.blocks.length !== nb) throw new Error('input block count mismatch');
+        const flat = yield e.parts.flatMap((p) => p.blocks.map((b) => ['lDeserialize', c, b])); flat.forEach(fresh);
+        return { oh: e.parts.map((_, t) => flat.slice(t * nb, (t + 1) * nb)), bcast: false }; }
+      case 'input': { const e = args[s.index]; if (!e || !Array.isArray(e.blocks) || e.blocks.length !== nb) throw new Error('input block count mismatch');
+        const blocks = yield e.blocks.map((b) => ['lDeserialize', c, b]); blocks.forEach(fresh); return { blocks, bcast: false }; }
+      case 'plain': { const p = Int32Array.from(args[s.index]); return { plain: each(nb, (i) => { const q = new Int32Array(S); q.set(p.subarray(i * S, Math.min((i + 1) * S, len))); return n.lEncodePlain(c, q); }), bcast: false }; }
+      case 'ohmap': return { blocks: yield each(nb, (i) => ['lLinComb', c, a[0].oh.map((p) => p[i]), s.extra.vals, 0, true]), bcast: false };
+      case 'ohmapoh': { const { vals, lo, hi, sw } = s.extra; const k = hi - lo + 1; // sw: see the depth model
+        const flat = yield each(k * nb, (z) => { const t = Math.floor(z / nb), i = z % nb; return ['lLinComb', c, a[0].oh.map((p) => p[i]), Int32Array.from(vals, (u) => (u === lo + t ? 1 : 0)), 0, sw]; });
+        return { oh: each(k, (t) => flat.slice(t * nb, (t + 1) * nb)), bcast: false }; }
+      case 'ohgen': { const { ka, kb, vals, lo, hi, rowSwitch } = s.extra; const k = hi - lo + 1;
+        const flat = yield* self.#all(each(k * nb, (z) => { const t = Math.floor(z / nb), i = z % nb; return self.#dotTable(a[0].oh, a[1].oh, i, ka, kb, Int32Array.from(vals, (u) => (u === lo + t ? 1 : 0)), rowSwitch); }));
+        return { oh: each(k, (t) => flat.slice(t * nb, (t + 1) * nb)), bcast: false }; }
+      case 'oh2': { const { ka, kb, vals, rowSwitch } = s.extra; return { blocks: yield* self.#all(each(nb, (i) => self.#dotTable(a[0].oh, a[1].oh, i, ka, kb, vals, rowSwitch))), bcast: false }; }
+      case 'add': case 'sub': { const fn = s.op === 'add' ? n.lAdd : n.lSub;
+        if (a[0].plain || a[1].plain) throw new Error('add/sub with a plaintext array: not supported yet (use addc for constants)');
+        const b = a[0].bcast && a[1].bcast; return { blocks: each(b ? 1 : nb, (i) => fn(c, blk(a[0], i), blk(a[1], i))), bcast: b }; }
+      case 'mul': {
+        if (a[0].plain || a[1].plain) { const [e, p] = a[0].plain ? [a[1], a[0]] : [a[0], a[1]]; return { blocks: each(nb, (i) => n.lMulPlain(c, blk(e, i), p.plain[i])), bcast: false }; }
+        const b = a[0].bcast && a[1].bcast; return { blocks: yield each(b ? 1 : nb, (i) => ['lMul', c, blk(a[0], i), blk(a[1], i), this.evk]), bcast: b }; }
+      case 'scale': return { blocks: a[0].blocks.map((x) => { const y = n.lMulScalar(c, x, s.extra); return Math.abs(s.extra) > 1 ? n.lModSwitch(c, y) : y; }), bcast: a[0].bcast };
+      case 'addc': return { blocks: a[0].blocks.map((x) => n.lAddPlain(c, x, this.#const(s.extra))), bcast: a[0].bcast };
+      case 'lut': return { blocks: yield a[0].blocks.map((x) => ['lLut', c, x, s.extra.lo, s.extra.vals, this.evk]), bcast: a[0].bcast };
+      case 'sum': {
+        let blocks = a[0].blocks;
+        if (plan.info.get(s).mask && len % S !== 0) { // zero the padding slots of the last block (one level, like the plan assumed)
+          if (!st.mask) { const m = new Int32Array(S); m.fill(1, 0, len - (nb - 1) * S); st.mask = n.lEncodePlain(c, m); }
+          const one = n.lEncodePlain(c, this.#const(1));
+          blocks = blocks.map((b, i) => n.lMulPlain(c, b, i === nb - 1 ? st.mask : one));
+        }
+        const ts = yield blocks.map((b) => ['lSumSlots', c, b, this.gk]);
+        let tot = ts[0]; for (let i = 1; i < ts.length; i++) tot = n.lAdd(c, tot, ts[i]);
+        return { blocks: [n.lModSwitch(c, tot)], bcast: true }; }
     }
-    const o = val.get(plan.out);
-    const blocks = o.bcast ? Array.from({ length: nb }, () => o.blocks[0]) : o.blocks;
-    return { length: len, blocks: blocks.map((b) => n.lSerialize(b)) };
+    throw new Error(`unknown op ${s.op}`);
+  }
+  #output(o, len, nb) { const blocks = o.bcast ? Array.from({ length: nb }, () => o.blocks[0]) : o.blocks; return { length: len, blocks: blocks.map((b) => n.lSerialize(b)) }; }
+  /** Evaluate the plan synchronously. */
+  run(...args) {
+    const { len, nb } = this.#prep(args), val = new Map(), st = {};
+    for (const s of this.plan.order) { const g = this.#node(s, s.args.map((x) => val.get(x)), args, len, nb, st);
+      let r = g.next(); while (!r.done) r = g.next(r.value.map(([f, ...xs]) => n[f](...xs))); val.set(s, r.value); }
+    return this.#output(val.get(this.plan.out), len, nb);
+  }
+  /** Evaluate the plan with independent operations running concurrently on the libuv pool (UV_THREADPOOL_SIZE). */
+  async runAsync(...args) {
+    const { len, nb } = this.#prep(args), val = new Map(), st = {};
+    for (const s of this.plan.order) val.set(s, (async () => {
+      const g = this.#node(s, await Promise.all(s.args.map((x) => val.get(x))), args, len, nb, st);
+      let r = g.next(); while (!r.done) r = g.next(await Promise.all(r.value.map(([f, ...xs]) => n[f + 'Async'](...xs)))); return r.value; })());
+    // settle every node (no unhandled rejections), then report the first failure
+    const all = await Promise.allSettled([...val.values()]); const bad = all.find((x) => x.status === 'rejected'); if (bad) throw bad.reason;
+    return this.#output(await val.get(this.plan.out), len, nb);
   }
 }
 
