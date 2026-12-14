@@ -113,3 +113,4 @@ Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't inc
   - (a) Refresh with a tiny modulus: LWE-style batch refresh with ℓ = 1–2 limbs (note 02). Liu–Wang–style amortization is asymptotically Õ(1) per slot but has huge constants.
   - (b) Cut the CtS/StC rotation count by keeping data in coefficient form between refreshes (slot-less programs).
   - (c) Multi-core: ≈ 16 cores in parallel gives ≈ 3 µs per slot of wall-clock throughput. **On a 64-core AWS box, ≈ 1 µs per slot of throughput is within reach of engineering alone**, with no new idea (memory permitting).
+- **Caveat on (c):** that counts FHE on 64 cores against Node on 1 core. Per-core efficiency stays ≈ 50× off the target. (c) helps a single-threaded Node app's *latency*, not the per-core ratio the goal is about.
