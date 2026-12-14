@@ -12,6 +12,8 @@ const leveled = require('../node-addon/leveled.js');
 //   POST /leveled/keys        body = leveled.encodeKeys(plan, keys) -> 32-hex key id (plan + evaluation keys held in memory)
 //   POST /leveled/run/<id>    body = leveled.encodeRun(plan, inputs) -> leveled.encodeOut(result)
 // At most MAX_LKEYS key sets are held (the oldest is evicted); DELETE /leveled/keys/<id> drops one.
+//   PUT /leveled/col/<name>   body = leveled.encodeInput(client.encrypt(...)) -> stored (same quota as /col)
+//   a run input { stored: '<name>' } then reads it from the store (upload once, query many times).
 const MAX_LKEYS = +(process.env.MAX_LKEYS || 8); const lkeys = new Map();
 const srv = new Server();
 const MAX_DEGREE = Number(process.env.MAX_DEGREE || 12); // optional extra degree cap; the noise budget is always enforced
@@ -31,7 +33,9 @@ fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
   if (!st.isDirectory() || (process.getuid && st.uid !== process.getuid()) || (st.mode & 0o077)) throw new Error(`DATA_DIR ${DATA_DIR} must be a directory owned by this user with mode 0700`); }
 const NAME = /^[a-z0-9_-]{1,64}$/;
 const MAX_STORE = +(process.env.MAX_STORE || 8 * 1024 ** 3); // total bytes of stored columns
-const storeBytes = () => fs.readdirSync(DATA_DIR).filter((f) => f.endsWith('.bgs')).reduce((t, f) => t + fs.statSync(path.join(DATA_DIR, f)).size, 0);
+const storeBytes = () => fs.readdirSync(DATA_DIR).filter((f) => f.endsWith('.bgs') || f.endsWith('.blv')).reduce((t, f) => t + fs.statSync(path.join(DATA_DIR, f)).size, 0);
+const lcolPath = (name) => { if (!NAME.test(name)) throw new Error('bad column name'); return path.join(DATA_DIR, name + '.blv'); };
+const readLcol = (name) => { try { return fs.readFileSync(lcolPath(name)); } catch (e) { if (e.message === 'bad column name') throw e; throw new Error(`no such column: ${name}`); } };
 const colPath = (name) => { if (!NAME.test(name)) throw new Error('bad column name'); return path.join(DATA_DIR, name + '.bgs'); };
 const sessions = new Map(); // id -> { resolve, reply, timer }
 // Deep programs: POST /run  body = [u32 jsonLen][plan JSON][u32 len][seeded input]...  -> reply frame
@@ -104,11 +108,22 @@ http.createServer(async (req, res) => {
     const server = lkeys.get(lm[2]); if (!server) { res.writeHead(404).end('unknown key id'); return; }
     if (active >= MAX_SESSIONS) { res.writeHead(503).end('busy'); return; }
     active++;
-    try { const ins = leveled.decodeRun(await readBody(req)); reply(200, leveled.encodeOut(server.run(...ins))); }
+    try { const ins = leveled.decodeRun(await readBody(req), undefined, readLcol); reply(200, leveled.encodeOut(server.run(...ins))); }
     catch (e) { if (!res.headersSent) res.writeHead(400).end(publicError(e)); }
     finally { active--; }
     return;
   }
+  const lc = /^\/leveled\/col\/([a-z0-9_-]{1,64})$/.exec(req.url || '');
+  if (lc && req.method === 'PUT') {
+    try { const body = await readBody(req); leveled.checkInput(body);
+      let old = 0; try { old = fs.statSync(lcolPath(lc[1])).size; } catch {}
+      if (storeBytes() - old + body.length > MAX_STORE) { res.writeHead(507).end('column store quota exceeded'); return; }
+      const tmp = path.join(DATA_DIR, `.${crypto.randomBytes(12).toString('hex')}.tmp`);
+      fs.writeFileSync(tmp, body, { flag: 'wx', mode: 0o600 }); fs.renameSync(tmp, lcolPath(lc[1])); res.writeHead(204).end(); }
+    catch (e) { if (!res.headersSent) res.writeHead(400).end(publicError(e)); }
+    return;
+  }
+  if (lc && req.method === 'DELETE') { try { fs.unlinkSync(lcolPath(lc[1])); res.writeHead(204).end(); } catch { res.writeHead(404).end('no such column'); } return; }
   const cm = /^\/col\/([a-z0-9_-]{1,64})$/.exec(req.url || '');
   if (req.method === 'PUT' && cm) {
     try { const body = await readBody(req); EncryptedArray.fromBytes(body, true); /* validate before storing */

@@ -178,14 +178,19 @@ function reader(buf) { let o = 0; return { u8() { if (o + 1 > buf.length) throw 
 function decodeKeys(buf, opts) { const r = reader(buf); const jl = r.u32(); if (jl > 1 << 20) throw new Error('plan too large');
   const plan = fromJSON(JSON.parse(r.bytes(jl).toString()), opts); const evk = r.bytes(r.u32()); const galois = r.bytes(r.u32());
   if (!r.done()) throw new Error('trailing bytes'); return { plan, keys: { levels: plan.levels, evk, galois: galois.length ? galois : null } }; }
+// kind 3 = a stored input, by name: [u16 nameLen][name] (the server resolves it to a stored kind 0/2 input)
 function encodeRun(plan, inputs) { const plain = new Set(plan.plainInputs); const parts = [u32(inputs.length)];
-  inputs.forEach((x, i) => { if (x && x.onehot) { const lo = Buffer.alloc(4); lo.writeInt32LE(x.onehot.lo); parts.push(Buffer.from([2]), u32(x.length), lo, u32(x.parts.length));
+  inputs.forEach((x, i) => { if (x && typeof x.stored === 'string') { const nm = Buffer.from(x.stored); const l = Buffer.alloc(2); l.writeUInt16LE(nm.length); parts.push(Buffer.from([3]), l, nm); return; }
+    if (x && x.onehot) { const lo = Buffer.alloc(4); lo.writeInt32LE(x.onehot.lo); parts.push(Buffer.from([2]), u32(x.length), lo, u32(x.parts.length));
       for (const p of x.parts) { parts.push(u32(p.blocks.length)); for (const b of p.blocks) parts.push(u32(b.length), b); } return; }
     if (plain.has(i)) { const a = Int32Array.from(x); parts.push(Buffer.from([1]), u32(a.length), Buffer.from(a.buffer, a.byteOffset, a.byteLength)); }
     else { parts.push(Buffer.from([0]), u32(x.length), u32(x.blocks.length)); for (const b of x.blocks) parts.push(u32(b.length), b); } });
   return Buffer.concat(parts); }
-function decodeRun(buf, maxElems = 1 << 24) { const r = reader(buf); const k = r.u32(); if (k > 64) throw new Error('too many inputs'); const ins = [];
-  for (let i = 0; i < k; i++) { const kind = r.u8(), len = r.u32(); if (len < 1 || len > maxElems) throw new Error('bad length');
+function decodeRun(buf, maxElems = 1 << 24, resolve = null) { const r = reader(buf); const k = r.u32(); if (k > 64) throw new Error('too many inputs'); const ins = [];
+  for (let i = 0; i < k; i++) { const kind = r.u8();
+    if (kind === 3) { if (!resolve) throw new Error('stored inputs are not available here'); const nl = r.u8() | (r.u8() << 8); const name = r.bytes(nl).toString();
+      const one = decodeRun(Buffer.concat([u32(1), resolve(name)]), maxElems, null); ins.push(one[0]); continue; }
+    const len = r.u32(); if (len < 1 || len > maxElems) throw new Error('bad length');
     if (kind === 1) { const b = r.bytes(len * 4); const a = new Int32Array(len); for (let j = 0; j < len; j++) a[j] = b.readInt32LE(4 * j); ins.push(a); }
     else if (kind === 2) { const lo = r.u32() | 0, k = r.u32(); if (k < 1 || k > 256) throw new Error('bad one-hot size'); const parts = [];
       for (let t = 0; t < k; t++) { const nb = r.u32(); if (nb !== Math.ceil(len / S)) throw new Error('bad block count'); const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); parts.push({ length: len, blocks }); }
@@ -193,6 +198,10 @@ function decodeRun(buf, maxElems = 1 << 24) { const r = reader(buf); const k = r
     else if (kind === 0) { const nb = r.u32(); if (nb !== Math.ceil(len / S)) throw new Error('bad block count'); const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); ins.push({ length: len, blocks }); }
     else throw new Error('bad input kind'); }
   if (!r.done()) throw new Error('trailing bytes'); return ins; }
+/** One input (encrypted, or one-hot encrypted) as bytes, for storing with PUT /leveled/col/<name>. */
+function encodeInput(x) { if (!x || !(x.onehot || x.blocks)) throw new Error('encodeInput: an encrypted input'); return encodeRun({ plainInputs: [] }, [x]).subarray(4); }
+/** Validates a stored input's structure (not its ciphertexts: those are checked when a plan uses them). */
+function checkInput(buf, maxElems) { const v = decodeRun(Buffer.concat([u32(1), buf]), maxElems, null)[0]; if (!v.onehot && !v.blocks) throw new Error('stored inputs must be encrypted'); return v; }
 function encodeOut(out) { const parts = [u32(out.length), u32(out.blocks.length)]; for (const b of out.blocks) parts.push(u32(b.length), b); return Buffer.concat(parts); }
 function decodeOut(buf) { const r = reader(buf); const length = r.u32(), nb = r.u32(); if (nb !== Math.ceil(length / S)) throw new Error('bad reply');
   const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); if (!r.done()) throw new Error('trailing bytes'); return { length, blocks }; }
@@ -281,4 +290,4 @@ class LServer {
   }
 }
 
-module.exports = { compileLeveled, fromJSON, select, table, ohDomain, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };
+module.exports = { compileLeveled, fromJSON, select, table, ohDomain, encodeInput, checkInput, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };
