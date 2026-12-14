@@ -428,7 +428,7 @@ class LServer {
     return out; }
   /** Store the offline half of a masked input (deserialized now, off the online path). One use each. */
   storeMask(off) { if (!this.masked) throw new Error('storeMask: keys were not made for masked inputs');
-    if (this.masks.size >= (this.maxMasks ?? 1024)) throw new Error('too many unused masks stored');
+    if (this.masks.size >= (this.maxMasks ?? 64)) throw new Error('too many unused masks stored');
     if (typeof off.id !== 'string' || this.masks.has(off.id) || this.usedMasks.has(off.id)) throw new Error('mask id missing or already seen');
     const top = this.plan.levels + 1, des = (b) => { const x = n.lDeserialize(this.ctx, b); if (n.lInfo(x).level !== top) throw new Error('mask must be a fresh encryption'); return x; };
     const nb = Math.ceil(off.length / S);

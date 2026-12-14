@@ -15,6 +15,8 @@ const leveled = require('../node-addon/leveled.js');
 //   PUT /leveled/col/<name>   body = leveled.encodeInput(client.encrypt(...)) -> stored (same quota as /col)
 //   a run input { stored: '<name>' } then reads it from the store (upload once, query many times).
 const MAX_LKEYS = +(process.env.MAX_LKEYS || 8); const lkeys = new Map();
+// Unused masked-upload masks held per key set (POST /leveled/mask/<id>); one one-hot mask block is a few MB in memory.
+const MAX_MASKS = +(process.env.MAX_MASKS || 48);
 const srv = new Server();
 const MAX_DEGREE = Number(process.env.MAX_DEGREE || 12); // optional extra degree cap; the noise budget is always enforced
 if (!Number.isInteger(MAX_DEGREE) || MAX_DEGREE < 1 || MAX_DEGREE > 12) throw new Error('MAX_DEGREE must be an integer in [1, 12]');
@@ -96,7 +98,7 @@ http.createServer(async (req, res) => {
     return;
   }
   if (req.method === 'POST' && req.url === '/leveled/keys') {
-    try { const { plan, keys } = leveled.decodeKeys(await readBody(req), { maxNodes: MAX_NODES }); const server = new leveled.LServer(plan, keys);
+    try { const { plan, keys } = leveled.decodeKeys(await readBody(req), { maxNodes: MAX_NODES }); const server = new leveled.LServer(plan, keys); server.maxMasks = MAX_MASKS;
       const id = crypto.randomBytes(16).toString('hex'); lkeys.set(id, server); while (lkeys.size > MAX_LKEYS) lkeys.delete(lkeys.keys().next().value);
       res.writeHead(200, { 'content-type': 'text/plain' }).end(id); }
     catch (e) { res.writeHead(400).end(publicError(e)); }
