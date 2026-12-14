@@ -155,5 +155,18 @@ The one exception is iO-based FHE, which is secure but impractical.</div>
 <li><b>Door 1</b> (a squarefree-order group with easy CDH and hard DL) would give the first practical noise-free FHE, at roughly 10<sup>3</sup>× slowdown. That is a 10<sup>5</sup>–10<sup>6</sup>× improvement on TFHE for word arithmetic. It remains the main noise-free research target, and it is an open problem.</li>
 <li><b>Near-native (10×)</b> also needs packing plus a refresh step that is cheap per slot. That is a separate research track (door 2), and both tracks are needed for the final goal.</li>
 </ol>
+
+<h2>9. Measurements on this machine (12 threads, AVX2)</h2>
+<table>
+<tr><th>Operation</th><th>Cost</th><th>≈ × native</th></tr>
+<tr><td>TFHE-rs FheUint64 add (12 threads)</td><td>749 ms</td><td>2·10<sup>9</sup></td></tr>
+<tr><td>TFHE-rs FheUint64 mul (12 threads)</td><td>11.9 s</td><td>2·10<sup>10</sup></td></tr>
+<tr><td>TFHE PBS, single thread</td><td>28.7 ms</td><td>—</td></tr>
+<tr><td>Packed BGV, N = 2<sup>16</sup>, ℓ = 4: ct add per slot</td><td>28 cycles</td><td>≈ 30</td></tr>
+<tr><td>… plaintext-scalar mul per slot</td><td>87 cycles</td><td>≈ 90</td></tr>
+<tr><td>… ct × ct mul + relin per slot</td><td>≈ 3000 cycles</td><td>≈ 3·10<sup>3</sup></td></tr>
+<tr><td>Modulus cost per multiplicative level (toy BGV)</td><td>≈ 26 bits</td><td>—</td></tr>
+</table>
+<p>Before refresh, packed arithmetic already sits at the 10–100× rung for additions and scalar operations. Ciphertext multiplications (≈ 10<sup>3</sup>×, dominated by the NTTs in key switching) and refresh (≈ 10<sup>4</sup>–10<sup>6</sup> cycles per slot, amortized over a few levels) carry the remaining gap. The ≈ 26 bits each level costs is the price of noise: log t + ½ log N plus a margin. A noise-free packed scheme would remove both that cost and the refresh.</p>
 <p class="small">Many citations are from abstracts or search summaries. Several key PDFs (on ePrint) were not reachable from this environment. Items marked [cited] should be checked against the full papers before publication.</p>
 </body></html>
