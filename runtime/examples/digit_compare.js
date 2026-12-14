@@ -19,7 +19,7 @@ function greater(c) {
   for (let i = D - 1; i >= 0; i--) {
     const g = gt(i);
     if (g) { const term = prefix ? fhe.mulAny(g, prefix) : g; result = result ? fhe.add(result, term) : term; }
-    const eq = H[i][cd[i]]; prefix = prefix ? fhe.mulAny(prefix, eq) : eq;
+    if (i > 0) { const eq = H[i][cd[i]]; prefix = prefix ? fhe.mulAny(prefix, eq) : eq; }
   }
   return fhe.sum(result);
 }
