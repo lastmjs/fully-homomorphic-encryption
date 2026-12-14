@@ -3,6 +3,7 @@
 //! Ciphertexts are stored in NTT form per limb. Plaintext slots: m ∈ Z_t^N via an NTT mod t.
 //! Decryption: m = [c0 + c1 s (+ c2 s^2)]_Q mod t (centered).
 use tfhe_ntt::prime32::Plan;
+pub mod chacha;
 
 pub const LOGN: usize = 14;
 pub const N: usize = 1 << LOGN;
@@ -60,7 +61,9 @@ pub struct Ctx {
 }
 
 /// An encrypted vector: `cts[k][part][limb][coeff]`, degree 1 (2 parts) or 2 (3 parts).
-pub struct EVec { pub len: usize, pub cts: Vec<Vec<Vec<Vec<u32>>>> }
+pub struct EVec { pub len: usize, pub cts: Vec<Vec<Vec<Vec<u32>>>>,
+    /// For fresh ordinary encryptions only: the 32-byte ChaCha20 seed each block's mask c1 was expanded from.
+    pub seeds: Option<Vec<[u8; 32]>> }
 
 impl Ctx {
     pub fn new() -> Ctx {
@@ -96,23 +99,30 @@ impl Ctx {
         p.into_iter().map(|x| if x > T / 2 { x as i64 - T as i64 } else { x as i64 }).collect()
     }
     /// Encrypt one block of N slots: c1 = a (uniform), c0 = -a s + t e + m.
-    fn encrypt_block(&mut self, m: &[i64]) -> Vec<Vec<Vec<u32>>> {
+    fn expand_mask(&self, seed: &[u8; 32]) -> Vec<Vec<u32>> {
+        (0..ELL).map(|l| { let mut nonce = [0u8; 12]; nonce[0] = l as u8; let mut st = chacha::Stream::new(*seed, nonce); let q = self.qs[l];
+            (0..N).map(|_| st.below(q)).collect() }).collect()
+    }
+    fn encrypt_block_seeded(&mut self, m: &[i64]) -> (Vec<Vec<Vec<u32>>>, [u8; 32]) {
         let pm = self.encode(m);
         let te: Vec<i64> = (0..N).map(|i| pm[i] + T as i64 * self.rng.cbd()).collect();
         let te = self.lift_ntt(&te);
+        let seed: [u8; 32] = core::array::from_fn(|_| self.rng.u32() as u8);
+        let mask = self.expand_mask(&seed);
         let mut c0 = vec![]; let mut c1 = vec![];
         for l in 0..ELL {
             let q = self.qs[l];
-            let a: Vec<u32> = (0..N).map(|_| self.rng.below(q)).collect();
+            let a: Vec<u32> = mask[l].clone();
             let mut as_ = vec![0u32; N]; self.plans[l].mul_accumulate(&mut as_, &a, &self.s[l]);
             c0.push((0..N).map(|i| { let v = te[l][i] as u64 + q as u64 - as_[i] as u64; (v % q as u64) as u32 }).collect());
             c1.push(a);
         }
-        vec![c0, c1]
+        (vec![c0, c1], seed)
     }
     pub fn encrypt(&mut self, m: &[i64]) -> EVec {
-        let cts = m.chunks(N).map(|c| self.encrypt_block(c)).collect::<Vec<_>>();
-        EVec { len: m.len(), cts: if cts.is_empty() { vec![self.encrypt_block(&[])] } else { cts } }
+        let blocks: Vec<&[i64]> = if m.is_empty() { vec![&[][..]] } else { m.chunks(N).collect() };
+        let (cts, seeds): (Vec<_>, Vec<_>) = blocks.into_iter().map(|c| self.encrypt_block_seeded(c)).unzip();
+        EVec { len: m.len(), cts, seeds: Some(seeds) }
     }
     /// Shared-mask encryption: SK*N slots per block in SK+1 polynomials (part 0 = a, parts 1..=SK = b_i).
     /// Linear ops (add, sum) act part-wise exactly as for ordinary ciphertexts.
@@ -129,7 +139,7 @@ impl Ctx {
             }
             cts.push(parts);
         }
-        EVec { len: m.len(), cts }
+        EVec { len: m.len(), cts, seeds: None }
     }
     /// Dot product of two shared-mask vectors. Output (one block): parts [aa', d_1..d_SK, e_1..e_SK] where block i
     /// decrypts as d_i + e_i s_i + (aa') s_i^2; slots of all blocks sum to <x, y>. The aa' term is shared by all i.
@@ -162,7 +172,7 @@ impl Ctx {
                 out[1 + i].push(d.iter().map(|&z| (z * r % qq) as u32).collect()); out[1 + SK + i].push(e.iter().map(|&z| (z * r % qq) as u32).collect());
             }
         }
-        EVec { len: SK * N, cts: vec![out] }
+        EVec { len: SK * N, cts: vec![out], seeds: None }
     }
     /// Decrypt a dot_shared result and sum all slots (centered mod t).
     pub fn decrypt_total_dot_shared(&self, v: &EVec) -> i64 {
@@ -243,7 +253,7 @@ impl Ctx {
                 match (a.get(p), b.get(p)) {
                     (Some(u), Some(v)) => u[l].iter().zip(&v[l]).map(|(&u, &v)| { let s = u + v; if s >= q { s - q } else { s } }).collect(),
                     (Some(u), None) => u[l].clone(), (None, Some(v)) => v[l].clone(), _ => unreachable!() } }).collect()).collect() }).collect();
-        EVec { len: x.len, cts }
+        EVec { len: x.len, cts, seeds: None }
     }
     /// Elementwise product of two degree-1 vectors -> degree-2 vector (no relinearization; key holder decrypts with s^2).
     pub fn mul(&self, x: &EVec, y: &EVec) -> Option<EVec> {
@@ -268,7 +278,7 @@ impl Ctx {
                 }
             }
             o }).collect();
-        Some(EVec { len: x.len, cts })
+        Some(EVec { len: x.len, cts, seeds: None })
     }
     /// Product of ciphertexts of any degrees (schoolbook tensor; degree adds). No relinearization:
     /// the key holder decrypts with powers of s. Correct while total noise < Q/2 (degree <= ~3 at ell = 3).
@@ -291,7 +301,7 @@ impl Ctx {
                         let f = mont(z * r, q, qn); dst[t] = (if f >= qq { f - qq } else { f }) as u32; } }
             }
             o }).collect();
-        EVec { len: x.len, cts }
+        EVec { len: x.len, cts, seeds: None }
     }
     /// Multiply by a plaintext vector (slotwise). Works for any degree.
     pub fn mul_plain(&self, x: &EVec, p: &[i64]) -> EVec {
@@ -300,13 +310,13 @@ impl Ctx {
             let pt = self.lift_ntt(&self.encode(&block));
             ct.iter().map(|part| (0..ELL).map(|l| { let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &part[l], &pt[l]); let q = self.qs[l]; for z in o.iter_mut() { *z %= q } o }).collect()).collect()
         }).collect();
-        EVec { len: x.len, cts }
+        EVec { len: x.len, cts, seeds: None }
     }
     /// Multiply every slot by a constant c (the constant polynomial c: scale all coefficients). Any degree.
     pub fn mul_scalar(&self, x: &EVec, c: i64) -> EVec {
         let cts = x.cts.iter().map(|ct| ct.iter().map(|part| (0..ELL).map(|l| { let q = self.qs[l] as u64; let cm = c.rem_euclid(q as i64) as u64; let sh = (cm << 32) / q; // Shoup
             part[l].iter().map(|&z| { let z = z as u64; let r = z * cm - ((z * sh) >> 32) * q; (if r >= q { r - q } else { r }) as u32 }).collect::<Vec<u32>>() }).collect()).collect()).collect();
-        EVec { len: x.len, cts }
+        EVec { len: x.len, cts, seeds: None }
     }
     /// Fused a*x + b with scalar a, b: one pass, Shoup multiply; b added to c0 only.
     pub fn affine_scalar(&self, x: &EVec, a: i64, b: i64) -> EVec {
@@ -317,13 +327,13 @@ impl Ctx {
             for (oi, &z) in o.iter_mut().zip(src) { let z = z as u64; let r = z * am - ((z * sh) >> 32) * q + bm; // < 3q
                 let r = if r >= q { r - q } else { r }; *oi = (if r >= q { r - q } else { r }) as u32; }
             o }).collect()).collect()).collect();
-        EVec { len: x.len, cts }
+        EVec { len: x.len, cts, seeds: None }
     }
     /// Add a constant c to every slot (NTT of the constant polynomial c is c in every position).
     pub fn add_scalar(&self, x: &EVec, c: i64) -> EVec {
         let cts = x.cts.iter().map(|ct| { let mut ct = ct.clone(); for l in 0..ELL { let q = self.qs[l]; let cm = c.rem_euclid(q as i64) as u32;
             for z in ct[0][l].iter_mut() { let s = *z + cm; *z = if s >= q { s - q } else { s } } } ct }).collect();
-        EVec { len: x.len, cts }
+        EVec { len: x.len, cts, seeds: None }
     }
     /// Add a plaintext vector (slotwise) to c0.
     pub fn add_plain(&self, x: &EVec, p: &[i64]) -> EVec {
@@ -332,7 +342,7 @@ impl Ctx {
             let pt = self.lift_ntt(&self.encode(&block));
             let mut c = ct.clone(); for l in 0..ELL { let q = self.qs[l]; for (z, &v) in c[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } c
         }).collect();
-        EVec { len: x.len, cts }
+        EVec { len: x.len, cts, seeds: None }
     }
     /// Sum of all elements, as one ciphertext whose *slots* sum to the answer (client finishes with decrypt_total).
     pub fn sum(&self, x: &EVec) -> EVec {
@@ -340,7 +350,7 @@ impl Ctx {
         let mut acc: Vec<Vec<Vec<u64>>> = (0..deg).map(|_| (0..ELL).map(|_| vec![0u64; N]).collect()).collect();
         for ct in &x.cts { for p in 0..ct.len() { for l in 0..ELL { let (o, s) = (&mut acc[p][l], &ct[p][l]); for i in 0..N { o[i] += s[i] as u64 } } } }
         let ct = acc.into_iter().map(|part| part.into_iter().enumerate().map(|(l, v)| { let q = self.qs[l] as u64; v.into_iter().map(|z| (z % q) as u32).collect() }).collect()).collect();
-        EVec { len: N, cts: vec![ct] }
+        EVec { len: N, cts: vec![ct], seeds: None }
     }
     /// <x, y>: fused Karatsuba tensor, Montgomery products, lazy u64 accumulators. Returns one degree-2
     /// ciphertext whose slots sum to the dot product (no relinearization; client decrypts with s^2).
@@ -368,7 +378,7 @@ impl Ctx {
             let v1: Vec<u64> = f[1][l].iter().zip(&v0).zip(&v2).map(|((z, a), b)| (z % qq + 2 * qq - a - b) % qq).collect();
             for (k, v) in [v0, v1, v2].into_iter().enumerate() { out[k].push(v.into_iter().map(|z| (z * r % qq) as u32).collect()); }
         }
-        EVec { len: N, cts: vec![out] }
+        EVec { len: N, cts: vec![out], seeds: None }
     }
 }
 
@@ -385,7 +395,34 @@ impl EVec {
             for part in ct { for limb in part { for &z in limb { o.extend_from_slice(&z.to_le_bytes()) } } } }
         o
     }
+    /// Compact form for fresh ciphertexts: magic "BGS1", header as BGV1, then per block a 32-byte seed and c0.
+    pub fn to_bytes_seeded(&self) -> Option<Vec<u8>> {
+        let seeds = self.seeds.as_ref()?;
+        let mut o = Vec::with_capacity(32 + self.cts.len() * (32 + ELL * N * 4));
+        o.extend_from_slice(b"BGS1"); for v in [T, ELL as u32, N as u32] { o.extend_from_slice(&v.to_le_bytes()) }
+        o.extend_from_slice(&(self.len as u64).to_le_bytes()); o.extend_from_slice(&(self.cts.len() as u64).to_le_bytes());
+        for (ct, sd) in self.cts.iter().zip(seeds) { o.extend_from_slice(sd); for limb in &ct[0] { for &z in limb { o.extend_from_slice(&z.to_le_bytes()) } } }
+        Some(o)
+    }
     /// Parses and validates (parameters must match this build; coefficients must be < q).
+    pub fn from_bytes_seeded(b: &[u8], ctx: &Ctx) -> Option<EVec> {
+        let rd4 = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
+        let rd8 = |i: usize| -> Option<u64> { Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?)) };
+        if b.get(0..4)? != b"BGS1" || rd4(4)? != T || rd4(8)? as usize != ELL || rd4(12)? as usize != N { return None }
+        let len = rd8(16)? as usize; let nb = rd8(24)? as usize; let mut pos = 32;
+        if nb == 0 || nb > (1 << 20) || len > nb * N { return None }
+        let mut cts = Vec::with_capacity(nb); let mut seeds = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            let seed: [u8; 32] = b.get(pos..pos + 32)?.try_into().ok()?; pos += 32;
+            let need = ELL * N * 4; let body = b.get(pos..pos + need)?; pos += need;
+            let mut it = body.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
+            let mut c0 = Vec::with_capacity(ELL);
+            for l in 0..ELL { let limb: Vec<u32> = (&mut it).take(N).collect(); if limb.iter().any(|&z| z >= ctx.qs[l]) { return None } c0.push(limb) }
+            cts.push(vec![c0, ctx.expand_mask(&seed)]); seeds.push(seed);
+        }
+        if pos != b.len() { return None }
+        Some(EVec { len, cts, seeds: Some(seeds) })
+    }
     pub fn from_bytes(b: &[u8], qs: &[u32; ELL]) -> Option<EVec> {
         let rd4 = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
         let rd8 = |i: usize| -> Option<u64> { Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?)) };
@@ -404,7 +441,7 @@ impl EVec {
             cts.push(ct);
         }
         if pos != b.len() { return None }
-        Some(EVec { len, cts })
+        Some(EVec { len, cts, seeds: None })
     }
 }
 
@@ -437,6 +474,11 @@ impl EVec {
 /// Serialize: returns a heap buffer (free with bgv_free_bytes) and writes its length.
 #[no_mangle] pub unsafe extern "C" fn bgv_serialize(v: *const EVec, out_len: *mut usize) -> *mut u8 {
     let b = (*v).to_bytes().into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 }
+/// Compact serialization of a fresh ciphertext (seed + c0); returns null if the vector is not fresh.
+#[no_mangle] pub unsafe extern "C" fn bgv_serialize_seeded(v: *const EVec, out_len: *mut usize) -> *mut u8 {
+    match (*v).to_bytes_seeded() { Some(b) => { let b = b.into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 } None => std::ptr::null_mut() } }
+#[no_mangle] pub unsafe extern "C" fn bgv_deserialize_seeded(c: *const Ctx, p: *const u8, len: usize) -> *mut EVec {
+    match EVec::from_bytes_seeded(std::slice::from_raw_parts(p, len), &*c) { Some(v) => Box::into_raw(Box::new(v)), None => std::ptr::null_mut() } }
 #[no_mangle] pub unsafe extern "C" fn bgv_free_bytes(p: *mut u8, len: usize) { if !p.is_null() { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len))) } }
 /// Deserialize (validating); returns null on any mismatch or malformed input.
 #[no_mangle] pub unsafe extern "C" fn bgv_deserialize(c: *const Ctx, p: *const u8, len: usize) -> *mut EVec {
@@ -486,6 +528,10 @@ mod tests {
         let dot: i64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
         assert_eq!(c.decrypt_total(&c.dot(&ex, &ey)), center(dot));
         let rt = EVec::from_bytes(&ex.to_bytes(), &c.qs).unwrap(); assert_eq!(c.decrypt(&rt), x);
+        let sb = ex.to_bytes_seeded().unwrap(); let nb = ex.cts.len(); assert_eq!(sb.len(), 32 + nb * (32 + ELL * N * 4)); assert_eq!(ex.to_bytes().len(), 32 + nb * (4 + 2 * ELL * N * 4));
+        let rs = EVec::from_bytes_seeded(&sb, &c).unwrap(); assert_eq!(c.decrypt(&rs), x);
+        let dsum = c.decrypt_total(&c.dot(&rs, &ey)); assert_eq!(dsum, center(x.iter().zip(&y).map(|(a, b)| a * b).sum()));
+        assert!(c.add(&ex, &ey).to_bytes_seeded().is_none());
         let mut bad = ex.to_bytes(); let k = bad.len() - 1; bad[k] = 0xff; assert!(EVec::from_bytes(&bad, &c.qs).is_none()); // top byte 0xff => coefficient >= q
         assert!(EVec::from_bytes(&ex.to_bytes()[..100], &c.qs).is_none());
         let m = c.mul(&ex, &ey).unwrap(); let dm = c.decrypt(&m); for i in 0..n { assert_eq!(dm[i], center(x[i] * y[i])) }

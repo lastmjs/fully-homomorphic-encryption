@@ -12,6 +12,7 @@ EVec* bgv_mul(const Ctx*, const EVec*, const EVec*); EVec* bgv_mul_plain(const C
 EVec* bgv_mul_scalar(const Ctx*, const EVec*, int64_t); EVec* bgv_add_scalar(const Ctx*, const EVec*, int64_t);
 EVec* bgv_affine_scalar(const Ctx*, const EVec*, int64_t, int64_t);
 uint8_t* bgv_serialize(const EVec*, size_t*); void bgv_free_bytes(uint8_t*, size_t); EVec* bgv_deserialize(const Ctx*, const uint8_t*, size_t);
+uint8_t* bgv_serialize_seeded(const EVec*, size_t*); EVec* bgv_deserialize_seeded(const Ctx*, const uint8_t*, size_t);
 void bgv_decrypt(const Ctx*, const EVec*, int32_t*); int64_t bgv_decrypt_total(const Ctx*, const EVec*);
 }
 static Ctx* G = nullptr;
@@ -51,20 +52,20 @@ static napi_value Affine(napi_env env, napi_callback_info info) {
     return wrap(env, bgv_affine_scalar(G, x, p, q));
 }
 static void freeBytes(napi_env, void* d, void* hint) { bgv_free_bytes(static_cast<uint8_t*>(d), reinterpret_cast<size_t>(hint)); }
-static napi_value Serialize(napi_env env, napi_callback_info info) {
+template <bool SEEDED> static napi_value SerializeT(napi_env env, napi_callback_info info) {
     napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "serialize(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "serialize expects an encrypted vector");
-    size_t n = 0; uint8_t* p = bgv_serialize(x, &n); napi_value buf;
+    size_t n = 0; uint8_t* p = SEEDED ? bgv_serialize_seeded(x, &n) : bgv_serialize(x, &n); if (!p) return err(env, "seeded form exists only for fresh encryptions"); napi_value buf;
     if (napi_create_external_buffer(env, n, p, freeBytes, reinterpret_cast<void*>(n), &buf) != napi_ok) {
         // runtimes that forbid external buffers: copy instead
         void* d; if (napi_create_buffer_copy(env, n, p, &d, &buf) != napi_ok) { bgv_free_bytes(p, n); return err(env, "buffer"); } bgv_free_bytes(p, n); }
     return buf;
 }
-static napi_value Deserialize(napi_env env, napi_callback_info info) {
+template <bool SEEDED> static napi_value DeserializeT(napi_env env, napi_callback_info info) {
     if (!G) return err(env, "call init first"); napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "deserialize(bytes)");
     void* d; size_t n; bool isbuf = false; napi_is_buffer(env, a[0], &isbuf);
     if (isbuf) { if (napi_get_buffer_info(env, a[0], &d, &n) != napi_ok) return err(env, "bad buffer"); }
     else { napi_typedarray_type t; napi_value ab; size_t off; if (napi_get_typedarray_info(env, a[0], &t, &n, &d, &ab, &off) != napi_ok || t != napi_uint8_array) return err(env, "deserialize expects a Buffer or Uint8Array"); }
-    EVec* v = bgv_deserialize(G, static_cast<uint8_t*>(d), n); if (!v) return err(env, "invalid or mismatched ciphertext bytes"); return wrap(env, v);
+    EVec* v = SEEDED ? bgv_deserialize_seeded(G, static_cast<uint8_t*>(d), n) : bgv_deserialize(G, static_cast<uint8_t*>(d), n); if (!v) return err(env, "invalid or mismatched ciphertext bytes"); return wrap(env, v);
 }
 static napi_value Sum(napi_env env, napi_callback_info info) { napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "sum(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "sum expects an encrypted vector"); return wrap(env, bgv_sum(G, x)); }
 static napi_value Decrypt(napi_env env, napi_callback_info info) {
@@ -83,7 +84,8 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"decryptTotal", 0, DecryptTotal, 0, 0, 0, napi_default, 0}, {"mul", 0, Mul, 0, 0, 0, napi_default, 0},
         {"mulPlain", 0, MulPlain, 0, 0, 0, napi_default, 0}, {"addPlain", 0, AddPlain, 0, 0, 0, napi_default, 0},
         {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0},
-        {"serialize", 0, Serialize, 0, 0, 0, napi_default, 0}, {"deserialize", 0, Deserialize, 0, 0, 0, napi_default, 0}};
+        {"serialize", 0, SerializeT<false>, 0, 0, 0, napi_default, 0}, {"deserialize", 0, DeserializeT<false>, 0, 0, 0, napi_default, 0},
+        {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;
 }
 NAPI_MODULE(fhe31, Module)

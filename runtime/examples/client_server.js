@@ -12,10 +12,10 @@ function readBody(req) { return new Promise((res, rej) => { const chunks = []; r
 const server = http.createServer(async (req, res) => {
   try {
     const body = await readBody(req);
-    const la = body.readUInt32LE(0); const A = fhe.deserialize(body.subarray(4, 4 + la));
+    const la = body.readUInt32LE(0); const A = fhe.deserializeSeeded(body.subarray(4, 4 + la));
     let out;
     if (req.url === '/sum') out = fhe.sum(A);
-    else if (req.url === '/dot') out = fhe.dot(A, fhe.deserialize(body.subarray(4 + la)));
+    else if (req.url === '/dot') out = fhe.dot(A, fhe.deserializeSeeded(body.subarray(4 + la)));
     else { res.writeHead(404).end(); return; }
     const bytes = fhe.serialize(out); res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(bytes);
   } catch (e) { res.writeHead(400).end(String(e.message)); }
@@ -39,14 +39,14 @@ server.listen(0, '127.0.0.1', async () => {
     const n = 1 << (+process.argv[2] || 16);
     const x = new Int32Array(n), y = new Int32Array(n);
     for (let i = 0; i < n; i++) { x[i] = (i * 7) % 20; y[i] = (i * 3) % 11; }
-    const X = fhe.serialize(fhe.encrypt(x)), Y = fhe.serialize(fhe.encrypt(y));
+    const ex = fhe.encrypt(x), X = fhe.serializeSeeded(ex), Y = fhe.serializeSeeded(fhe.encrypt(y)); const fullMB = fhe.serialize(ex).length / 1e6;
     const t0 = performance.now();
     const dotBytes = await post(port, '/dot', X, Y), sumBytes = await post(port, '/sum', X);
     const t = performance.now() - t0;
     const dot = fhe.decryptTotal(fhe.deserialize(dotBytes)), sum = fhe.decryptTotal(fhe.deserialize(sumBytes));
     let pd = 0, ps = 0; for (let i = 0; i < n; i++) { pd += x[i] * y[i]; ps += x[i]; }
     const T = 65537, c = (v) => { let r = ((v % T) + T) % T; return r > T / 2 ? r - T : r; };
-    console.log(`n=${n}: upload ${(X.length + Y.length) / 1e6} MB; round trips ${t.toFixed(1)} ms`);
+    console.log(`n=${n}: upload ${(X.length + Y.length) / 1e6} MB (seeded; full form would be ${(2 * fullMB).toFixed(2)} MB); round trips ${t.toFixed(1)} ms`);
     console.log(`dot ${dot} (plain ${c(pd)}) ${dot === c(pd) ? 'match' : 'MISMATCH'}; sum ${sum} (plain ${c(ps)}) ${sum === c(ps) ? 'match' : 'MISMATCH'}`);
     // malformed input is rejected
     const bad = Buffer.from(X); bad[bad.length - 1] = 0xff;
