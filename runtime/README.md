@@ -71,8 +71,8 @@ Mean, variance, covariance, correlation and a least-squares line over two encryp
 - Server time: 74.5 ms for 5 reductions × 2 channels.
 
 ## Client / server over HTTP (`examples/client_server.js`)
-- **Ciphertexts serialize** to a validated binary format (`serialize` / `deserialize`; magic, parameters, coefficient < q checks). Malformed or tampered bytes are rejected.
+- **Ciphertexts serialize** to a validated binary format (`serialize` / `deserialize`; magic, parameters, coefficient < q checks). Malformed bytes (wrong parameters, truncation, coefficients ≥ q) are rejected. **This is not integrity protection.** FHE ciphertexts are malleable by design, and an in-range modification decrypts to a different value undetected. Use TLS plus a MAC or signature over uploads, and verifiable computation if the server itself is untrusted for correctness.
 - In one script, an HTTP server on 127.0.0.1 receives ciphertext bytes, runs encrypted `dot` / `sum` with no key, and returns ciphertext bytes. The client decrypts.
-- Result: n = 2^16, 3.1 MB upload, both results match plain JS, tampered input rejected.
+- Result: n = 2^16, 3.1 MB upload, both results match plain JS; an out-of-range coefficient is rejected.
 - Size: ≈ 24 B per element (ℓ = 3) on the wire. The shared-mask format or ℓ = 2 shrink this; so would seeded masks for fresh uploads (≈ 2×).
 - **Deploying to AWS** is the same server code in its own process. I haven't done that: it needs your AWS account and your go-ahead for any resources it creates.
