@@ -33,3 +33,12 @@ Next step: measure the primitives (bench-h1), then build an actual small-ℓ BGV
 - **BFV bootstrapping via CKKS (ePrint 2024/109):** reports amortized time per coefficient; the table values weren't retrieved.
 
 **Reading.** Exact bootstrapping is still far heavier than CKKS for word-sized p. That points to the *CKKS-as-refresh-engine* route (Bae–Cheon–Kim–Stehlé style, and 2024/109): do exact arithmetic in BGV/BFV slots and refresh through a CKKS-based procedure. This is the most promising engineering route to the ≈ 10³-per-slot refresh in the note-03 estimate.
+
+## Levels per limb (standard BGV noise heuristics)
+- A multiplication followed by a modulus switch consumes ≈ log₂(t) + log₂(√N·c) bits of modulus, with c ≈ 10. For t = 65537 and N = 2^16, that is ≈ 17 + 8 + 3 ≈ **28 bits per level**.
+- With 50-bit limbs, each limb buys ≈ 1.8 levels. Fresh noise plus the decryption margin use ≈ 1 limb, and key switching needs special primes (k ≈ 1–2).
+- **ℓ = 4 gives ≈ 5 multiplicative levels; ℓ = 2 gives ≈ 2.**
+
+Plug this into the refresh accounting: with ℓ = 4, about 5 levels per refresh, and the refresh's own depth must fit inside the full modulus chain (CKKS-style refresh needs ≈ 8–12 levels of its own, so ℓ_refresh ≈ 8–10 during the refresh). **Refresh depth sets the full modulus size, and so the security parameter N**: at log Q ≈ 500–600 bits, N = 2^14–2^15 suffices for 128-bit security. Then computation runs at ℓ ≈ 4 near the bottom of the chain, which is cheap.
+
+**Plan to verify:** a small BGV implementation (Rust, tfhe-ntt) that measures the actual noise budget per level and the cost of add, mul and relin at ℓ = 2–4. This is the bench-h1 follow-up.
