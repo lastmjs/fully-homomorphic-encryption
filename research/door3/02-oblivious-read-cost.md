@@ -23,3 +23,5 @@ Producing the one-hot vector from an encrypted index needs comparisons (≈ log 
 - So **interactive ORAM is no better than the FHE scan at n = 2^20 for latency.** It wins only for larger n or batched access patterns.
 
 Door 3 has no cheap answer today in any model. It is likely the hardest of the three doors for "any Node app", which leans on hash maps and objects.
+
+**Linear-scan floor.** Any scan-based oblivious read touches the whole array, so it is memory-bandwidth bound: n·w bytes at ≈ 10 GB/s. For n = 2^20 eight-byte words, ≈ 0.8 ms (≈ 8·10³× native). SimplePIR-style LWE schemes run near this rate (≈ 10 GB/s, plaintext database plus client hint). The FHE scan here (≈ 2.8 GB/s over 48 B ciphertext words) is ≈ 20× above the floor because of ciphertext expansion. **Below the scan floor needs sublinear (DEPIR-type) access: door 3 proper.**
