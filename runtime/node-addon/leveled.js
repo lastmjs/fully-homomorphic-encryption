@@ -28,11 +28,13 @@
 //   add/sub/add-constant/neg: 0. A sum over a value whose padding slots may be nonzero first masks them (+1).
 const path = require('path');
 const n0 = require(path.join(__dirname, 'fhe31.node'));
-// FHE_JSPROF=1: count and time every native call (sync calls; async ones count their dispatch), printed at exit.
-const n = !process.env.FHE_JSPROF ? n0 : (() => { const st = {}, w = {};
+// FHE_JSPROF=1: count and time every native call (async ones from dispatch to completion, queueing included), printed
+// at exit. FHE_JSPROF=trace also keeps a timeline in globalThis.__fheTrace ([name, start ms, end ms]).
+const n = !process.env.FHE_JSPROF ? n0 : (() => { const st = {}, w = {}; const tr = process.env.FHE_JSPROF === 'trace' ? (globalThis.__fheTrace = []) : null;
   process.on('exit', () => { for (const [k, v] of Object.entries(st).sort((a, b) => b[1].ms - a[1].ms)) console.error(k.padEnd(18), String(v.c).padStart(7), v.ms.toFixed(1).padStart(10), 'ms'); });
   for (const k of Object.getOwnPropertyNames(n0)) { const f = n0[k]; w[k] = typeof f !== 'function' ? f : (...a) => { const t = process.hrtime.bigint(); const r = f(...a); const v = st[k] ??= { c: 0, ms: 0 };
-    v.c++; if (r && typeof r.then === 'function') return r.then((x) => { v.ms += Number(process.hrtime.bigint() - t) / 1e6; return x; }); v.ms += Number(process.hrtime.bigint() - t) / 1e6; return r; }; }
+    v.c++; if (r && typeof r.then === 'function') return r.then((x) => { const e = process.hrtime.bigint(); v.ms += Number(e - t) / 1e6; if (tr) tr.push([k, Number(t) / 1e6, Number(e) / 1e6]); return x; });
+    const e = process.hrtime.bigint(); v.ms += Number(e - t) / 1e6; if (tr) tr.push([k, Number(t) / 1e6, Number(e) / 1e6]); return r; }; }
   return w; })();
 const S = 16384, T = 65537, MAX_LEVELS = 13;
 
