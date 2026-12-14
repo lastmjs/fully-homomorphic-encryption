@@ -86,7 +86,7 @@ const isSym = (v) => v instanceof E || v instanceof U || v instanceof R || v ins
 const isNum = (v) => typeof v === 'number' || typeof v === 'boolean';
 const num = (v) => (typeof v === 'boolean' ? +v : v);
 
-function makeRuntime({ wrap, maxLength, radix = 16 }) {
+function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4 }) {
   const check = (lo, hi, what) => {
     if (!wrap && (lo < -HALF || hi > HALF)) throw wrapErr(`${what}: the value may lie in [${lo}, ${hi}], outside +-${HALF} (plaintext modulus ${T}), so it could wrap. Narrow the input ranges, rescale, or pass { wrap: true } for modular arithmetic`);
     return [Math.max(lo, -HALF), Math.min(hi, HALF)]; };
@@ -133,13 +133,19 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
       if (!sym) return 0;
     } else throw new FheError(`a function of an encrypted value with ${n} digits: at most 3 digits (B^3 values)`);
     return mk(sym, lo, hi, 'table'); };
+  const piecewiseOk = (r, f) => { const vals = []; for (let x = r.lo; x <= r.hi; x++) vals.push(num(f(x)));
+    const pcs = []; let st = 0; while (st < vals.length) { let en = st; if (en + 1 < vals.length) { const sl = vals[en + 1] - vals[en]; en++; while (en + 1 < vals.length && vals[en + 1] - vals[en] === sl) en++; } pcs.push(st); st = en + 1; }
+    const n = r.digits.length; return pcs.length === 1 || (n >= 2 && (pcs.length - 1) * (n - 1) + (pcs.length - 1) <= 3 * n + 2); };
   // digitwise comparison of a digit value with a constant: [x > c] as 0/1, n - 1 products
   const gtMemo = new WeakMap();
   const radixGt = (r, c) => { let m = gtMemo.get(r); if (!m) gtMemo.set(r, (m = new Map())); if (!m.has(c)) m.set(c, radixGt0(r, c)); return m.get(c); };
   const radixGt0 = (r, c) => { const u = c - r.lo; if (u < 0) return 1; if (u >= r.B ** r.digits.length - 1 || c >= r.hi) return 0;
     const cd = r.digits.map((_, k) => Math.floor(u / r.B ** k) % r.B);
-    let g = null; r.digits.forEach((d, k) => { const gt = d.map((z) => +(z > cd[k])); g = g ? gt.add(d.map((z) => +(z === cd[k])).mul(g)) : gt; });
-    return new E(g, 0, 1); };
+    // (gt, eq) per digit, combined as a balanced tree, high over low: gt = gt_h + eq_h gt_l, eq = eq_h eq_l (depth log2 n)
+    let ps = r.digits.map((d, k) => [d.map((z) => +(z > cd[k])), d.map((z) => +(z === cd[k]))]);
+    while (ps.length > 1) { const nx = []; for (let i = 0; i < ps.length; i += 2) { if (i + 1 === ps.length) { nx.push(ps[i]); continue; }
+        const [gl, el] = ps[i], [gh, eh] = ps[i + 1]; nx.push([gh.add(eh.mul(gl)), nx.length ? eh.mul(el) : null]); } ps = nx; } // (the lowest node is never a high side: no eq)
+    return new E(ps[0][0], 0, 1); };
   const radixEq = (r, c) => { const u = c - r.lo; if (u < 0 || c > r.hi || !Number.isInteger(c)) return 0;
     let g = null; r.digits.forEach((d, k) => { const e = d.map((z) => +(z === Math.floor(u / r.B ** k) % r.B)); g = g ? g.mul(e) : e; }); return new E(g, 0, 1); };
   // two digit values with the same layout: per-digit tables
@@ -157,9 +163,9 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     return null; };
   // a computed wide value as digits: cut here; the key holder re-encodes it (3 digits of a base >= radix)
   const digCache = new WeakMap();
-  const redigit = (e, lo = e.lo, hi = e.hi) => { // (over [lo, hi] containing e's range: two values can share a layout)
-    let mc = digCache.get(e); if (!mc) digCache.set(e, (mc = new Map())); const key = `${lo},${hi}`; if (mc.has(key)) return mc.get(key);
-    const n = hi - lo + 1; let B = radix; while (B ** 3 < n) B++;
+  const redigit = (e, lo = e.lo, hi = e.hi, B0 = 0) => { // (over [lo, hi] containing e's range: two values can share a layout)
+    let mc = digCache.get(e); if (!mc) digCache.set(e, (mc = new Map())); const key = `${lo},${hi},${B0}`; if (mc.has(key)) return mc.get(key);
+    const n = hi - lo + 1; let B = B0 || radix; if (!B0) while (B ** 3 < n) B++; // B0: a fixed base, any number of digits
     const nd = Math.max(1, Math.ceil(Math.log(n) / Math.log(B) - 1e-9));
     const r = new R(Array.from({ length: nd }, (_, k) => new LSym('digits', [e.sym], { lo: 0, hi: k === nd - 1 ? Math.min(B - 1, Math.floor((hi - lo) / B ** k)) : B - 1, B, off: lo, k })), B, lo, hi);
     mc.set(key, r); return r; };
@@ -210,6 +216,8 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     if (!(v instanceof U)) return v;
     if (v.base instanceof R) return radixTable(v.base, v.f);
     const b = v.base, n = b.hi - b.lo + 1;
+    // a raw input compared with constants (piecewise functions) goes in small digits: fewer one-hot ciphertexts to upload
+    if (n > 4 && b.sym.op === 'input' && inputRadix && inputRadix < radix) { const r = redigit(b, b.lo, b.hi, inputRadix); if (piecewiseOk(r, v.f)) return radixTable(r, v.f); }
     if (n > MAX_TABLE) return radixTable(redigit(b), v.f);
     // a wide table (about 2 sqrt(n) products, deep) vs digits: free for a raw input (the client encodes them), else a refresh
     if (n > (b.sym.op === 'input' ? 4 : 32) && !b.sym.onehot) { const lutCost = 2 * Math.ceil(Math.sqrt(n)); const r = redigit(b);
@@ -323,7 +331,7 @@ function compileJS(fn, opts = {}) {
     catch (e) { if (!(e instanceof FheError && e.wrapError && i + 1 < ts.length)) throw e; }
     finally { T = pT; HALF = pH; } }
 }
-function compileJS1(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, scope = {}, radix = 16 } = {}) {
+function compileJS1(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, scope = {}, radix = 16, inputRadix = 4 } = {}) {
   if (!Number.isInteger(radix) || radix < 2 || radix > 64) throw new FheError('radix: 2..64');
   const source = typeof fn === 'function' ? fn.toString() : String(fn);
   const { code, params } = rewrite(source);
@@ -333,7 +341,7 @@ function compileJS1(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, s
       if (hi - lo >= radix ** 3) throw new FheError(`input ${params[i]}: at most ${radix ** 3} values as digits (3 digits of base ${radix}); pass a larger radix`); return; }
     if (d && d.plain) { if (!Array.isArray(d.plain) || d.plain.length !== 2) throw new FheError(`input ${params[i]}: { plain: [lo, hi] }`); plainInputs.push(i); } else if (d && d.onehot) onehot[i] = d.onehot;
     else if (!Array.isArray(d) || d.length !== 2 || !d.every(Number.isSafeInteger) || d[0] > d[1]) throw new FheError(`input ${params[i]}: a range [lo, hi] of integers`); });
-  const rt = makeRuntime({ wrap, maxLength, radix });
+  const rt = makeRuntime({ wrap, maxLength, radix, inputRadix });
   const names = Object.keys(scope).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k) && !['__fhe', 'Math', 'sum'].includes(k));
   const make = new Function('__fhe', 'Math', 'sum', ...names, `"use strict"; return (${code});`); // eslint-disable-line no-new-func
   const user = make(rt.h, rt.M, rt.sum, ...names.map((k) => scope[k]));

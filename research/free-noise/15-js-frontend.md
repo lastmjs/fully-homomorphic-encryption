@@ -141,3 +141,18 @@ Open directions:
 - **Transciphering** (the client sends values masked by a keystream over F_t; the server evaluates the cipher homomorphically). The upload is then about plaintext size, but it costs depth and server time. Ciphers designed for F_65537 exist (PASTA family); their affine layers are heavy (dense matrices).
 - **Binary or radix-4 digits** with more than 3 digits: an n-bit input then costs n ciphertexts instead of ~15·n/4.
 - **Inputs that are only ever compared with constants:** comparisons need only the client's digit indicators of the top digits.
+
+### Small digits for raw inputs (`inputRadix`, default 4)
+
+A raw input whose function is piecewise (comparisons, min/max, steps; the same test as the piecewise path) is now encoded in base `inputRadix` with any number of digits. Digitwise comparisons combine (gt, eq) pairs as a balanced tree, so depth is log2(digits) and not digits − 1. Other functions keep the base-16, ≤3-digit layout.
+
+Premium app, 16384 rows:
+
+| inputRadix | levels | upload | server |
+|---|---|---|---|
+| off (base 16) | 5 | 21.9 MB | 27 ms |
+| 8 | 6 | 18.4 MB | 43 ms |
+| 4 (default) | 6 | 12.0 MB | 50 ms |
+| 2 (bits) | 6 | 8.6 MB | 119 ms |
+
+Over a 40 Mbit/s link, radix 4 saves about 2 s of upload for about 23 ms more server time. In a datacenter (1 Gbit/s) the options are about even.
