@@ -115,3 +115,9 @@ Door 2 can buy perhaps 10–100× through engineering (constants, NTT, hardware)
 - **Their PKC 2024 slides:** "no clear winning candidate in terms of practical performance" among the amortized approaches.
 
 So batched blind rotation is known. The open part is to make it constant-depth *and* low-noise. Concretely: a batched NTT-style decryption whose noise grows additively rather than multiplicatively (as with GSW-type asymmetric products, where noise of a product ≈ noise of the left factor times a small digit expansion, plus the noise of the right factor). Next step: work out the noise recurrence of the automorphism-based NTT and see whether a GSW-style (asymmetric) ordering makes it additive.
+
+**Liu–Wang, "Batch Bootstrapping I and II" (EUROCRYPT 2023).**
+- Part I gives Õ(λ^0.75) amortized FHE multiplications per LWE ciphertext.
+- Part II gives **Õ(1) amortized FHE multiplications per bootstrapped ciphertext, within a polynomial modulus.**
+
+So in operation-count terms, D2-Q1 already has a positive answer asymptotically. The open part is concrete: the hidden polylog factors and the cost of each "FHE multiplication" (≈ ℓ²·log N word operations) are what keep it from being practical. **Refined target:** make Liu–Wang-style batch bootstrapping concrete, with constant ℓ, and measure it. Next step: read Part II's algorithm closely enough to estimate its concrete constants.
