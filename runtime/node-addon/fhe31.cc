@@ -33,7 +33,7 @@ struct LPlain; LPlain* lbgv_encode_plain(const LCtx*, const int32_t*, size_t); v
 LCt* lbgv_mul_plain(const LCtx*, const LCt*, const LPlain*); LCt* lbgv_add_plain(const LCtx*, const LCt*, const int32_t*, size_t); LCt* lbgv_dot_plain(const LCtx*, const LCt* const*, const LPlain* const*, size_t);
 struct GKeys; uint8_t* lbgv_galois_keys(LCtx*, size_t*); GKeys* lbgv_load_galois(const LCtx*, const uint8_t*, size_t); void lbgv_free_galois(GKeys*); LCt* lbgv_sum_slots(const LCtx*, const LCt*, const GKeys*);
 LCt* lbgv_poly(const LCtx*, const LCt*, const int32_t*, size_t, const Evk*); LCt* lbgv_lut(const LCtx*, const LCt*, int64_t, const int32_t*, size_t, const Evk*);
-LCt* lbgv_mul_scalar(const LCtx*, const LCt*, int64_t); LCt* lbgv_sub(const LCtx*, const LCt*, const LCt*);
+LCt* lbgv_mul_scalar(const LCtx*, const LCt*, int64_t); LCt* lbgv_mod_switch(const LCtx*, const LCt*); LCt* lbgv_sub(const LCtx*, const LCt*, const LCt*);
 LCt* lbgv_mul(const LCtx*, const LCt*, const LCt*, const Evk*); LCt* lbgv_dot(const LCtx*, const LCt* const*, const LCt* const*, size_t, const Evk*); LCt* lbgv_add(const LCtx*, const LCt*, const LCt*);
 uint8_t* lbgv_serialize(const LCt*, size_t*); LCt* lbgv_deserialize(const LCtx*, const uint8_t*, size_t);
 }
@@ -266,6 +266,9 @@ static napi_value LMulScalar(napi_env env, napi_callback_info info) {
 static napi_value LSub(napi_env env, napi_callback_info info) {
     napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lSub(ctx, x, y)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]);
     if (!c || !x || !y) return err(env, "lSub(ctx, x, y)"); return wrapLCt(env, lbgv_sub(c, x, y)); }
+static napi_value LModSwitch(napi_env env, napi_callback_info info) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lModSwitch(ctx, x)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]);
+    if (!c || !x) return err(env, "lModSwitch(ctx, x)"); return wrapLCt(env, lbgv_mod_switch(c, x)); }
 static napi_value LAdd(napi_env env, napi_callback_info info) {
     napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lAdd(ctx, x, y)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]);
     if (!c || !x || !y) return err(env, "lAdd(ctx, x, y)"); return wrapLCt(env, lbgv_add(c, x, y)); }
@@ -290,7 +293,7 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0},
         {"lContext", 0, LContext, 0, 0, 0, napi_default, 0}, {"lExportKey", 0, LExportKey, 0, 0, 0, napi_default, 0}, {"lEvk", 0, LEvk, 0, 0, 0, napi_default, 0},
         {"lLoadEvk", 0, LLoadEvk, 0, 0, 0, napi_default, 0}, {"lEncrypt", 0, LEncrypt, 0, 0, 0, napi_default, 0}, {"lDecrypt", 0, LDecrypt, 0, 0, 0, napi_default, 0},
-        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDot, 0, 0, 0, napi_default, 0}, {"lPoly", 0, LPoly, 0, 0, 0, napi_default, 0}, {"lLut", 0, LLut, 0, 0, 0, napi_default, 0}, {"lMulScalar", 0, LMulScalar, 0, 0, 0, napi_default, 0}, {"lSub", 0, LSub, 0, 0, 0, napi_default, 0}, {"lGaloisKeys", 0, LGaloisKeys, 0, 0, 0, napi_default, 0}, {"lLoadGaloisKeys", 0, LLoadGalois, 0, 0, 0, napi_default, 0}, {"lSumSlots", 0, LSumSlots, 0, 0, 0, napi_default, 0}, {"lEncodePlain", 0, LEncodePlain, 0, 0, 0, napi_default, 0}, {"lMulPlain", 0, LMulPlain, 0, 0, 0, napi_default, 0}, {"lAddPlain", 0, LAddPlain, 0, 0, 0, napi_default, 0}, {"lDotPlain", 0, LDotPlain, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
+        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDot, 0, 0, 0, napi_default, 0}, {"lPoly", 0, LPoly, 0, 0, 0, napi_default, 0}, {"lLut", 0, LLut, 0, 0, 0, napi_default, 0}, {"lMulScalar", 0, LMulScalar, 0, 0, 0, napi_default, 0}, {"lSub", 0, LSub, 0, 0, 0, napi_default, 0}, {"lModSwitch", 0, LModSwitch, 0, 0, 0, napi_default, 0}, {"lGaloisKeys", 0, LGaloisKeys, 0, 0, 0, napi_default, 0}, {"lLoadGaloisKeys", 0, LLoadGalois, 0, 0, 0, napi_default, 0}, {"lSumSlots", 0, LSumSlots, 0, 0, 0, napi_default, 0}, {"lEncodePlain", 0, LEncodePlain, 0, 0, 0, napi_default, 0}, {"lMulPlain", 0, LMulPlain, 0, 0, 0, napi_default, 0}, {"lAddPlain", 0, LAddPlain, 0, 0, 0, napi_default, 0}, {"lDotPlain", 0, LDotPlain, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
         {"lSerialize", 0, LSerialize, 0, 0, 0, napi_default, 0}, {"lDeserialize", 0, LDeserialize, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;
 }

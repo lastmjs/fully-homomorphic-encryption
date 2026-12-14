@@ -180,6 +180,19 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
   - Measured on loopback, n = 2^16: 2 columns uploaded in 78 ms; 3 queries on stored data in 40 ms; all exact.
   - Set `FHE_TOKEN` (bearer auth) and put TLS in front before exposing it. `DELETE /col/<name>` removes a column; the total store is capped by `MAX_STORE` (default 8 GiB).
 
+## Leveled compiler: write JS, run it encrypted on a server with no secret (`node-addon/leveled.js`)
+```js
+const { compileLeveled, select, LClient, LServer } = require('./node-addon/leveled');
+const plan = compileLeveled((a, b) => select(a.sub(b).lut(-7, 7, v => v > 0), a.sub(b), b.mul(3))); // a > b ? a - b : 3b
+const client = new LClient(plan);                   // key holder: picks L from the plan's depth
+const server = new LServer(plan, client.keys());    // evaluation (+ Galois) keys only
+const out = server.run(client.encrypt(A), client.encrypt(B));  // arrays of any length (16384-slot blocks)
+client.decrypt(out);                                // Int32Array, exact (values mod 65537, centered)
+```
+- **Operations:** `add`, `sub` and `mul` (with values or integers), `neg`, `square`, `lut(lo, hi, f)` (any function on a small integer domain), `sum()` (the total, usable further on the server) and `select(c, a, b)`. Plaintext server-side inputs are declared with `{ plainInputs: [i] }`.
+- **The compiler** tracks depth and picks the number of levels; it refuses programs deeper than 12. It also tracks whether the padding slots are still zero, and masks them before a `sum` when they may not be.
+- `tests/leveled_compiler.js` checks seven programs exactly against plain JS: comparisons and select over 2 blocks, polynomials, sums with masking, ReLU, plaintext weights, and x^8.
+
 ## Leveled mode (server-side depth, `lContext` / `lMul`)
 A second scheme in the same addon: leveled BGV with relinearization and modulus switching. The server goes deep **without a round trip to the client**, using only an evaluation key. It is the leveled scheme from research/free-noise/13; code in `bgv31/src/leveled.rs`.
 

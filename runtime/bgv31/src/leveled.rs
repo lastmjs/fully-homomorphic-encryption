@@ -939,6 +939,8 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
 #[no_mangle] pub unsafe extern "C" fn lbgv_sub(c: *const LCtx, x: *const LCt, y: *const LCt) -> *mut LCt {
     if c.is_null() || x.is_null() || y.is_null() { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || { let c = &*c; let (a, b) = c.align(&*x, &*y); Box::into_raw(Box::new(c.add(&a, &c.mul_const(&b, -1)))) }) } // -1, not t - 1: the noise is multiplied by the integer
+#[no_mangle] pub unsafe extern "C" fn lbgv_mod_switch(c: *const LCtx, x: *const LCt) -> *mut LCt {
+    if c.is_null() || x.is_null() || (*x).level() < 2 { return std::ptr::null_mut() } lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).mod_switch(&*x)))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_serialize(x: *const LCt, len: *mut usize) -> *mut u8 { if x.is_null() || len.is_null() { return std::ptr::null_mut() } out_bytes((*x).to_bytes(), len) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_deserialize(c: *const LCtx, p: *const u8, n: usize) -> *mut LCt { if c.is_null() { return std::ptr::null_mut() } let b = lsl(p, n); lguard(std::ptr::null_mut(), || LCt::from_bytes(b, &*c).map_or(std::ptr::null_mut(), |x| Box::into_raw(Box::new(x)))) }
 #[cfg(test)]
