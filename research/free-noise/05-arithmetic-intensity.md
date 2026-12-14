@@ -41,3 +41,16 @@ In GSW-style external products (CMux: b ⊡ (c₁ − c₀) + c₀), noise grows
 
 **So the refresh is needed exactly at data-dependent control.** The open problem narrows to cheap conversion of a computed bit into a GSW selector: a "circuit bootstrap" that costs about as much as a CMux. Today it costs ≈ a PBS or more (≈ 10–30 ms scalar).
 - **State of circuit bootstrapping:** Wang et al. (EUROCRYPT 2024, ePrint 2024/323) report 9.9× faster circuit bootstrapping than TFHE's and AES-128 in 26.2 s single thread. Fregata and Thunderbird (2023–24) bring sequential AES to 86 s and 46 s. Per-bit conversion is still ≈ ms-scale (≈ 10⁶–10⁷ cycles), against ≈ 10³ for a CMux. **Gap ≈ 10³–10⁴.**
+
+## Floor for multiplication-heavy code (heuristic, RLWE with gadget key switching)
+- Relinearization must decompose c₂ in coefficient form, so at least one inverse NTT plus forward NTTs into the key's basis. That is **Ω(log N) word operations per slot**, with an AVX2 constant of ≈ 11–27 cycles per coefficient-NTT and ≈ 4–12 NTT-equivalents per slot in practice. **Floor ≈ 50–300 cycles per multiplication per slot.**
+- Native: ≈ 1 cycle (C++); ≈ 6 cycles (JS element access plus multiply).
+- **So multiplication-heavy code stays ≥ 10–50× vs Node under RLWE**, unless relinearizations are amortized (lazy, dataflow-aware) or avoided entirely.
+- Measured: 97 ns ≈ 290 cycles per element (tuned) is at the top of this range.
+
+Improvements that survive this floor:
+- (i) **Compiler-driven lazy relinearization:** relinearize only when a degree-2 value feeds another multiplication. Sums of products are free.
+- (ii) **Hoisting:** one decomposition shared by many rotations or key switches of the same ciphertext.
+- (iii) **AVX-512 IFMA** (≈ 2–4× on NTTs).
+
+Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't increase ciphertext degree**, i.e. the noise-free / door-1 object (a self-bilinear map), or a native external-product structure.
