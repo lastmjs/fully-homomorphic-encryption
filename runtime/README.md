@@ -18,8 +18,8 @@ Two Node.js N-API addons. They have the same API shape, except that `fhe31` retu
 ## Measured (one core, this machine; JS baselines are warmed for-loops, `demo31.js`, n = 2^20)
 | Workload | vs Node | Note |
 |---|---|---|
-| encrypted sum | **6.4×** | result finished by key holder |
-| encrypted · encrypted dot product | **5.5×** (4.1× at 2^22) | degree-2 result, no relin |
+| encrypted sum | **1.5×** (was 6.4× before the 2026-12-14 kernel fixes) | result finished by key holder |
+| encrypted · encrypted dot product | **2.7×** (was 5.5×) | degree-2 result, no relin |
 | encrypted + encrypted (elementwise) | **9.0×** | memory-bandwidth bound |
 | encrypted × encrypted (elementwise) | **13×** | degree-2 output |
 | a·x + b, scalar a, b (fused) | **13×** | memory-bandwidth bound |
@@ -29,8 +29,8 @@ Two Node.js N-API addons. They have the same API shape, except that `fhe31` retu
 **Two limbs (`BGV_FEATURES=ell2 ./build31.sh`, logQ ≈ 62), n = 2^22, end-to-end from JS, all verified correct:**
 | Workload | vs warmed Node loop |
 |---|---|
-| encrypted sum | **3.8×** |
-| encrypted · encrypted dot product | **2.5×** |
+| encrypted sum | **1.1×** (was 3.8×) |
+| encrypted · encrypted dot product | **2.0×** (was 2.5×) |
 | encrypted + encrypted | **5.7×** |
 | encrypted × encrypted (elementwise) | **8.8×** |
 | 3·x + 7 (fused) | **8.4×** |
@@ -41,7 +41,10 @@ All results are verified equal to plain JS (mod t). Tests: `cargo test --release
 
 **Why elementwise ops sit at ≈ 9–13×.** A ciphertext slot occupies 2 parts × 3 limbs × 4 B = 24 B, against 4 B for an Int32. `add` moves ≈ 144 B per element (two inputs, one output) in 12.9 ms at 2^20, which is ≈ 11.6 GB/s: memory bandwidth. **For streaming elementwise ops the floor is the ciphertext expansion, 2·logQ / log t ≈ 11.6× here,** not the arithmetic.
 - Levers: fewer limbs for linear-only data (ℓ = 2: ≈ 1.5×); larger t per slot to pack more bits; fusing operations so intermediates stay in cache (a compiler pass); writing in place.
-- Reductions (sum, dot) only read, so they come out lower (≈ 5–6×).
+- Reductions (sum, dot) only read, so they come out lower.
+- **Kernel fixes (2026-12-14):**
+  - sum: part/limb-outer loop order so the accumulator stays in L2, and a division-free Montgomery finish. It now streams at ≈ 12 GB/s, near memory bandwidth.
+  - dot: an AVX2 Montgomery inner loop (bit-identical to scalar, tested) and a division-free finish, which was ≈ half the time at 2^18.
 
 **Scope (honest).**
 - Linear aggregation and one multiplicative level, with results returned to the key holder.
@@ -114,7 +117,7 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
 - The server computes XᵀX and Xᵀy as encrypted dot products: one multiplicative level, exact to ≈ 2^60 via CRT. The client decrypts (d+1)(d+2)/2 + (d+1) numbers and solves the normal equations.
 - **Measured** at n = 2^18, d = 6 (+ intercept): 35 encrypted dots.
   - The statistics are bit-exact against BigInt, and the fitted weights match the true ones to 3 decimals.
-  - Server: **15.9×** a warmed plain-JS computation of the same statistics.
+  - Server: **8.8×** a warmed plain-JS computation of the same statistics, after the dot kernel fixes (it was 15.9×).
   - Why: two CRT primes × ≈ 4–5× per ℓ = 3 dot, and each dot re-reads both columns from memory.
   - Levers: a batched Gram kernel reading each block once (cuts memory traffic ≈ D/2×), and a single prime when the totals fit in 30 bits.
 - This is the workload shape where FHE is closest to native: big data on the server, one multiplicative level, and small sufficient statistics returned to the key holder.

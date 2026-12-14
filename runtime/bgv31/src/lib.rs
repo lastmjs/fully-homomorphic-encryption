@@ -371,8 +371,15 @@ impl Ctx {
     pub fn sum(&self, x: &EVec) -> EVec {
         let deg = x.cts.iter().map(|c| c.len()).max().unwrap_or(2);
         let mut acc: Vec<Vec<Vec<u64>>> = (0..deg).map(|_| (0..ELL).map(|_| vec![0u64; N]).collect()).collect();
-        for ct in &x.cts { for p in 0..ct.len() { for l in 0..ELL { let (o, s) = (&mut acc[p][l], &ct[p][l]); for i in 0..N { o[i] += s[i] as u64 } } } }
-        let ct = acc.into_iter().map(|part| part.into_iter().enumerate().map(|(l, v)| { let q = self.qs[l] as u64; v.into_iter().map(|z| (z % q) as u32).collect() }).collect()).collect();
+        // part/limb-outer order keeps one accumulator (8 * N = 128 KiB) in L2 while streaming all blocks
+        for p in 0..deg { for l in 0..ELL { let o = &mut acc[p][l][..N];
+            for ct in &x.cts { if let Some(part) = ct.get(p) { let s = &part[l][..N]; for i in 0..N { o[i] += s[i] as u64 } } } } }
+        // Division-free finish: z < nblocks * q < q * 2^32, so mont(z) = z R^-1 and mont(mont(z) * R^2) = z mod q.
+        assert!(x.cts.len() < (1usize << 32));
+        #[inline(always)] fn mont(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
+        let ct = acc.into_iter().map(|part| part.into_iter().enumerate().map(|(l, v)| { let (q, qn) = (self.qs[l], self.qinv_neg[l]); let qq = q as u64; let r2 = self.r2_mont[l] % qq;
+            let red = |z: u64| { let m = mont(z, q, qn); if m >= qq { m - qq } else { m } };
+            v.into_iter().map(|z| red(red(z) * r2) as u32).collect() }).collect()).collect();
         EVec { len: N, cts: vec![ct], seeds: None }
     }
     /// <x, y>: fused Karatsuba tensor, Montgomery products, lazy u64 accumulators. Returns one degree-2
@@ -380,28 +387,86 @@ impl Ctx {
     pub fn dot(&self, x: &EVec, y: &EVec) -> EVec {
         #[inline(always)] fn mont(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
         let mut f: Vec<Vec<Vec<u64>>> = (0..3).map(|_| (0..ELL).map(|_| vec![0u64; N]).collect()).collect();
-        for (a, b) in x.cts.iter().zip(&y.cts) {
-            for l in 0..ELL {
+        // limb-outer order: one limb's three u64 accumulators (3 * 8 * N = 384 KiB) stay in L2 across all blocks
+        for l in 0..ELL {
+            for (a, b) in x.cts.iter().zip(&y.cts) {
                 let (q, qn) = (self.qs[l], self.qinv_neg[l]); let qq = q as u64;
                 let (a0, a1, b0, b1) = (&a[0][l][..], &a[1][l][..], &b[0][l][..], &b[1][l][..]);
                 let (lo, rest) = f.split_at_mut(1); let (mid, hi) = rest.split_at_mut(1);
                 let (o0, o1, o2) = (&mut lo[0][l][..], &mut mid[0][l][..], &mut hi[0][l][..]);
-                for i in 0..N {
-                    let (x0, x1, y0, y1) = (a0[i] as u64, a1[i] as u64, b0[i] as u64, b1[i] as u64);
-                    let (sx, sy) = (x0 + x1, y0 + y1); let sx = if sx >= qq { sx - qq } else { sx }; let sy = if sy >= qq { sy - qq } else { sy };
-                    o0[i] += mont(x0 * y0, q, qn); o2[i] += mont(x1 * y1, q, qn); o1[i] += mont(sx * sy, q, qn);
-                }
+                let _ = (qq, mont as fn(u64, u32, u32) -> u64);
+                dot_row(a0, a1, b0, b1, o0, o1, o2, q, qn);
             }
         }
         // Finish: reduce, Karatsuba middle term, remove Montgomery factor (multiply by R = 2^32 mod q).
         let mut out: Vec<Vec<Vec<u32>>> = (0..3).map(|_| vec![]).collect();
+        // Division-free finish. Each accumulator holds z = (sum of products) * R^-1 (Montgomery products) and
+        // z < nblocks * 1.5q < q * 2^32, so m = mont(z) = (sum) * R^-2 mod q. Then mont(m * R^3) = (sum) mod q.
+        assert!(x.cts.len() < (1usize << 31));
         for l in 0..ELL {
-            let qq = self.qs[l] as u64; let r = self.r_mod[l];
-            let v0: Vec<u64> = f[0][l].iter().map(|z| z % qq).collect(); let v2: Vec<u64> = f[2][l].iter().map(|z| z % qq).collect();
-            let v1: Vec<u64> = f[1][l].iter().zip(&v0).zip(&v2).map(|((z, a), b)| (z % qq + 2 * qq - a - b) % qq).collect();
-            for (k, v) in [v0, v1, v2].into_iter().enumerate() { out[k].push(v.into_iter().map(|z| (z * r % qq) as u32).collect()); }
+            let (q, qn) = (self.qs[l], self.qinv_neg[l]); let qq = q as u64; let r = self.r_mod[l];
+            let r3 = r * r % qq * r % qq;
+            let red = |z: u64| { let m = mont(z, q, qn); if m >= qq { m - qq } else { m } };
+            let (mut o0, mut o1, mut o2) = (Vec::with_capacity(N), Vec::with_capacity(N), Vec::with_capacity(N));
+            for i in 0..N {
+                let (m0, m1, m2) = (red(f[0][l][i]), red(f[1][l][i]), red(f[2][l][i]));
+                let d = m1 + 2 * qq - m0 - m2; let d = if d >= qq { d - qq } else { d }; let d = if d >= qq { d - qq } else { d };
+                o0.push(red(m0 * r3) as u32); o1.push(red(d * r3) as u32); o2.push(red(m2 * r3) as u32);
+            }
+            out[0].push(o0); out[1].push(o1); out[2].push(o2);
         }
         EVec { len: N, cts: vec![out], seeds: None }
+    }
+}
+
+// ---------------- dot inner kernel (scalar + AVX2) ----------------
+#[inline(always)] fn mont_s(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
+/// o0 += a0*b0, o2 += a1*b1, o1 += (a0+a1)(b0+b1), all as Montgomery products (< 1.5q each), lazily accumulated.
+fn dot_row_scalar(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u64], o1: &mut [u64], o2: &mut [u64], q: u32, qn: u32) {
+    let qq = q as u64;
+    for i in 0..a0.len() {
+        let (x0, x1, y0, y1) = (a0[i] as u64, a1[i] as u64, b0[i] as u64, b1[i] as u64);
+        let (sx, sy) = (x0 + x1, y0 + y1); let sx = if sx >= qq { sx - qq } else { sx }; let sy = if sy >= qq { sy - qq } else { sy };
+        o0[i] += mont_s(x0 * y0, q, qn); o2[i] += mont_s(x1 * y1, q, qn); o1[i] += mont_s(sx * sy, q, qn);
+    }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u64], o1: &mut [u64], o2: &mut [u64], q: u32, qn: u32) {
+    use std::arch::x86_64::*;
+    let n = a0.len(); assert!(a1.len() == n && b0.len() == n && b1.len() == n && o0.len() == n && o1.len() == n && o2.len() == n);
+    let qv = _mm256_set1_epi64x(q as i64); let qnv = _mm256_set1_epi64x(qn as i64);
+    macro_rules! ld { ($p:expr, $i:expr) => { _mm256_cvtepu32_epi64(_mm_loadu_si128($p.as_ptr().add($i) as *const __m128i)) } }
+    // values < 2^32 in 64-bit lanes, so the signed 64-bit compare is exact
+    macro_rules! red { ($s:expr) => {{ let s = $s; _mm256_sub_epi64(s, _mm256_andnot_si256(_mm256_cmpgt_epi64(qv, s), qv)) }} }
+    // Montgomery: p = a*b (< 2^62); m = low32(low32(p) * qn); (p + m q) >> 32   (mul_epu32 reads the low 32 bits of each lane)
+    macro_rules! mont { ($a:expr, $b:expr) => {{ let p = _mm256_mul_epu32($a, $b); let m = _mm256_mul_epu32(p, qnv); _mm256_srli_epi64(_mm256_add_epi64(p, _mm256_mul_epu32(m, qv)), 32) }} }
+    macro_rules! acc { ($o:expr, $i:expr, $v:expr) => {{ let ptr = $o.as_mut_ptr().add($i) as *mut __m256i; _mm256_storeu_si256(ptr, _mm256_add_epi64(_mm256_loadu_si256(ptr), $v)) }} }
+    let mut i = 0;
+    while i + 4 <= n {
+        let (x0, x1, y0, y1) = (ld!(a0, i), ld!(a1, i), ld!(b0, i), ld!(b1, i));
+        let sx = red!(_mm256_add_epi64(x0, x1)); let sy = red!(_mm256_add_epi64(y0, y1));
+        acc!(o0, i, mont!(x0, y0)); acc!(o2, i, mont!(x1, y1)); acc!(o1, i, mont!(sx, sy));
+        i += 4;
+    }
+    dot_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], &mut o0[i..], &mut o1[i..], &mut o2[i..], q, qn);
+}
+fn dot_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u64], o1: &mut [u64], o2: &mut [u64], q: u32, qn: u32) {
+    #[cfg(target_arch = "x86_64")]
+    { if std::is_x86_feature_detected!("avx2") { return unsafe { dot_row_avx2(a0, a1, b0, b1, o0, o1, o2, q, qn) } } }
+    dot_row_scalar(a0, a1, b0, b1, o0, o1, o2, q, qn)
+}
+#[cfg(test)]
+mod dot_simd {
+    #[test] fn avx2_matches_scalar() {
+        let c = super::Ctx::new(); let n = 1003; let mut st = super::chacha::Stream::new([9; 32], [0; 12]);
+        for l in 0..super::ELL { let q = c.qs[l]; let qn = c.qinv_neg[l];
+            let v: Vec<Vec<u32>> = (0..4).map(|k| (0..n).map(|i| if i < 4 { [0, q - 1, q - 1, 1][(i + k) % 4] } else { st.below(q) }).collect()).collect();
+            let init: Vec<u64> = (0..n).map(|i| (i as u64) * 1_000_003).collect();
+            let (mut s0, mut s1, mut s2) = (init.clone(), init.clone(), init.clone()); let (mut v0, mut v1, mut v2) = (init.clone(), init.clone(), init.clone());
+            super::dot_row_scalar(&v[0], &v[1], &v[2], &v[3], &mut s0, &mut s1, &mut s2, q, qn);
+            super::dot_row(&v[0], &v[1], &v[2], &v[3], &mut v0, &mut v1, &mut v2, q, qn);
+            assert_eq!((s0, s1, s2), (v0, v1, v2)); }
     }
 }
 
