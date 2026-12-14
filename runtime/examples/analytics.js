@@ -7,7 +7,7 @@ fhe.init();
 
 const n = 1 << (+process.argv[2] || 10);
 const xs = new Int32Array(n), ys = new Int32Array(n);
-for (let i = 0; i < n; i++) { xs[i] = (i * 7919) % 5; ys[i] = (2 * xs[i] + ((i * 104729) % 3)) % 7; } // y ~ 2x + noise, small values
+for (let i = 0; i < n; i++) { xs[i] = (i * 7919) % (+process.env.XMAX || 5); ys[i] = (2 * xs[i] + ((i * 104729) % 3)) % (2 * (+process.env.XMAX || 5) - 3); } // y ~ 2x + noise, small values
 
 // --- client: encrypt columns ---
 const X = fhe.encrypt(xs), Y = fhe.encrypt(ys);
@@ -31,6 +31,6 @@ let px = 0, py = 0, pxx = 0, pxy = 0, pyy = 0; for (let i = 0; i < n; i++) { px 
 const tPlain = performance.now() - t1;
 const ref = stats(px, py, pxx, pxy, pyy);
 
-const T = 65537; if (Math.max(px, py, pxx, pxy, pyy) >= T / 2) console.log('WARNING: totals exceed t/2; results wrap mod t. Use a smaller n or values.');
+const T = +(process.env.FHE_T || 65537); if (Math.max(px, py, pxx, pxy, pyy) >= T / 2) console.log('WARNING: totals exceed t/2; results wrap mod t. Use a smaller n or values.');
 for (const k of Object.keys(ref)) console.log(`${k.padEnd(10)} encrypted ${enc[k].toFixed(6).padStart(12)}   plain ${ref[k].toFixed(6).padStart(12)}   ${Math.abs(enc[k] - ref[k]) < 1e-9 ? 'match' : 'MISMATCH'}`);
 console.log(`n = ${n}; server time ${tServer.toFixed(2)} ms (5 encrypted reductions); plain JS ${tPlain.toFixed(3)} ms (one cold pass)`);

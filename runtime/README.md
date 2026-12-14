@@ -61,4 +61,7 @@ Mean, variance, covariance, correlation and a least-squares line over two encryp
 - The key holder decrypts 5 totals and finishes in plain JS.
 - All 8 statistics match plain JS exactly (n = 1024).
 
-**Current limit:** the plaintext modulus t = 65537 caps every total at ±32,768, which is too small for real data. **Next:** a larger plaintext space, either a ≈ 30-bit t (≡ 1 mod 2N, one more limb) or CRT across 2–3 moduli. Totals up to ≈ 2^60 would cost ≈ 2× in runtime.
+**Larger plaintext space (`--features tbig`: t = 1073643521, 30 bits, totals up to ±2^29).**
+- Linear ops are exact at ℓ = 2. Depth-1 products (dot, mul) need ℓ = 3. Relin-free degree 3 needs ℓ = 4, and degree 4 needs ℓ = 5: about one limb more than with t = 2^16.
+- Analytics on **n = 2^20 encrypted rows** (`BGV_FEATURES=tbig ./build31.sh`, then `FHE_T=1073643521 XMAX=20 node examples/analytics.js 20`): all 8 statistics match plain JS exactly. The server takes 38 ms for 5 encrypted reductions; plain JS takes 6.5 ms for one cold pass computing all five.
+- Totals beyond 2^29 need CRT over 2+ plaintext moduli (not yet implemented).

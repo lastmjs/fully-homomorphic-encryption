@@ -6,7 +6,11 @@ use tfhe_ntt::prime32::Plan;
 
 pub const LOGN: usize = 14;
 pub const N: usize = 1 << LOGN;
+#[cfg(not(feature = "tbig"))]
 pub const T: u32 = 65537;
+/// 30-bit plaintext prime (≡ 1 mod 2N): totals up to ±2^29. Needs ell >= 2 for sums, ell >= 4 for products.
+#[cfg(feature = "tbig")]
+pub const T: u32 = 1073643521;
 #[cfg(not(any(feature = "ell2", feature = "ell4", feature = "ell5")))]
 pub const ELL: usize = 3;
 #[cfg(feature = "ell4")]
@@ -48,7 +52,7 @@ pub struct Ctx {
     s2: Vec<Vec<u32>>,      // s^2, NTT form per limb
     spow: Vec<Vec<Vec<u32>>>,
     shared: Vec<Vec<Vec<u32>>>, // SK independent secrets for the shared-mask format, NTT form
- // s^k for k = 0..=8, NTT form per limb (spow[1] = s)
+ // s^k for k = 0..=12, NTT form per limb (spow[1] = s)
     rng: Rng,
 }
 
@@ -69,7 +73,7 @@ impl Ctx {
         c.s = c.lift_ntt(&sc);
         c.s2 = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &c.s[l], &c.s[l]); o }).collect();
         let mut spow = vec![c.lift_ntt(&{ let mut one = vec![0i64; N]; one[0] = 1; one })];
-        for k in 1..=8 { let prev: &Vec<Vec<u32>> = &spow[k - 1]; let nx = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &prev[l], &c.s[l]); for z in o.iter_mut() { *z %= c.qs[l] } o }).collect(); spow.push(nx); }
+        for k in 1..=12 { let prev: &Vec<Vec<u32>> = &spow[k - 1]; let nx = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &prev[l], &c.s[l]); for z in o.iter_mut() { *z %= c.qs[l] } o }).collect(); spow.push(nx); }
         c.spow = spow;
         c.shared = (0..SK).map(|_| { let v: Vec<i64> = (0..N).map(|_| c.rng.ternary()).collect(); c.lift_ntt(&v) }).collect();
         c
