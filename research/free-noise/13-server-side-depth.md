@@ -71,3 +71,17 @@ x^8 by three switched squarings from L = 6 takes 763 ns per slot with relineariz
 - Cost is no better than the relinearized path: x^8 from L = 6 takes 1400 vs 1441 ns per slot. From L = 10 it's 2853 vs 3814.
 
 **Why relinearization matters for depth:** it keeps the parts at 2, so mod-switch noise stays at about t·‖s‖.
+
+## Where leveled mode stands (2026-12-14, after wiring it into the addon)
+- **The NTT is not the lever.** tfhe-ntt runs at about 3 ns/coef at N = 2^14 (49 µs per transform). Counting instructions puts that near the AVX2 throughput limit for 32-bit primes: about 114k butterflies at 8 lanes, with each Shoup product split into even and odd `mul_epu32`. A hand-written NTT would gain little. The only levers left are fewer NTTs (grouped digits: about 1.5× at L = 6, from 56 to 36 NTTs per relin) and fewer relinearizations (lazy relin, one per dot product rather than one per product).
+- **Compute comparison, per slot:**
+
+| route | cost |
+|---|---|
+| refresh by the client (decrypt + encrypt) | ≈ 120 ns |
+| leveled product + switch, L = 3 | ≈ 150 ns |
+| leveled product + switch, L = 6 | ≈ 340 ns |
+| leveled product + switch, L = 10 | ≈ 740 ns |
+
+  So a client refresh is *cheaper in compute* than server-side key switching. Leveled mode doesn't buy speed. It buys **autonomy**: the server can go deep with the client offline, which is the deployed-Node-app case.
+- **What the planner should do:** stay in the non-leveled mode, at about 3.6 ns/slot per product, while the noise budget allows; use client refresh when the client is online; use leveled segments only for depth that must run unattended.
