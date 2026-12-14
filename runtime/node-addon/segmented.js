@@ -95,7 +95,19 @@ function compileSegmented1(fn, { arity, plainInputs = [], onehot = {}, maxDepth 
 
 /** Key holder for a segmented program: keys per segment; run() drives the segments, refreshing between them. */
 class SegClient {
-  constructor(prog) { this.prog = prog; this.clients = prog.segments.map((s) => new LClient(s.plan)); }
+  /** masked: inputs can go up as offline masks (prepare) plus a few bits per value online (see LClient.mask). */
+  constructor(prog, { masked = false } = {}) { this.prog = prog; this.masked = !!masked; this.clients = prog.segments.map((s) => new LClient(s.plan, { masked }));
+    this.pool = prog.segments.map((s) => s.ins.map(() => [])); }
+  /** Offline: masks for one later run over `length` rows (every encrypted input of every segment). Returns
+   *  [{ segment, offline }] for the server (LServer.storeMask); the secrets stay here and are used up by run. */
+  async prepare(length) { if (!this.masked) throw new Error('prepare: make the client with { masked: true }'); const out = [];
+    for (let k = 0; k < this.prog.segments.length; k++) { const sg = this.prog.segments[k], cl = this.clients[k];
+      for (let j = 0; j < sg.ins.length; j++) { const v = sg.ins[j]; if (v.op === 'plain') continue;
+        const oh = v.op === 'digits' ? [v.extra.lo, v.extra.hi] : v.onehot ? [v.extra.lo, v.extra.hi] : null;
+        const m = await cl.mask(length, oh ? { onehot: oh } : {}); this.pool[k][j].push(m.secret); out.push({ segment: k, offline: m.offline }); } }
+    return out; }
+  #enc(k, j, x, opts) { const q = this.pool[k][j]; while (q.length && (q[0].used || q[0].length !== x.length)) q.shift(); // a mask fits one length
+    if (q.length) return this.clients[k].maskedInput(x, q.shift()); return this.clients[k].encryptAsync(x, opts); }
   keys(k) { return this.clients[k].keys(); }
   /** server(k, encryptedInputs) -> encrypted outputs of segment k (an array, as LServer.run returns for multi-output plans) */
   async run(inputs, server) {
@@ -108,14 +120,14 @@ class SegClient {
     for (const [i, v] of leaves) plainVal.set(v, Int32Array.from(inputs[i]));
     let stats = { segments: prog.segments.length, refreshed: 0, ms: 0 };
     for (let k = 0; k < prog.segments.length; k++) { const sg = prog.segments[k], cl = this.clients[k];
-      const enc = await Promise.all(sg.ins.map((v) => {
+      const enc = await Promise.all(sg.ins.map((v, j) => {
         if (v.op === 'digits') { const src = plainVal.get(v.args[0]); if (!src) throw new Error('internal: missing value'); const { B, off, k: dk, lo: dl, hi: dh } = v.extra;
           stats.refreshed++; const p = B ** dk, dg = new Int32Array(src.length); for (let i = 0; i < src.length; i++) dg[i] = Math.floor((src[i] - off) / p) % B;
-          return cl.encryptAsync(dg, { onehot: [dl, dh] }); }
+          return this.#enc(k, j, dg, { onehot: [dl, dh] }); }
         const x = plainVal.get(v); if (!x) throw new Error('internal: missing value');
-        if (v.op === 'plain') return x; if (v.op === 'input') return cl.encryptAsync(x);
-        if (v.onehot) { if (v.op !== 'ohinput') stats.refreshed++; return cl.encryptAsync(x, { onehot: [v.extra.lo, v.extra.hi] }); }
-        stats.refreshed++; return cl.encryptAsync(x); }));
+        if (v.op === 'plain') return x; if (v.op === 'input') return this.#enc(k, j, x, {});
+        if (v.onehot) { if (v.op !== 'ohinput') stats.refreshed++; return this.#enc(k, j, x, { onehot: [v.extra.lo, v.extra.hi] }); }
+        stats.refreshed++; return this.#enc(k, j, x, {}); }));
       const t0 = Date.now(); let res = await server(k, enc); stats.ms += Date.now() - t0;
       if (!sg.plan.multi) res = [res];
       const dec = cl.decrypt(res); sg.outs.forEach((s, i) => plainVal.set(s, dec[i]));
@@ -135,6 +147,8 @@ SegClient.prototype.connect = async function connect(baseUrl, { headers = {} } =
   const ids = []; for (let k = 0; k < this.prog.segments.length; k++) ids.push((await req('POST', '/leveled/keys', L.encodeKeys(this.prog.segments[k].plan, this.keys(k)))).toString());
   const segs = this.prog.segments;
   return {
+    /** offline: upload masks for one later run of `length` rows (with { masked: true }); run then sends a few bits per value */
+    prepare: async (length) => { for (const { segment, offline } of await this.prepare(length)) await req('POST', `/leveled/mask/${ids[segment]}`, L.encodeMask(offline)); },
     run: (cols) => this.run(cols, async (k, enc) => L.decodeOut(await req('POST', `/leveled/run/${ids[k]}`, L.encodeRun(segs[k].plan, enc)))),
     close: async () => { for (const id of ids) await req('DELETE', `/leveled/keys/${id}`).catch(() => {}); },
   };

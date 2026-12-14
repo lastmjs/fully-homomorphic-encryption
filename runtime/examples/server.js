@@ -102,13 +102,17 @@ http.createServer(async (req, res) => {
     catch (e) { res.writeHead(400).end(publicError(e)); }
     return;
   }
-  const lm = /^\/leveled\/(run|keys)\/([0-9a-f]{32})$/.exec(req.url || '');
+  const lm = /^\/leveled\/(run|keys|mask)\/([0-9a-f]{32})$/.exec(req.url || '');
+  // offline half of a masked input (LClient.mask): stored, deserialized, used by exactly one later run
+  if (lm && req.method === 'POST' && lm[1] === 'mask') { const server = lkeys.get(lm[2]); if (!server) { res.writeHead(404).end('unknown key id'); return; }
+    try { server.storeMask(leveled.decodeMask(await readBody(req))); res.writeHead(204).end(); } catch (e) { if (!res.headersSent) res.writeHead(400).end(publicError(e)); }
+    return; }
   if (lm && req.method === 'DELETE' && lm[1] === 'keys') { res.writeHead(lkeys.delete(lm[2]) ? 204 : 404).end(); return; }
   if (lm && req.method === 'POST' && lm[1] === 'run') {
     const server = lkeys.get(lm[2]); if (!server) { res.writeHead(404).end('unknown key id'); return; }
     if (active >= MAX_SESSIONS) { res.writeHead(503).end('busy'); return; }
     active++;
-    try { const ins = leveled.decodeRun(await readBody(req), undefined, readLcol); reply(200, leveled.encodeOut(await server.runAsync(...ins))); }
+    try { const ins = leveled.decodeRun(await readBody(req), undefined, readLcol, server.plan.t ?? 65537); reply(200, leveled.encodeOut(await server.runAsync(...ins))); }
     catch (e) { if (!res.headersSent) res.writeHead(400).end(publicError(e)); }
     finally { active--; }
     return;

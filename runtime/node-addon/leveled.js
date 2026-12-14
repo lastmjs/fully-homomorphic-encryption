@@ -274,27 +274,50 @@ function fromJSON(j, { maxNodes = 2000 } = {}) {
 // Run reply: [u32 length][u32 blocks] then per block [u32 len][bytes].
 const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
 function encodeKeys(plan, keys) { const js = Buffer.from(JSON.stringify(plan.toJSON())); const g = keys.galois ?? Buffer.alloc(0);
-  return Buffer.concat([u32(js.length), js, u32(keys.evk.length), keys.evk, u32(g.length), g]); }
+  return Buffer.concat([u32(js.length), js, u32(keys.evk.length), keys.evk, u32(g.length), g, ...(keys.masked ? [Buffer.from([1])] : [])]); }
 function reader(buf) { let o = 0; return { u8() { if (o + 1 > buf.length) throw new Error('short body'); return buf[o++]; },
   u32() { if (o + 4 > buf.length) throw new Error('short body'); const v = buf.readUInt32LE(o); o += 4; return v; },
   bytes(n) { if (o + n > buf.length) throw new Error('short body'); const b = buf.subarray(o, o + n); o += n; return b; }, done: () => o === buf.length }; }
 function decodeKeys(buf, opts) { const r = reader(buf); const jl = r.u32(); if (jl > 1 << 20) throw new Error('plan too large');
   const plan = fromJSON(JSON.parse(r.bytes(jl).toString()), opts); const evk = r.bytes(r.u32()); const galois = r.bytes(r.u32());
-  if (!r.done()) throw new Error('trailing bytes'); return { plan, keys: { levels: plan.levels, evk, galois: galois.length ? galois : null } }; }
+  let masked = false; if (!r.done()) { if (r.u8() !== 1) throw new Error('bad key flags'); masked = true; }
+  if (!r.done()) throw new Error('trailing bytes'); return { plan, keys: { levels: plan.levels, masked, evk, galois: galois.length ? galois : null } }; }
+// w-bit packing of non-negative integers (masked inputs: log2(B) bits per one-hot value, log2(t) per plain value)
+function packBits(a, w) { const out = Buffer.alloc(Math.ceil((a.length * w) / 8)); let bit = 0;
+  for (let i = 0; i < a.length; i++) { const v = a[i]; for (let b = 0; b < w; b++, bit++) if ((v >>> b) & 1) out[bit >> 3] |= 1 << (bit & 7); } return out; }
+function unpackBits(buf, len, w) { const a = new Int32Array(len); let bit = 0;
+  for (let i = 0; i < len; i++) { let v = 0; for (let b = 0; b < w; b++, bit++) v |= ((buf[bit >> 3] >> (bit & 7)) & 1) << b; a[i] = v; } return a; }
+const bitsFor = (m) => (m <= 1 ? 0 : Math.ceil(Math.log2(m)));
+/** The offline half of a masked input (LClient.mask().offline) for the wire: [16-byte id][one input as in encodeRun]. */
+function encodeMask(off) { return Buffer.concat([Buffer.from(off.id, 'hex'), encodeRun({ plainInputs: [] }, [off]).subarray(4)]); }
+function decodeMask(buf, maxElems = 1 << 24) { if (buf.length < 17) throw new Error('short mask'); const id = buf.subarray(0, 16).toString('hex');
+  const off = decodeRun(Buffer.concat([u32(1), buf.subarray(16)]), maxElems)[0]; if (off instanceof Int32Array) throw new Error('bad mask'); off.id = id; off.masked = true; return off; }
 // kind 3 = a stored input, by name: [u16 nameLen][name] (the server resolves it to a stored kind 0/2 input)
 function encodeRun(plan, inputs) { const plain = new Set(plan.plainInputs); const parts = [u32(inputs.length)];
-  inputs.forEach((x, i) => { if (x && typeof x.stored === 'string') { const nm = Buffer.from(x.stored); const l = Buffer.alloc(2); l.writeUInt16LE(nm.length); parts.push(Buffer.from([3]), l, nm); return; }
+  inputs.forEach((x, i) => {
+    // kind 5 = masked: [u32 len][16-byte mask id][u8 onehot?][i32 lo, u32 k if onehot][s bit-packed: log2 k or log2 t bits]
+    if (x && x.masked && x.s) { const T = plan.t ?? 65537; const oh = !!x.onehot; const hdr = [Buffer.from([5]), u32(x.length), Buffer.from(x.id, 'hex'), Buffer.from([oh ? 1 : 0])];
+      if (oh) { const lo = Buffer.alloc(4); lo.writeInt32LE(x.onehot.lo); hdr.push(lo, u32(x.onehot.k)); parts.push(...hdr, packBits(x.s, bitsFor(x.onehot.k))); }
+      else parts.push(...hdr, packBits(Int32Array.from(x.s, (v) => (v < 0 ? v + T : v)), bitsFor(T))); return; }
+    if (x && typeof x.stored === 'string') { const nm = Buffer.from(x.stored); const l = Buffer.alloc(2); l.writeUInt16LE(nm.length); parts.push(Buffer.from([3]), l, nm); return; }
     if (x && x.onehot) { const lo = Buffer.alloc(4); lo.writeInt32LE(x.onehot.lo); const compact = x.parts.length === x.onehot.k - 1;
       parts.push(Buffer.from([compact ? 4 : 2]), u32(x.length), lo); if (compact) parts.push(u32(x.onehot.k)); parts.push(u32(x.parts.length));
       for (const p of x.parts) { parts.push(u32(p.blocks.length)); for (const b of p.blocks) parts.push(u32(b.length), b); } return; }
     if (plain.has(i)) { const a = Int32Array.from(x); parts.push(Buffer.from([1]), u32(a.length), Buffer.from(a.buffer, a.byteOffset, a.byteLength)); }
     else { parts.push(Buffer.from([0]), u32(x.length), u32(x.blocks.length)); for (const b of x.blocks) parts.push(u32(b.length), b); } });
   return Buffer.concat(parts); }
-function decodeRun(buf, maxElems = 1 << 24, resolve = null) { const r = reader(buf); const k = r.u32(); if (k > 64) throw new Error('too many inputs'); const ins = [];
+function decodeRun(buf, maxElems = 1 << 24, resolve = null, maskT = 65537) { const r = reader(buf); const k = r.u32(); if (k > 64) throw new Error('too many inputs'); const ins = [];
   for (let i = 0; i < k; i++) { const kind = r.u8();
     if (kind === 3) { if (!resolve) throw new Error('stored inputs are not available here'); const nl = r.u8() | (r.u8() << 8); const name = r.bytes(nl).toString();
       const one = decodeRun(Buffer.concat([u32(1), resolve(name)]), maxElems, null); ins.push(one[0]); continue; }
     const len = r.u32(); if (len < 1 || len > maxElems) throw new Error('bad length');
+    if (kind === 5) { const id = r.bytes(16).toString('hex'), oh = r.u8(); if (oh > 1) throw new Error('bad masked input');
+      if (oh) { const lo = r.u32() | 0, k = r.u32(); if (k < 1 || k > 256) throw new Error('bad one-hot size'); const w = bitsFor(k);
+        const s = unpackBits(r.bytes(Math.ceil((len * w) / 8)), len, w); if (s.some((v) => v >= k)) throw new Error('masked value out of range');
+        ins.push({ length: len, masked: true, id, onehot: { lo, k }, s }); }
+      else { const T = maskT, w = bitsFor(T), s = unpackBits(r.bytes(Math.ceil((len * w) / 8)), len, w); const H = (T - 1) / 2;
+        for (let j = 0; j < len; j++) { if (s[j] >= T) throw new Error('masked value out of range'); if (s[j] > H) s[j] -= T; } ins.push({ length: len, masked: true, id, s }); }
+      continue; }
     if (kind === 1) { const b = r.bytes(len * 4); const a = new Int32Array(len); for (let j = 0; j < len; j++) a[j] = b.readInt32LE(4 * j); ins.push(a); }
     else if (kind === 2 || kind === 4) { const lo = r.u32() | 0, k = kind === 4 ? r.u32() : null, np = r.u32(); const kk = k ?? np;
       if (kk < 1 || kk > 256 || (kind === 4 && (kk < 2 || np !== kk - 1))) throw new Error('bad one-hot size'); const parts = [];
@@ -314,9 +337,37 @@ function decodeOut(buf) { if (buf.length >= 4 && buf.readUInt32LE(0) === 0xfffff
   const r = reader(buf); const length = r.u32(), nb = r.u32(); if (nb !== Math.ceil(length / S)) throw new Error('bad reply');
   const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); if (!r.done()) throw new Error('trailing bytes'); return { length, blocks }; }
 
+// Uniform integers in [0, m) from the OS CSPRNG (rejection sampling, no modulo bias).
+function randBelow(len, m) { const out = new Int32Array(len), lim = Math.floor(2 ** 32 / m) * m, buf = new Uint32Array(Math.max(64, len + (len >> 2)));
+  let k = 0, j = buf.length; while (k < len) { if (j === buf.length) { crypto.randomFillSync(buf); j = 0; } const x = buf[j++]; if (x < lim) out[k++] = x % m; } return out; }
+const crypto = require('crypto');
+
 class LClient {
-  constructor(plan) { this.plan = plan; this.ctx = n.lContext(plan.levels, false, plan.t ?? 65537); }
-  keys() { return { levels: this.plan.levels, evk: n.lEvk(this.ctx), galois: this.plan.usesSum ? n.lGaloisKeys(this.ctx) : null }; }
+  /** masked: inputs may be uploaded as offline masks + a small online part (see mask / maskedInput); the context then has
+   *  one more level, used by the server's one-hot shift. */
+  constructor(plan, { masked = false } = {}) { this.plan = plan; this.masked = !!masked; this.ctx = n.lContext(plan.levels + (this.masked ? 1 : 0), false, plan.t ?? 65537); }
+  keys() { return { levels: this.plan.levels, masked: this.masked, evk: n.lEvk(this.ctx), galois: this.plan.usesSum ? n.lGaloisKeys(this.ctx) : null }; }
+  /** Offline half of a masked upload, for one input of `length` values (one-hot over [lo, hi] or plain): a random r,
+   *  encrypted now (send `offline` to the server ahead of time; keep `secret`). Each mask is good for exactly one input. */
+  async mask(length, { onehot } = {}) {
+    if (!this.masked) throw new Error('mask: make the client with { masked: true }');
+    const id = crypto.randomBytes(16).toString('hex'), T = this.plan.t ?? 65537, H = (T - 1) / 2;
+    if (onehot) { const [lo, hi] = onehot, B = hi - lo + 1; const r = randBelow(length, B);
+      const offline = await this.encryptAsync(Int32Array.from(r, (v) => v + lo), { onehot }); offline.id = id; offline.masked = true;
+      return { secret: { id, length, onehot: [lo, hi], r, used: false }, offline }; }
+    const r = Int32Array.from(randBelow(length, T), (v) => (v > H ? v - T : v)); // uniform mod t, centered
+    const offline = await this.encryptAsync(r); offline.id = id; offline.masked = true;
+    return { secret: { id, length, onehot: null, r, used: false }, offline }; }
+  /** Online half: the values blinded by the mask (one-hot: (x - lo - r) mod B, log2(B) bits each; plain: x - r mod t).
+   *  Uniformly random to anyone without r. Throws on a second use of the same mask. */
+  maskedInput(arr, secret) {
+    if (secret.used) throw new Error('mask already used (a mask must never be reused)'); const a = Int32Array.from(arr);
+    if (a.length !== secret.length) throw new Error('masked input length differs from the mask');
+    const T = this.plan.t ?? 65537, H = (T - 1) / 2, r = secret.r, s = new Int32Array(a.length);
+    if (secret.onehot) { const [lo, hi] = secret.onehot, B = hi - lo + 1;
+      for (let i = 0; i < a.length; i++) { const v = a[i]; if (v < lo || v > hi) throw new Error(`one-hot value ${v} outside [${lo}, ${hi}]`); s[i] = (((v - lo - r[i]) % B) + B) % B; } }
+    else for (let i = 0; i < a.length; i++) { let v = (a[i] - r[i]) % T; if (v > H) v -= T; else if (v < -H) v += T; s[i] = v; }
+    secret.used = true; return { length: a.length, masked: true, id: secret.id, onehot: secret.onehot ? { lo: secret.onehot[0], k: secret.onehot[1] - secret.onehot[0] + 1 } : undefined, s }; }
   encrypt(arr, { onehot } = {}) {
     if (onehot) { const [lo, hi] = onehot; const a = arr instanceof Int32Array ? arr : Int32Array.from(arr), len = a.length;
       for (let i = 0; i < len; i++) { const v = a[i]; if (v < lo || v > hi) throw new Error(`one-hot value ${v} outside [${lo}, ${hi}]`); }
@@ -345,7 +396,8 @@ class LClient {
 class LServer {
   constructor(plan, keys) {
     if (keys.levels !== plan.levels) throw new Error('keys were made for a different plan depth');
-    this.plan = plan; this.ctx = n.lContext(plan.levels, true, plan.t ?? 65537); this.evk = n.lLoadEvk(this.ctx, keys.evk);
+    this.masked = !!keys.masked; this.masks = new Map(); this.usedMasks = new Set();
+    this.plan = plan; this.ctx = n.lContext(plan.levels + (this.masked ? 1 : 0), true, plan.t ?? 65537); this.evk = n.lLoadEvk(this.ctx, keys.evk);
     this.gk = plan.usesSum ? n.lLoadGaloisKeys(this.ctx, keys.galois) : null;
     this.full = new Map();
   }
@@ -374,6 +426,26 @@ class LServer {
       const got = ask.length ? yield ask : []; const per = new Map(live.map((L) => [L, []])); who.forEach((L, k) => per.get(L).push(got[k]));
       for (const L of live) L.next = L.g.next(per.get(L)); }
     return out; }
+  /** Store the offline half of a masked input (deserialized now, off the online path). One use each. */
+  storeMask(off) { if (!this.masked) throw new Error('storeMask: keys were not made for masked inputs');
+    if (this.masks.size >= (this.maxMasks ?? 1024)) throw new Error('too many unused masks stored');
+    if (typeof off.id !== 'string' || this.masks.has(off.id) || this.usedMasks.has(off.id)) throw new Error('mask id missing or already seen');
+    const top = this.plan.levels + 1, des = (b) => { const x = n.lDeserialize(this.ctx, b); if (n.lInfo(x).level !== top) throw new Error('mask must be a fresh encryption'); return x; };
+    const nb = Math.ceil(off.length / S);
+    if (off.onehot) { const { lo, k } = off.onehot; if (!(off.parts.length === k || (k >= 2 && off.parts.length === k - 1))) throw new Error('bad one-hot mask');
+      const parts = off.parts.map((p) => { if (p.blocks.length !== nb) throw new Error('mask block count'); return p.blocks.map(des); });
+      if (parts.length === k - 1) parts.push(Array.from({ length: nb }, (_, i) => n.lLinComb(this.ctx, parts.map((p) => p[i]), new Int32Array(parts.length).fill(-1), 1, false)));
+      this.masks.set(off.id, { length: off.length, onehot: { lo, k }, parts }); }
+    else { if (off.blocks.length !== nb) throw new Error('mask block count'); this.masks.set(off.id, { length: off.length, blocks: off.blocks.map(des) }); } }
+  #takeMask(e, nb, onehot) { const m = this.masks.get(e.id); if (!m) throw new Error('unknown or already used mask');
+    this.masks.delete(e.id); this.usedMasks.add(e.id);
+    if (m.length !== e.length || Math.ceil(m.length / S) !== nb || !e.s || e.s.length !== e.length) throw new Error('masked input does not match its mask');
+    if (!!onehot !== !!m.onehot || (onehot && (m.onehot.lo !== onehot[0] || m.onehot.k !== onehot[1] - onehot[0] + 1))) throw new Error('mask kind does not match the input');
+    return m; }
+  // one-hot of x = r + s (mod B): [x = j] = sum_k [r = k] [s = j - k]; the plaintext products use the extra level
+  *#unmaskOh(m, e, nb) { const c = this.ctx, B = m.onehot.k, out = Array.from({ length: B }, () => new Array(nb));
+    const got = yield Array.from({ length: nb }, (_, i) => ['lShiftOneHot', c, m.parts.map((p) => p[i]), e.s.slice(i * S, Math.min((i + 1) * S, e.length))]);
+    got.forEach((xs, i) => xs.forEach((x, j) => { out[j][i] = x; })); return out; }
   #const(v) { if (!this.full.has(v)) this.full.set(v, new Int32Array(S).fill(v)); return this.full.get(v); }
   #prep(args) {
     const { plan } = this; if (args.length !== plan.arity) throw new Error(`expected ${plan.arity} inputs`);
@@ -385,18 +457,23 @@ class LServer {
     const { plan } = this, c = this.ctx, self = this;
     const blk = (v, i) => (v.bcast ? v.blocks[0] : v.blocks[i]);
     const each = (k, f) => Array.from({ length: k }, (_, i) => f(i));
-    const fresh = (x) => { if (n.lInfo(x).level !== plan.levels) throw new Error('inputs must be fresh encryptions for this plan'); return x; };
+    const fresh = (x) => { const l = n.lInfo(x).level; if (l === plan.levels) return x; if (this.masked && l === plan.levels + 1) return n.lModSwitch(c, x);
+      throw new Error('inputs must be fresh encryptions for this plan'); };
     switch (s.op) {
       case 'ohinput': { const e = args[s.index], d = plan.onehot[s.index];
+        if (e && e.masked) { const m = this.#takeMask(e, nb, d); return { oh: yield* self.#unmaskOh(m, e, nb), bcast: false }; }
         if (!e || !e.onehot || e.onehot.lo !== d[0] || e.onehot.k !== d[1] - d[0] + 1 || !(e.parts.length === e.onehot.k || (e.onehot.k >= 2 && e.parts.length === e.onehot.k - 1))) throw new Error(`input ${s.index} must be one-hot over [${d[0]}, ${d[1]}]`);
         for (const p of e.parts) if (!Array.isArray(p.blocks) || p.blocks.length !== nb) throw new Error('input block count mismatch');
-        const flat = yield e.parts.flatMap((p) => p.blocks.map((b) => ['lDeserialize', c, b])); flat.forEach(fresh);
+        const flat = (yield e.parts.flatMap((p) => p.blocks.map((b) => ['lDeserialize', c, b]))).map(fresh);
         const oh = e.parts.map((_, t) => flat.slice(t * nb, (t + 1) * nb));
         if (oh.length === e.onehot.k - 1) { const ks = new Int32Array(oh.length).fill(-1); // compact upload: [x = hi] = 1 - sum of the others
           oh.push(yield each(nb, (i) => ['lLinComb', c, oh.map((p) => p[i]), ks, 1, false])); }
         return { oh, bcast: false }; }
-      case 'input': { const e = args[s.index]; if (!e || !Array.isArray(e.blocks) || e.blocks.length !== nb) throw new Error('input block count mismatch');
-        const blocks = yield e.blocks.map((b) => ['lDeserialize', c, b]); blocks.forEach(fresh); return { blocks, bcast: false }; }
+      case 'input': { const e = args[s.index];
+        if (e && e.masked) { const m = this.#takeMask(e, nb, null); // x = r + s: a plaintext add, no level used
+          return { blocks: m.blocks.map((x, i) => { const q = new Int32Array(S); q.set(e.s.subarray(i * S, Math.min((i + 1) * S, e.length))); return n.lModSwitch(c, n.lAddPlain(c, x, q)); }), bcast: false }; }
+        if (!e || !Array.isArray(e.blocks) || e.blocks.length !== nb) throw new Error('input block count mismatch');
+        const blocks = (yield e.blocks.map((b) => ['lDeserialize', c, b])).map(fresh); return { blocks, bcast: false }; }
       case 'plain': { const p = Int32Array.from(args[s.index]); const raw = each(nb, (i) => { const q = new Int32Array(S); q.set(p.subarray(i * S, Math.min((i + 1) * S, len))); return q; });
         return { raw, plain: raw.map((q) => n.lEncodePlain(c, q)), bcast: false }; }
       case 'lcomb': { const bc = a.every((x) => x.bcast); const blk = (v, i) => (v.bcast ? v.blocks[0] : v.blocks[i]);
@@ -459,4 +536,4 @@ class LServer {
   }
 }
 
-module.exports = { withT, validT, LSym, compileLeveled, fromJSON, select, table, ohDomain, encodeInput, checkInput, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };
+module.exports = { encodeMask, decodeMask, withT, validT, LSym, compileLeveled, fromJSON, select, table, ohDomain, encodeInput, checkInput, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };

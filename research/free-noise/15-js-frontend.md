@@ -188,3 +188,37 @@ Effect on two 12-bit digit inputs with four results (`[x > y, x === y, max, x <=
 **Pitfall** (found by the 24-bit comparison test): writing a constant row as a trivial ciphertext gave that table's product a different message factor from its sibling indicators. A later linear combination of the indicators at the last level then needed scalars ~t/2 to align the factors, and the noise overflowed the single 31-bit limb. Constant rows now stay combinations of the indicators, which share one factor.
 
 The general hazard remains: combining values with different factors at level 1 costs log2(t) bits of noise. Factor choice in `lDot` (the first pair decides) could be made canonical per one-hot group.
+
+## Masked uploads: offline masks, a few bits online
+
+Upload size is the bottleneck for a remote server: the premium app sends 16.9 MB per 16384 rows, nearly all of it seeded one-hot ciphertexts.
+
+**The idea:** split each input into an offline half (sent ahead of time) and an online half (a few bits per value).
+
+- **Plain input x:** offline Enc(r) with r uniform mod t; online s = x − r mod t, sent in the clear. The server computes Enc(r) + s, a plaintext add that uses no level.
+- **One-hot input x in [lo, lo+B):** offline Enc([r = k]) for k < B (compact, B−1 parts), r uniform in [0, B); online s = (x − lo − r) mod B, log2 B bits. The server rotates the indicators slot by slot: [x = j] = Σ_k [s = j − k]·[r = k]. That is B encoded 0/1 masks and B plaintext dots (`lShiftOneHot`, a fused native op on the pool).
+
+**Security:** s is uniform and independent of x, given r hidden under RLWE: a one-time pad. Each mask is single-use, enforced on both sides:
+- the client refuses to reuse a secret;
+- the server deletes a mask on use and refuses any id it has seen before.
+
+**Cost:**
+- **Level:** a plaintext product with a per-slot 0/1 vector grows noise by about log2 t + 7 bits, about one limb. Masked contexts therefore carry one extra prime: masks are encrypted at L+1 and arrive at L, where the plan expects fresh inputs. Ordinary uploads at L+1 are switched down, so a masked context accepts both.
+- **Server:** B=4, L6: 8.5 ms per digit block (4 encodes at 0.5 ms, 4 dots with mod switch at 1.35 ms).
+
+Premium app, 16384 rows:
+
+| | plain | masked |
+|---|---|---|
+| online upload | 16.9 MB | **0.049 MB** (345×) |
+| offline upload | 0 | 19.7 MB |
+| server | 44 ms | 91 ms |
+| HTTP on localhost, online | 184 ms | 125 ms |
+
+The server time grows because the client's encryption work moved into the shift. On any real uplink the online gain is seconds (16.9 MB at 100 Mbps is 1.35 s). Total bytes do not shrink; they move to idle time.
+
+**Considered and set aside:** transciphering (e.g. Pasta-4 over Z_65537: no full-round algebraic break found; fault and side-channel attacks do not apply to a user's own client).
+- It would shrink the total bytes as well. But its per-nonce random matrices need ~10k per-slot plaintext products per 524k keystream elements, about 7 µs of server time per element, roughly 2.6 MB/s of "bandwidth": no better than uploading.
+- Precomputing the keystream offline helps, but then it is no better than masks, which are simpler and need no new cipher assumption.
+
+API: `new SegClient(app, { masked: true })`, `remote.prepare(rows)` (offline), then `remote.run(cols)` as before. Server route: `POST /leveled/mask/<key id>`.

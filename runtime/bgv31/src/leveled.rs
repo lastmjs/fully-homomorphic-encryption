@@ -1060,6 +1060,21 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
     if c.is_null() || x.is_null() || n > N { return std::ptr::null_mut() } let m: Vec<i64> = lsl(d, n).iter().map(|&v| v as i64).collect();
     lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).add_plain(&*x, &m)))) }
 /// sum_i x_i p_i (plaintext weights), one mod switch.
+/// Masked one-hot upload: parts are [r = k] for k < B (r secret, fresh), s public with x = r + s (mod B) per slot.
+/// out[j] = [x = j] = sum_k [s = j - k] [r = k]: B mask encodes and B plaintext dots, one level.
+impl LCtx {
+    pub fn shift_onehot(&self, parts: &[&LCt], s: &[i32]) -> Option<Vec<LCt>> {
+        let b = parts.len(); if b == 0 || b > 256 || s.len() > N || s.iter().any(|&v| v < 0 || v as usize >= b) { return None }
+        if parts.iter().any(|x| x.parts.len() != 2 || x.level() < 2 || x.level() != parts[0].level()) { return None }
+        let masks: Vec<LPlain> = pmap(b, |v| self.encode_plain(&(0..N).map(|i| (i < s.len() && s[i] as usize == v) as i64).collect::<Vec<_>>()));
+        Some(pmap(b, |j| { let ps: Vec<&LPlain> = (0..b).map(|k| &masks[(j + b - k) % b]).collect(); self.dot_plain(parts, &ps) }))
+    }
+}
+#[no_mangle] pub unsafe extern "C" fn lbgv_shift_onehot(c: *const LCtx, xs: *const *const LCt, n: usize, s: *const i32, len: usize, out: *mut *mut LCt) -> bool {
+    if c.is_null() || xs.is_null() || s.is_null() || out.is_null() || n == 0 || n > 256 || len > N { return false }
+    let xs = lsl(xs, n); if xs.iter().any(|p| p.is_null()) { return false } let xs: Vec<&LCt> = xs.iter().map(|&p| &*p).collect();
+    match (*c).shift_onehot(&xs, lsl(s, len)) { Some(v) => { for (j, x) in v.into_iter().enumerate() { *out.add(j) = Box::into_raw(Box::new(x)) } true } None => false }
+}
 #[no_mangle] pub unsafe extern "C" fn lbgv_dot_plain(c: *const LCtx, xs: *const *const LCt, ps: *const *const LPlain, n: usize) -> *mut LCt {
     if c.is_null() || xs.is_null() || ps.is_null() || n == 0 || n > 1 << 20 { return std::ptr::null_mut() }
     let (xs, ps) = (lsl(xs, n), lsl(ps, n)); if xs.iter().any(|p| p.is_null()) || ps.iter().any(|p| p.is_null()) { return std::ptr::null_mut() }
@@ -1274,5 +1289,19 @@ mod lincomb_levels {
             let r = k.lin_comb_sw(&[&x0, &x1, &x2, &x3], &ks, c0, &x0, sw); let got = k.decrypt(&r);
             let w = want(&ks, c0); let bad = (0..N).filter(|&i| got[i] != w[i]).count(); assert_eq!(bad, 0, "ks {ks:?} c0 {c0} sw {sw} level {} fac {}", r.level(), r.fac);
         }
+    }
+}
+#[cfg(test)]
+mod shift_prof {
+    use super::*;
+    #[test] #[ignore] fn shift_profile() {
+        for lv in [4usize, 6] { let mut c = LCtx::new(lv); let s: Vec<i32> = (0..N as i32).map(|i| i % 4).collect();
+            let parts: Vec<LCt> = (0..4).map(|k| c.encrypt(&(0..N).map(|i| (i % 4 == k) as i64).collect::<Vec<_>>())).collect(); let pr: Vec<&LCt> = parts.iter().collect();
+            let m: Vec<i64> = (0..N).map(|i| (i % 4 == 1) as i64).collect();
+            let tm = |f: &dyn Fn()| { f(); let t = std::time::Instant::now(); for _ in 0..10 { f() } t.elapsed().as_secs_f64() * 100.0 };
+            let te = tm(&|| { std::hint::black_box(c.encode_plain(&m)); }); let tc = tm(&|| { std::hint::black_box(c.encode(&m)); });
+            let p = c.encode_plain(&m); let ps = vec![&p; 4]; let td = tm(&|| { std::hint::black_box(c.dot_plain(&pr, &ps)); });
+            let ts = tm(&|| { std::hint::black_box(c.shift_onehot(&pr, &s)); });
+            eprintln!("L{lv}: encode_plain {te:.2} ms (slot encode {tc:.2}), dot_plain(4) {td:.2} ms, shift_onehot B=4 {ts:.2} ms (pool)"); }
     }
 }
