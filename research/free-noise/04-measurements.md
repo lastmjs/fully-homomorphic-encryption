@@ -91,3 +91,18 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 ### SlotsToCoeffs-first variant (OpenFHE `EvalBootstrapSetup(..., true, true)`), same N, 1 thread
 - Bootstrap 12.2 s total (StC ≈ 1.8 s at the low level, then CtS 4.9 s and EvalMod 4.6 s). Output: **6 levels available** at 34-bit precision, against 3 levels at 22 bits in the standard variant.
 - **Refresh cost per useful level: ≈ 2.0 s against ≈ 4.1 s**, a 2× gain in amortization. Engineering levers of this kind are worth ≈ 2–10× in total, not 10³.
+
+## End-to-end workload slowdowns vs native (OpenFHE BFV, t = 65537, 128-bit, N = 8192, n = 2^20 values; `ofhe-bench/workloads.cpp`)
+| Workload | FHE (1 thread) | Native (vectorized C++) | **Slowdown** | 12 threads |
+|---|---|---|---|---|
+| W1 sum of vector | 29.8 ms | 0.28 ms | **105×** | 99× |
+| W2 affine 3x + 7 | 103 ms | 0.63 ms | **164×** | 66× |
+| W3 dot with plaintext weights | 47.9 ms | 0.75 ms | **64×** | 70× |
+| W4 encrypted × encrypted (elementwise) | 1389 ms | 1.18 ms | **1178×** | 1421× |
+
+**Honest reading.**
+- Linear and aggregate workloads are **≈ 10²× today** with an off-the-shelf library. That is the 3rd rung, not yet near-native.
+- The raw-primitive bound (bench-h1: ≈ 2 cycles per coefficient-limb for add) predicts ≈ 10–30×, so ≈ 5–10× is library overhead (allocation, generality), which can be engineered away.
+- **Encrypted × encrypted is ≈ 10³×** even without refresh. BFV multiplication (scale-invariant tensoring with base extension) is costlier than BGV/CKKS; the bench-h1 BGV estimate is ≈ 3·10³ cycles per slot ≈ 10³×.
+- **Native baselines are auto-vectorized loops (≈ 0.3 ns per element).** Against scalar JS (Node) the ratios would be ≈ 3–10× smaller. For the "Node app" goal, linear workloads are ≈ 10–30× slower than plain JS today.
+- Multithreading barely helps at this size (memory-bound, and OpenFHE parallelizes within operations).
