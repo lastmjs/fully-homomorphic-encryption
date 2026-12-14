@@ -204,3 +204,15 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - 8→4-bit LUT at 128-bit security: OpenFHE requires N = 2^16 (depth 24). **It was killed by the 6 GB cap even at 4096 slots.** Not measurable on this machine's job budget.
 - At toy parameters it was ≈ 3.5× the Boolean LUT's time per ciphertext (1.48 s vs 0.43 s at N = 4096). So multi-bit LUTs probably cost ≈ 3–5× a Boolean LUT per slot while doing ≈ 8× the bits: **a net ≈ 2× gain per bit, not 8×.**
 - Precision drives depth, and depth drives N and memory. That is the same structural wall seen for plain bootstrapping.
+
+### Where FBT time goes (gdb stack sampling, 67 samples inside EvalFBT, fully packed Boolean LUT, N = 2^15)
+| Phase | Share |
+|---|---|
+| Chebyshev series (mod-reduction / LUT polynomial) | ≈ 40%, of which a third is rescaling (ModReduce) and a third key switching |
+| CoeffsToSlots (rotations, mult, key-switch precompute) | ≈ 35% |
+| SlotsToCoeffs (decoding) | ≈ 9% |
+| Other (mod raise, level adjust) | rest |
+
+- It is the same three-way profile as plain bootstrapping (CtS 40 / EvalMod 37 / StC 16).
+- **A Boolean LUT pays the full EvalMod machinery.** The polynomial phase is sized for precision the output doesn't need.
+- Key generation (EvalBootstrapKeyGen) is 56% of total process time. It is one-time, but at ≈ 10 s it matters for a server's cold start.
