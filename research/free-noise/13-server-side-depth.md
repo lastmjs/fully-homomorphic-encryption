@@ -96,3 +96,10 @@ x^8 by three switched squarings from L = 6 takes 763 ns per slot with relineariz
 | 10 | 906 ns | 12499 ns | 14× |
 
 At L = 3 that is about 13 ns per encrypted product, inside a dot. Linear algebra (matrix × vector, which is most of ML inference) gets server-side depth at roughly a few tens of times native, not hundreds.
+
+## Rotations and server-side totals, 2026-12-14
+Relin is now a general hybrid key switch. Galois keys switch s(X^g) to s.
+- **Automorphisms on NTT form are slot permutations.** Each map is read off the NTT of the monomial X, whose values are the evaluation points and are distinct by construction. Random polynomials collide with probability N²/q ≈ 1/8, which an early version hit.
+- **`sum_slots`** doubles over ⟨3⟩ × ⟨−1⟩, 13 + 1 key switches. The Galois group acts transitively on the slots, so the result doesn't depend on the slot order.
+
+Cost: 30 ms per ciphertext at L = 3 and 67 ms at L = 6, against about 1 µs for summing 16384 numbers natively. A total is still far from native (≈ 10⁴×). It is cheap only when amortized over a lot of work per ciphertext, or avoided by keeping data batched across ciphertexts, as the MLP example does.

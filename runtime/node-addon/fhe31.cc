@@ -31,6 +31,7 @@ LCt* lbgv_encrypt(LCtx*, const int32_t*, size_t); bool lbgv_decrypt(const LCtx*,
 uint32_t lbgv_level(const LCt*); uint32_t lbgv_parts(const LCt*);
 struct LPlain; LPlain* lbgv_encode_plain(const LCtx*, const int32_t*, size_t); void lbgv_free_plain(LPlain*); size_t lbgv_plain_bytes(const LPlain*);
 LCt* lbgv_mul_plain(const LCtx*, const LCt*, const LPlain*); LCt* lbgv_add_plain(const LCtx*, const LCt*, const int32_t*, size_t); LCt* lbgv_dot_plain(const LCtx*, const LCt* const*, const LPlain* const*, size_t);
+struct GKeys; uint8_t* lbgv_galois_keys(LCtx*, size_t*); GKeys* lbgv_load_galois(const LCtx*, const uint8_t*, size_t); void lbgv_free_galois(GKeys*); LCt* lbgv_sum_slots(const LCtx*, const LCt*, const GKeys*);
 LCt* lbgv_mul(const LCtx*, const LCt*, const LCt*, const Evk*); LCt* lbgv_dot(const LCtx*, const LCt* const*, const LCt* const*, size_t, const Evk*); LCt* lbgv_add(const LCtx*, const LCt*, const LCt*);
 uint8_t* lbgv_serialize(const LCt*, size_t*); LCt* lbgv_deserialize(const LCtx*, const uint8_t*, size_t);
 }
@@ -242,6 +243,15 @@ static napi_value LDotPlain(napi_env env, napi_callback_info info) {
     for (uint32_t i = 0; i < nx; i++) { napi_value v; napi_get_element(env, a[1], i, &v); px[i] = lct(env, v); napi_get_element(env, a[2], i, &v); pp[i] = argT<LPlain>(env, v, &LPL_TAG);
         if (!px[i] || !pp[i]) return err(env, "lDotPlain: elements must be leveled ciphertexts / encoded plaintexts"); }
     return wrapLCt(env, lbgv_dot_plain(c, px.data(), pp.data(), nx)); }
+static const napi_type_tag GK_TAG = {0x6c62677667616c21ULL, 0x4a5b6c7d8e9fa0b1ULL};
+static void finGk(node_api_basic_env env, void* d, void* hint) { int64_t a; napi_adjust_external_memory(env, -static_cast<int64_t>(reinterpret_cast<size_t>(hint)), &a); lbgv_free_galois(static_cast<GKeys*>(d)); }
+static napi_value LGaloisKeys(napi_env env, napi_callback_info info) { napi_value a[1]; args(env, info, a, 1); LCtx* c = lctx(env, a[0]); if (!c) return err(env, "expected a leveled context"); size_t n = 0; uint8_t* p = lbgv_galois_keys(c, &n); return bufOut(env, p, n, false); }
+static napi_value LLoadGalois(napi_env env, napi_callback_info info) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lLoadGaloisKeys(ctx, bytes)"); LCtx* c = lctx(env, a[0]); void* d; size_t n;
+    if (!c || !bytesArg(env, a[1], &d, &n)) return err(env, "lLoadGaloisKeys(ctx, Buffer)"); return wrapT(env, lbgv_load_galois(c, static_cast<uint8_t*>(d), n), &GK_TAG, finGk, n, "invalid Galois keys (or for other parameters)"); }
+static napi_value LSumSlots(napi_env env, napi_callback_info info) {
+    napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lSumSlots(ctx, x, galoisKeys)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]); GKeys* g = argT<GKeys>(env, a[2], &GK_TAG);
+    if (!c || !x || !g) return err(env, "lSumSlots(ctx, x, galoisKeys)"); return wrapLCt(env, lbgv_sum_slots(c, x, g)); }
 static napi_value LAdd(napi_env env, napi_callback_info info) {
     napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lAdd(ctx, x, y)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]);
     if (!c || !x || !y) return err(env, "lAdd(ctx, x, y)"); return wrapLCt(env, lbgv_add(c, x, y)); }
@@ -266,7 +276,7 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0},
         {"lContext", 0, LContext, 0, 0, 0, napi_default, 0}, {"lExportKey", 0, LExportKey, 0, 0, 0, napi_default, 0}, {"lEvk", 0, LEvk, 0, 0, 0, napi_default, 0},
         {"lLoadEvk", 0, LLoadEvk, 0, 0, 0, napi_default, 0}, {"lEncrypt", 0, LEncrypt, 0, 0, 0, napi_default, 0}, {"lDecrypt", 0, LDecrypt, 0, 0, 0, napi_default, 0},
-        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDot, 0, 0, 0, napi_default, 0}, {"lEncodePlain", 0, LEncodePlain, 0, 0, 0, napi_default, 0}, {"lMulPlain", 0, LMulPlain, 0, 0, 0, napi_default, 0}, {"lAddPlain", 0, LAddPlain, 0, 0, 0, napi_default, 0}, {"lDotPlain", 0, LDotPlain, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
+        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDot, 0, 0, 0, napi_default, 0}, {"lGaloisKeys", 0, LGaloisKeys, 0, 0, 0, napi_default, 0}, {"lLoadGaloisKeys", 0, LLoadGalois, 0, 0, 0, napi_default, 0}, {"lSumSlots", 0, LSumSlots, 0, 0, 0, napi_default, 0}, {"lEncodePlain", 0, LEncodePlain, 0, 0, 0, napi_default, 0}, {"lMulPlain", 0, LMulPlain, 0, 0, 0, napi_default, 0}, {"lAddPlain", 0, LAddPlain, 0, 0, 0, napi_default, 0}, {"lDotPlain", 0, LDotPlain, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
         {"lSerialize", 0, LSerialize, 0, 0, 0, napi_default, 0}, {"lDeserialize", 0, LDeserialize, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;
 }

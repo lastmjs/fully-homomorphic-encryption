@@ -36,6 +36,10 @@ function refuse_(name, f) { try { f(); console.log(`FAIL ${name} accepted`); } c
   for (let i = 0; i < S; i++) { let w = bias[i]; for (let r = 0; r < 8; r++) w += xs[r][i] * ws[r][i]; if (o1[i] !== red(w) || o2[i] !== red(BigInt(w) * BigInt(w))) bad++; }
   console.log(bad ? `FAIL plaintext dot ${bad}` : 'ok lDotPlain + lAddPlain + square', n.lInfo(sq), `${dt.toFixed(0)} ns/slot for the 8-term row`);
   const m1 = n.lMulPlain(srv, cx[0], pw[0]); const o = n.lDecrypt(cli, m1, 4); console.log(o[0] === xs[0][0] * ws[0][0] ? 'ok lMulPlain' : 'FAIL lMulPlain'); }
+// server-side total: every slot := sum of all slots (Galois keys)
+{ const gk = n.lLoadGaloisKeys(srv, n.lGaloisKeys(cli)); const t0 = process.hrtime.bigint(); const tot = n.lSumSlots(srv, x2, gk);
+  const dt = Number(process.hrtime.bigint() - t0) / 1e6; const o = n.lDecrypt(cli, tot, S); let want = 0; for (let i = 0; i < S; i++) want += m[i] * m[i];
+  console.log(o.every(v => v === red(want)) ? 'ok lSumSlots' : 'FAIL lSumSlots', `${dt.toFixed(1)} ms`); }
 // key export round trip
 const k2 = n.lContext(n.lExportKey(cli)); const o = n.lDecrypt(k2, x2, 3); console.log(o[0] === m[0] * m[0] ? 'ok key export' : 'FAIL key export');
 const refuse = (name, f) => { try { f(); console.log(`FAIL ${name} accepted`); } catch { console.log(`ok ${name} refused`); } };
