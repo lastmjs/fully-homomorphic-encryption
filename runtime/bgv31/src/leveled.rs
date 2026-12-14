@@ -14,6 +14,7 @@ use tfhe_ntt::prime32::Plan;
 
 /// Most parts a relin-free ciphertext may have (degree MAXP - 1).
 pub const MAXP: usize = 17;
+pub struct LPlain { limbs: Vec<Vec<u32>> }
 pub struct LCtx {
     pub qs: Vec<u32>, // q_0..q_{L-1}
     pub p: u32,       // special prime
@@ -183,6 +184,42 @@ impl LCtx {
             parts[1].push((0..N).map(|i| m.reduce(a0[i] as u64 * b1[i] as u64 + a1[i] as u64 * b0[i] as u64)).collect()); // < 2 q^2 < q 2^32
             parts[2].push((0..N).map(|i| m.mul(a1[i], b1[i])).collect()); let _ = q; }
         LCt { parts, fac: mm(x.fac, y.fac, T) }
+    }
+    /// Plaintext slots encoded for multiplication: NTT form in every ciphertext limb (public: no secret needed).
+    pub fn encode_plain(&self, m: &[i64]) -> LPlain { let pm = self.encode(m); LPlain { limbs: (0..self.levels()).map(|j| self.ntt_of(&pm, j)).collect() } }
+    /// x * p slotwise, then a mod switch (a plaintext product grows the noise by about log2(t) + 7 bits, about
+    /// a limb). Factor unchanged by the product.
+    pub fn mul_plain(&self, x: &LCt, p: &LPlain) -> LCt {
+        assert!(x.level() >= 2, "levels exhausted");
+        let parts = x.parts.iter().map(|pt| (0..x.level()).map(|j| { let m = self.ms[j]; let (a, b) = (&pt[j], &p.limbs[j]); (0..N).map(|i| m.mul(a[i], b[i])).collect() }).collect()).collect();
+        self.mod_switch(&LCt { parts, fac: x.fac })
+    }
+    /// x + m slotwise (m is scaled by x's factor so the sum decrypts to x + m). No level is used.
+    pub fn add_plain(&self, x: &LCt, m: &[i64]) -> LCt {
+        let f = x.fac as i64; let pm = self.encode(&m.iter().map(|&v| (v.rem_euclid(T as i64) * f) % T as i64).collect::<Vec<_>>());
+        let mut parts: Vec<Vec<Vec<u32>>> = x.parts.clone();
+        for j in 0..x.level() { let q = self.qs[j]; let e = self.ntt_of(&pm, j); for i in 0..N { parts[0][j][i] = ad(parts[0][j][i], e[i], q) } }
+        LCt { parts, fac: x.fac }
+    }
+    /// sum_i x_i * p_i (plaintext weights) with fused accumulation and one mod switch: a matrix row times an
+    /// encrypted vector.
+    pub fn dot_plain(&self, xs: &[&LCt], ps: &[&LPlain]) -> LCt {
+        assert!(!xs.is_empty() && xs.len() == ps.len() && xs.len() < 1 << 30);
+        let lo = xs.iter().map(|c| c.level()).min().unwrap(); assert!(lo >= 2, "levels exhausted");
+        let mut f = xs[0].fac; for j in lo..xs[0].level() { f = mm(f, tinv(self.qs[j] as u64), T) }
+        let np = xs.iter().map(|x| x.parts.len()).max().unwrap();
+        // operands above `lo` are rescaled for free before switching; one already at `lo` with another factor is
+        // scaled there (noise x k, k < t: rare, e.g. mixing a product result with a fresh input at the same level)
+        let conv: Vec<LCt> = xs.iter().map(|x| self.to_level_fac(x, lo, f).unwrap_or_else(|| {
+            let k = mm(f, tinv(x.fac as u64), T); let k = if k > T / 2 { k as i64 - T as i64 } else { k as i64 };
+            let mut d = self.mul_const(x, k); d.fac = f; d })).collect();
+        let parts = (0..np).step_by(2).fold(vec![vec![]; np], |mut acc, k0| {
+            for j in 0..lo { let m = self.ms[j]; let r3 = (m.r2 as u128 * ((1u128 << 32) % m.q as u128) % m.q as u128) as u64;
+                let (mut o0, mut o1) = (vec![0u64; N], vec![0u64; N]); let zero = vec![0u32; N];
+                for (x, p) in conv.iter().zip(ps) { let a = x.parts.get(k0).map_or(&zero, |v| &v[j]); let b = x.parts.get(k0 + 1).map_or(&zero, |v| &v[j]); mac2(&mut o0, &mut o1, &p.limbs[j], a, b, m) }
+                acc[k0].push(reduce_u64_c(&o0, m, r3)); if k0 + 1 < np { acc[k0 + 1].push(reduce_u64_c(&o1, m, r3)) } }
+            acc });
+        self.mod_switch(&LCt { parts, fac: f })
     }
     /// x brought to `lvl` with message factor `fac`: scaled before being switched down (no extra noise);
     /// None if it is already at `lvl` with another factor (scaling there would multiply its noise).
@@ -434,6 +471,22 @@ mod tests {
         let d3 = k.dot(&[&cs[0], &z], &[&cs[2], &cs[3]], &ev);
         assert_eq!(k.decrypt(&d3), (0..N).map(|i| c(ms[0][i] as i128 * ms[2][i] as i128 + ms[1][i] as i128 * ms[3][i] as i128)).collect::<Vec<_>>());
     }
+    #[test] fn plain_ops() {
+        if T > 1 << 20 { return }
+        let mut k = LCtx::new(4); let ev = k.evk(); let srv = LCtx::public(4); let n = 6;
+        let ms: Vec<Vec<i64>> = (0..n).map(|r| (0..N as i64).map(|i| (i * (r as i64 + 2)) % 13 - 6).collect()).collect();
+        let ws: Vec<Vec<i64>> = (0..n).map(|r| (0..N as i64).map(|i| (i * 31 + r as i64 * 7) % 2001 - 1000).collect()).collect();
+        let cs: Vec<LCt> = ms.iter().map(|m| k.encrypt(m)).collect(); let ps: Vec<LPlain> = ws.iter().map(|w| srv.encode_plain(w)).collect();
+        let y = srv.mul_plain(&cs[0], &ps[0]); assert_eq!(k.decrypt(&y), (0..N).map(|i| c(ms[0][i] as i128 * ws[0][i] as i128)).collect::<Vec<_>>());
+        let sq = srv.mod_switch(&srv.mul(&cs[1], &cs[1], &ev)); // other level and factor, mixed in below
+        let mut xs: Vec<&LCt> = cs.iter().collect(); xs[2] = &sq;
+        let d = srv.dot_plain(&xs, &ps.iter().collect::<Vec<_>>());
+        let want: Vec<i64> = (0..N).map(|i| c((0..n).map(|r| (if r == 2 { ms[1][i] * ms[1][i] } else { ms[r][i] }) as i128 * ws[r][i] as i128).sum())).collect();
+        assert_eq!(k.decrypt(&d), want);
+        let e = srv.add_plain(&d, &ws[0]); assert_eq!(k.decrypt(&e), (0..N).map(|i| c(want[i] as i128 + ws[0][i] as i128)).collect::<Vec<_>>());
+        // then a ciphertext product on top
+        let z = srv.mul(&e, &e, &ev); assert_eq!(k.decrypt(&z), (0..N).map(|i| { let v = c(want[i] as i128 + ws[0][i] as i128) as i128; c(v * v) }).collect::<Vec<_>>());
+    }
     #[test] fn relin_and_mod_switch_exact() {
         if T > 1 << 20 { return } // needs a small t (see module docs)
         let mut k = LCtx::new(4); let ev = k.evk();
@@ -477,7 +530,9 @@ mod tests {
             println!("L={levels}: tensor {:.1} ns/slot, relin {:.1} ns/slot, mod_switch {:.1} ns/slot", ns(tm), ns(tr), ns(ts));
             if levels >= 3 { let xs: Vec<&LCt> = (0..16).map(|_| &x).collect(); let t0 = std::time::Instant::now(); std::hint::black_box(k.dot(&xs, &xs, &ev)); let a = t0.elapsed().as_secs_f64();
               let t0 = std::time::Instant::now(); let mut s = k.mod_switch(&k.mul(&x, &x, &ev)); for _ in 1..16 { s = k.add(&s, &k.mod_switch(&k.mul(&x, &x, &ev))) } std::hint::black_box(&s); let b = t0.elapsed().as_secs_f64();
-              println!("      16-term dot at L={levels}: lazy relin {:.0} ns/slot, relin per product {:.0} ns/slot", ns(a), ns(b)); }
+              { let p = k.encode_plain(&(0..N as i64).map(|i| i % 100).collect::<Vec<_>>()); let ps: Vec<&LPlain> = (0..16).map(|_| &p).collect(); let xs: Vec<&LCt> = (0..16).map(|_| &x).collect();
+              let t0 = std::time::Instant::now(); std::hint::black_box(k.dot_plain(&xs, &ps)); println!("      16-term plaintext dot at L={levels}: {:.0} ns/slot", ns(t0.elapsed().as_secs_f64())); }
+            println!("      16-term dot at L={levels}: lazy relin {:.0} ns/slot, relin per product {:.0} ns/slot", ns(a), ns(b)); }
             // relin-free alternative: x^8 by 3 squarings with mod switches vs with relinearization
             if levels >= 4 { let t0 = std::time::Instant::now(); let x2 = k.mod_switch(&k.mul_any(&x, &x)); let x4 = k.mod_switch(&k.mul_any(&x2, &x2)); let x8 = k.mod_switch(&k.mul_any(&x4, &x4)); std::hint::black_box(&x8); let a = t0.elapsed().as_secs_f64();
               let t0 = std::time::Instant::now(); let y2 = k.mod_switch(&k.mul(&x, &x, &ev)); let y4 = k.mod_switch(&k.mul(&y2, &y2, &ev)); let y8 = k.mod_switch(&k.mul(&y4, &y4, &ev)); std::hint::black_box(&y8); let b = t0.elapsed().as_secs_f64();
@@ -578,5 +633,23 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
     let xs: Vec<&LCt> = xs.iter().map(|&p| &*p).collect(); let ys: Vec<&LCt> = ys.iter().map(|&p| &*p).collect(); let c = &*c;
     if (*e).b.len() != c.levels() || xs.iter().chain(&ys).any(|v| v.parts.len() != 2 || v.level() < 2) { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || Box::into_raw(Box::new(c.dot(&xs, &ys, &*e)))) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_encode_plain(c: *const LCtx, d: *const i32, n: usize) -> *mut LPlain {
+    if c.is_null() || n > N { return std::ptr::null_mut() } let m: Vec<i64> = lsl(d, n).iter().map(|&x| x as i64).collect();
+    lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).encode_plain(&m)))) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_free_plain(p: *mut LPlain) { if !p.is_null() { drop(Box::from_raw(p)) } }
+#[no_mangle] pub unsafe extern "C" fn lbgv_plain_bytes(p: *const LPlain) -> usize { if p.is_null() { 0 } else { (*p).limbs.len() * N * 4 } }
+#[no_mangle] pub unsafe extern "C" fn lbgv_mul_plain(c: *const LCtx, x: *const LCt, p: *const LPlain) -> *mut LCt {
+    if c.is_null() || x.is_null() || p.is_null() || (*x).level() < 2 || (*p).limbs.len() != (*c).levels() { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).mul_plain(&*x, &*p)))) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_add_plain(c: *const LCtx, x: *const LCt, d: *const i32, n: usize) -> *mut LCt {
+    if c.is_null() || x.is_null() || n > N { return std::ptr::null_mut() } let m: Vec<i64> = lsl(d, n).iter().map(|&v| v as i64).collect();
+    lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).add_plain(&*x, &m)))) }
+/// sum_i x_i p_i (plaintext weights), one mod switch.
+#[no_mangle] pub unsafe extern "C" fn lbgv_dot_plain(c: *const LCtx, xs: *const *const LCt, ps: *const *const LPlain, n: usize) -> *mut LCt {
+    if c.is_null() || xs.is_null() || ps.is_null() || n == 0 || n > 1 << 20 { return std::ptr::null_mut() }
+    let (xs, ps) = (lsl(xs, n), lsl(ps, n)); if xs.iter().any(|p| p.is_null()) || ps.iter().any(|p| p.is_null()) { return std::ptr::null_mut() }
+    let c = &*c; let xs: Vec<&LCt> = xs.iter().map(|&p| &*p).collect(); let ps: Vec<&LPlain> = ps.iter().map(|&p| &*p).collect();
+    if xs.iter().any(|v| v.level() < 2) || ps.iter().any(|p| p.limbs.len() != c.levels()) { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || Box::into_raw(Box::new(c.dot_plain(&xs, &ps)))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_serialize(x: *const LCt, len: *mut usize) -> *mut u8 { if x.is_null() || len.is_null() { return std::ptr::null_mut() } out_bytes((*x).to_bytes(), len) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_deserialize(c: *const LCtx, p: *const u8, n: usize) -> *mut LCt { if c.is_null() { return std::ptr::null_mut() } let b = lsl(p, n); lguard(std::ptr::null_mut(), || LCt::from_bytes(b, &*c).map_or(std::ptr::null_mut(), |x| Box::into_raw(Box::new(x)))) }

@@ -26,6 +26,16 @@ function refuse_(name, f) { try { f(); console.log(`FAIL ${name} accepted`); } c
   const t0 = process.hrtime.bigint(); for (let k = 0; k < 5; k++) n.lDot(srv, cs.slice(0, 8), cs.slice(8), evk);
   console.log(`lDot 8 terms at L=${L}: ${(Number(process.hrtime.bigint() - t0) / 5 / S).toFixed(0)} ns/slot`);
   refuse_('lDot length mismatch', () => n.lDot(srv, cs.slice(0, 2), cs.slice(0, 3), evk)); }
+// plaintext weights: matrix row x encrypted vector, then + bias, then a ciphertext square on the server
+{ const xs = Array.from({length: 8}, (_, r) => Int32Array.from({length: S}, (_, i) => ((i + r) % 11) - 5));
+  const ws = Array.from({length: 8}, (_, r) => Int32Array.from({length: S}, (_, i) => ((i * 7 + r * 3) % 401) - 200));
+  const bias = Int32Array.from({length: S}, (_, i) => (i % 50) - 25);
+  const cx = xs.map(v => up(n.lEncrypt(cli, v))), pw = ws.map(w => n.lEncodePlain(srv, w));
+  const t0 = process.hrtime.bigint(); const h = n.lAddPlain(srv, n.lDotPlain(srv, cx, pw), bias); const dt = Number(process.hrtime.bigint() - t0) / S;
+  const sq = n.lMul(srv, h, h, evk); const o1 = n.lDecrypt(cli, h, S), o2 = n.lDecrypt(cli, sq, S); let bad = 0;
+  for (let i = 0; i < S; i++) { let w = bias[i]; for (let r = 0; r < 8; r++) w += xs[r][i] * ws[r][i]; if (o1[i] !== red(w) || o2[i] !== red(BigInt(w) * BigInt(w))) bad++; }
+  console.log(bad ? `FAIL plaintext dot ${bad}` : 'ok lDotPlain + lAddPlain + square', n.lInfo(sq), `${dt.toFixed(0)} ns/slot for the 8-term row`);
+  const m1 = n.lMulPlain(srv, cx[0], pw[0]); const o = n.lDecrypt(cli, m1, 4); console.log(o[0] === xs[0][0] * ws[0][0] ? 'ok lMulPlain' : 'FAIL lMulPlain'); }
 // key export round trip
 const k2 = n.lContext(n.lExportKey(cli)); const o = n.lDecrypt(k2, x2, 3); console.log(o[0] === m[0] * m[0] ? 'ok key export' : 'FAIL key export');
 const refuse = (name, f) => { try { f(); console.log(`FAIL ${name} accepted`); } catch { console.log(`ok ${name} refused`); } };

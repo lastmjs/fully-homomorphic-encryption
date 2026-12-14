@@ -29,6 +29,8 @@ LCtx* lbgv_new(uint32_t); LCtx* lbgv_new_public(uint32_t); LCtx* lbgv_new_from_k
 uint8_t* lbgv_export_key(const LCtx*, size_t*); uint8_t* lbgv_evk(LCtx*, size_t*); Evk* lbgv_load_evk(const LCtx*, const uint8_t*, size_t); void lbgv_free_evk(Evk*);
 LCt* lbgv_encrypt(LCtx*, const int32_t*, size_t); bool lbgv_decrypt(const LCtx*, const LCt*, int32_t*, size_t); void lbgv_free(LCt*);
 uint32_t lbgv_level(const LCt*); uint32_t lbgv_parts(const LCt*);
+struct LPlain; LPlain* lbgv_encode_plain(const LCtx*, const int32_t*, size_t); void lbgv_free_plain(LPlain*); size_t lbgv_plain_bytes(const LPlain*);
+LCt* lbgv_mul_plain(const LCtx*, const LCt*, const LPlain*); LCt* lbgv_add_plain(const LCtx*, const LCt*, const int32_t*, size_t); LCt* lbgv_dot_plain(const LCtx*, const LCt* const*, const LPlain* const*, size_t);
 LCt* lbgv_mul(const LCtx*, const LCt*, const LCt*, const Evk*); LCt* lbgv_dot(const LCtx*, const LCt* const*, const LCt* const*, size_t, const Evk*); LCt* lbgv_add(const LCtx*, const LCt*, const LCt*);
 uint8_t* lbgv_serialize(const LCt*, size_t*); LCt* lbgv_deserialize(const LCtx*, const uint8_t*, size_t);
 }
@@ -218,6 +220,28 @@ static napi_value LDot(napi_env env, napi_callback_info info) {
     for (uint32_t i = 0; i < nx; i++) { napi_value v; napi_get_element(env, a[1], i, &v); px[i] = lct(env, v); napi_get_element(env, a[2], i, &v); py[i] = lct(env, v);
         if (!px[i] || !py[i]) return err(env, "lDot: every element must be a leveled ciphertext"); }
     return wrapLCt(env, lbgv_dot(c, px.data(), py.data(), nx, e)); }
+static const napi_type_tag LPL_TAG = {0x6c626776706c6e21ULL, 0x3a4b5c6d7e8f90a1ULL};
+static void finLPl(node_api_basic_env env, void* d, void* hint) { int64_t a; napi_adjust_external_memory(env, -static_cast<int64_t>(reinterpret_cast<size_t>(hint)), &a); lbgv_free_plain(static_cast<LPlain*>(d)); }
+static bool i32Arg(napi_env env, napi_value v, int32_t** d, size_t* n) { napi_typedarray_type t; napi_value ab; size_t off; void* p;
+    if (napi_get_typedarray_info(env, v, &t, n, &p, &ab, &off) != napi_ok || t != napi_int32_array || *n > LN) return false; *d = static_cast<int32_t*>(p); return true; }
+static napi_value LEncodePlain(napi_env env, napi_callback_info info) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lEncodePlain(ctx, Int32Array)"); LCtx* c = lctx(env, a[0]); int32_t* d; size_t n;
+    if (!c || !i32Arg(env, a[1], &d, &n)) return err(env, "lEncodePlain(ctx, Int32Array of at most 16384)"); LPlain* p = lbgv_encode_plain(c, d, n);
+    return wrapT(env, p, &LPL_TAG, finLPl, p ? lbgv_plain_bytes(p) : 0, "encode failed"); }
+static napi_value LMulPlain(napi_env env, napi_callback_info info) {
+    napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lMulPlain(ctx, x, plain)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]); LPlain* p = argT<LPlain>(env, a[2], &LPL_TAG);
+    if (!c || !x || !p) return err(env, "lMulPlain(ctx, x, plain from lEncodePlain)"); return wrapLCt(env, lbgv_mul_plain(c, x, p)); }
+static napi_value LAddPlain(napi_env env, napi_callback_info info) {
+    napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lAddPlain(ctx, x, Int32Array)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]); int32_t* d; size_t n;
+    if (!c || !x || !i32Arg(env, a[2], &d, &n)) return err(env, "lAddPlain(ctx, x, Int32Array of at most 16384)"); return wrapLCt(env, lbgv_add_plain(c, x, d, n)); }
+static napi_value LDotPlain(napi_env env, napi_callback_info info) {
+    napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lDotPlain(ctx, xs, plains)"); LCtx* c = lctx(env, a[0]);
+    bool ax = false, ay = false; napi_is_array(env, a[1], &ax); napi_is_array(env, a[2], &ay); uint32_t nx = 0, ny = 0;
+    if (!c || !ax || !ay || napi_get_array_length(env, a[1], &nx) != napi_ok || napi_get_array_length(env, a[2], &ny) != napi_ok || nx != ny || nx == 0 || nx > (1u << 20)) return err(env, "lDotPlain(ctx, xs, plains): equal-length non-empty arrays");
+    std::vector<const LCt*> px(nx); std::vector<const LPlain*> pp(nx);
+    for (uint32_t i = 0; i < nx; i++) { napi_value v; napi_get_element(env, a[1], i, &v); px[i] = lct(env, v); napi_get_element(env, a[2], i, &v); pp[i] = argT<LPlain>(env, v, &LPL_TAG);
+        if (!px[i] || !pp[i]) return err(env, "lDotPlain: elements must be leveled ciphertexts / encoded plaintexts"); }
+    return wrapLCt(env, lbgv_dot_plain(c, px.data(), pp.data(), nx)); }
 static napi_value LAdd(napi_env env, napi_callback_info info) {
     napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lAdd(ctx, x, y)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]);
     if (!c || !x || !y) return err(env, "lAdd(ctx, x, y)"); return wrapLCt(env, lbgv_add(c, x, y)); }
@@ -242,7 +266,7 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0},
         {"lContext", 0, LContext, 0, 0, 0, napi_default, 0}, {"lExportKey", 0, LExportKey, 0, 0, 0, napi_default, 0}, {"lEvk", 0, LEvk, 0, 0, 0, napi_default, 0},
         {"lLoadEvk", 0, LLoadEvk, 0, 0, 0, napi_default, 0}, {"lEncrypt", 0, LEncrypt, 0, 0, 0, napi_default, 0}, {"lDecrypt", 0, LDecrypt, 0, 0, 0, napi_default, 0},
-        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDot, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
+        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDot, 0, 0, 0, napi_default, 0}, {"lEncodePlain", 0, LEncodePlain, 0, 0, 0, napi_default, 0}, {"lMulPlain", 0, LMulPlain, 0, 0, 0, napi_default, 0}, {"lAddPlain", 0, LAddPlain, 0, 0, 0, napi_default, 0}, {"lDotPlain", 0, LDotPlain, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
         {"lSerialize", 0, LSerialize, 0, 0, 0, napi_default, 0}, {"lDeserialize", 0, LDeserialize, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;
 }
