@@ -6,10 +6,14 @@
 | **Sum, add, encrypted·encrypted dot (bgv31 + Node addon, results to key holder)** | **4–9× (measured end-to-end from JS, verified)** | **done** | — |
 | Sums and dot products via OpenFHE | ≈ 27–85× | — | superseded by bgv31 |
 | Encrypted · encrypted dot products (lazy relin, tuned) | ≈ 12× streaming, 30–70× total | ≈ 1.2–7× | engineering (tuned key switch) |
-| Elementwise encrypted × encrypted (relin) | ≈ 60× (tuned) | ≈ 4× | engineering + compiler (lazy relin) |
+| Elementwise encrypted × encrypted (bgv31, degree-2 output to key holder) | **≈ 13×** (measured from JS) |
+| x·y·z (relin-free degree 3, bgv31) | ≈ 34× (est. from kernel timings) | | fused per-degree kernels |
+| Elementwise encrypted × encrypted with relin (server keeps result) | ≈ 60× (tuned) | ≈ 4× | engineering + compiler (lazy relin) |
 | Polynomial / multiplicative chains (PS-tree, compiler) | CPU boot ≈ 10⁴–10⁵; GPU boot (0.3 µs/slot, published) ≈ 10–50× | CPU 10³; **GPU ≈ 1–5×** | **2** on CPU; GPU path is engineering |
 | Data-dependent branches and comparisons | ≈ 10⁴–10⁶ | 10³–10⁵ | **2** (cheap selector conversion / LUT) |
 | Random memory access (heap) | ≈ 10⁵ at 2^20 | 10⁴ | **3** (sublinear oblivious access) |
+
+**Streaming linear ops are bandwidth-bound:** the floor is ciphertext expansion (free-noise note 08). The shared-mask format (k = 4) measured add at ≈ 5× vs Node.
 
 ## Ranked next steps
 1. **Engineering track (reachable):** a purpose-built BGV runtime from the measured kernels (lazy relinearization, 31-bit RNS, hoisting) plus a compiler that schedules relinearization and vectorizes loops. Target: arithmetic workloads at ≤ 10–20× vs Node.
