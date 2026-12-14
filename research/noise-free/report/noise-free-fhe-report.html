@@ -192,5 +192,16 @@ The one exception is iO-based FHE, which is secure but impractical.</div>
 <p><b>Bootstrap phases (measured, 1 thread):</b> CoeffToSlot 40%, EvalMod 37%, SlotToCoeff 16%. The SlotsToCoeffs-first variant halves the cost per useful level. No single phase dominates, so a 1000× cheaper refresh needs a different procedure, not tuning.</p>
 <p><b>Client-aided refresh (single user, key holder online):</b> the server masks a ciphertext, the client decrypts and re-encrypts, and the server unmasks. Measured ingredients give ≈ 16 B up and 40 B down per slot and ≈ 10<sup>3</sup> cycles per slot at 1 Gbps. That is <b>≈ 10<sup>3</sup>× cheaper than bootstrapping</b>, but it costs one round trip per refresh and requires an online key holder. It is a usable milestone design; it is not the non-interactive end goal.</p>
 <p><b>More door-1 candidates ruled out:</b> CM-endomorphism encodings (module, torsion-matrix and isogeny-chain forms: they leak trace and norm or are not compact), the Weil representation (linear), and permuted Reed–Solomon codewords (the alphabet permutation that security needs destroys the homomorphism). No ideal self-bilinear map exists in the literature up to 2026.</p>
+
+<h2>12. Milestone: near-native for linear workloads vs Node.js (measured)</h2>
+<table>
+<tr><th>Encrypted workload (n = 2<sup>20</sup>, 1 core)</th><th>vs plain Node.js</th></tr>
+<tr><td>Sum (OpenFHE BFV)</td><td><b>≈ 8×</b></td></tr>
+<tr><td>Dot product with plaintext weights (OpenFHE BFV)</td><td><b>≈ 5×</b></td></tr>
+<tr><td>Encrypted·encrypted dot product, tuned lazy BGV kernel (Rust)</td><td><b>≈ 2×</b> streaming; ≈ 5–12× including the final relinearization and slot-sum</td></tr>
+<tr><td>Encrypted×encrypted elementwise (OpenFHE BGV)</td><td>≈ 330×</td></tr>
+<tr><td>Branchy code (comparisons, refresh)</td><td>≈ 10<sup>3</sup>–10<sup>5</sup>×</td></tr>
+</table>
+<p><b>The near-native rung (≤ 10× vs Node) is already reached for aggregation and dot products, the core of linear algebra and ML.</b> No refresh is needed at depth 1. The open research (doors 1–3) is confined to deep multiplicative chains, data-dependent control flow and random memory access.</p>
 <p class="small">Many citations are from abstracts or search summaries. Several key PDFs (on ePrint) were not reachable from this environment. Items marked [cited] should be checked against the full papers before publication.</p>
 </body></html>
