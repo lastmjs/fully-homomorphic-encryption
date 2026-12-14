@@ -20,6 +20,7 @@ tbig2 = []
 [dependencies]
 tfhe-ntt = { path = "../../external/tfhe-rs/tfhe-ntt" }
 getrandom = "0.2"
+libc = "0.2"
 
 [profile.release]
 codegen-units = 1

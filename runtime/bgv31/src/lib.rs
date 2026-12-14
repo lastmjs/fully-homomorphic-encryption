@@ -4,6 +4,9 @@
 //! Decryption: m = [c0 + c1 s (+ c2 s^2)]_Q mod t (centered).
 use tfhe_ntt::prime32::Plan;
 pub mod chacha;
+pub mod pool;
+#[global_allocator]
+static GLOBAL: pool::Pool = pool::Pool;
 
 pub const LOGN: usize = 14;
 pub const N: usize = 1 << LOGN;
@@ -546,11 +549,21 @@ unsafe fn mul_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn mul_row_avx2p(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: *mut u32, o1: *mut u32, o2: *mut u32, q: u32, qn: u32) {
+    // Large rows go straight to memory with non-temporal stores (no read-for-ownership of the output),
+    // when all outputs are 16-byte aligned (malloc's guarantee on x86-64; checked, else regular stores).
+    let nt = a0.len() >= 4096 && [o0, o1, o2].iter().all(|p| (*p as usize) % 16 == 0);
+    if nt { mul_row_avx2p_impl::<true>(a0, a1, b0, b1, o0, o1, o2, q, qn) } else { mul_row_avx2p_impl::<false>(a0, a1, b0, b1, o0, o1, o2, q, qn) }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mul_row_avx2p_impl<const NT: bool>(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: *mut u32, o1: *mut u32, o2: *mut u32, q: u32, qn: u32) {
     use std::arch::x86_64::*;
     let n = a0.len(); assert!(a1.len() == n && b0.len() == n && b1.len() == n);
     let qv = _mm256_set1_epi32(q as i32); let qnv = _mm256_set1_epi32(qn as i32);
     macro_rules! ld { ($p:expr, $i:expr) => { _mm256_loadu_si256($p.as_ptr().add($i) as *const __m256i) } }
-    macro_rules! sto { ($p:expr, $i:expr, $v:expr) => { _mm256_storeu_si256($p.add($i) as *mut __m256i, $v) } }
+    macro_rules! sto { ($p:expr, $i:expr, $v:expr) => {{ let v = $v; if NT {
+        _mm_stream_si128($p.add($i) as *mut __m128i, _mm256_castsi256_si128(v)); _mm_stream_si128($p.add($i + 4) as *mut __m128i, _mm256_extracti128_si256::<1>(v)); }
+        else { _mm256_storeu_si256($p.add($i) as *mut __m256i, v) } }} }
     // x in [0, 2q) -> [0, q)
     macro_rules! red { ($x:expr) => {{ let x = $x; _mm256_min_epu32(x, _mm256_sub_epi32(x, qv)) }} }
     // (a - b) mod q for a, b in [0, q)
@@ -569,6 +582,7 @@ unsafe fn mul_row_avx2p(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: *mut
         sto!(o0, i, p0); sto!(o1, i, subm!(subm!(pk, p0), p2)); sto!(o2, i, p2);
         i += 8;
     }
+    if NT { _mm_sfence() }
     mul_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], o0.add(i), o1.add(i), o2.add(i), q, qn);
 }
 /// out[i] = (z[i] * a + b) mod q with Shoup's precomputed sh = floor(a * 2^32 / q); a, b < q. Returns a Vec
@@ -1012,10 +1026,10 @@ mod mulrow_bench {
 mod mul_breakdown {
     use super::*;
     #[test] #[ignore] fn mul_breakdown() {
-        let mut c = Ctx::new(); let n = 1 << 20; let m: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();
+        let mut c = Ctx::new(); let n = 1 << 22; let m: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();
         let x = c.encrypt(&m); let y = c.encrypt(&m);
-        for _ in 0..2 { let t = std::time::Instant::now(); let z = c.mul(&x, &y).unwrap(); let e = t.elapsed().as_secs_f64(); std::hint::black_box(&z);
-            println!("mul n=2^20 ell={ELL}: {:.2} ns/elem ({:.3} ns/coef-limb)", e / n as f64 * 1e9, e / (n * ELL) as f64 * 1e9); }
+        for _ in 0..4 { let t = std::time::Instant::now(); let z = c.mul(&x, &y).unwrap(); let e = t.elapsed().as_secs_f64(); std::hint::black_box(&z);
+            println!("mul n=2^22 ell={ELL}: {:.2} ns/elem ({:.3} ns/coef-limb)", e / n as f64 * 1e9, e / (n * ELL) as f64 * 1e9); }
         // allocation + first touch alone
         for _ in 0..2 { let t = std::time::Instant::now(); let o: Vec<Vec<Vec<Vec<u32>>>> = (0..n / N).map(|_| (0..3).map(|_| (0..ELL).map(|_| vec![0u32; N]).collect()).collect()).collect(); std::hint::black_box(&o);
             println!("alloc+zero of the output: {:.2} ns/elem", t.elapsed().as_secs_f64() / n as f64 * 1e9); }

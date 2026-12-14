@@ -14,5 +14,6 @@
 - TLS protects transport. **FHE ciphertexts are malleable:** authenticate uploads (TLS client auth or a MAC) if the network or uploader is untrusted.
 - The server can compute anything it likes on the ciphertexts. If you need assurance it computed the *requested* function, that is verifiable computation, which is out of scope here.
 - Limits: `MAX_BODY` (request bytes, default 256 MiB), `MAX_SESSIONS` (concurrent /run programs, default 16), `MAX_NODES` (plan size, default 2000), `MAX_STORE` (column store bytes, default 8 GiB).
+- Memory: ciphertext buffers come from a pool that keeps freed memory for reuse (huge pages, no page faults), so RSS stays at its peak. Size the instance for the largest working set, or set `FHE_POOL=0` (slower) to return memory to the OS.
 - Native addons use experimental Node-API (basic finalizers), so rebuild them (`npm run build:all`) for each Node major version.
 - Request bodies are capped (`MAX_BODY`). Deserialization validates parameters and coefficient ranges.

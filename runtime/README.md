@@ -45,11 +45,23 @@ All results are verified equal to plain JS (mod t). Tests: `cargo test --release
 
 | Op (ℓ = 2) | Encrypted | C -O3 AVX2 | vs C | vs warmed JS |
 |---|---|---|---|---|
-| sum | 4.9 ms | 0.89 ms | **5.5×** | 1.0× |
-| enc·enc dot | 12.3 ms | 1.59 ms | **7.8×** | 1.9× |
-| add | 18.3 ms | 2.28 ms | **8.0×** | 3.0× |
-| mul | 30.9 ms (was 46.2) | 2.27 ms | **13.6×** (was 20×) | 3.4× |
-| 3x + 7 (fused) | 9.6–11 ms (was 18.5–29) | 1.37 ms | **7.0–8.0×** (was 14–21×) | 1.8–2.1× |
+| sum | 4.4 ms (was 4.9) | 0.89 ms | **4.9×** | 0.9× |
+| enc·enc dot | 12.3 ms | 1.59 ms | **7.7×** | 1.9× |
+| add | 12.2 ms (was 18.3) | 2.28 ms | **5.4×** (was 8.0×) | 2.0× |
+| mul | 15.2 ms (was 46.2) | 2.27 ms | **6.7×** (was 20×) | 1.7× |
+| 3x + 7 (fused) | 8.5–9.8 ms (was 18.5–29) | 1.37 ms | **6.2–7.2×** (was 14–21×) | 1.6–1.9× |
+
+**Every basic operation is now under 10× optimized native C (2026-12-14).**
+
+What got it there, in order of effect:
+1. **Pool allocator** (`bgv31/src/pool.rs`). Profiling showed that large ops spent most of their time in page faults. JS frees results late (at GC), so every op wrote to fresh pages, and glibc returned freed memory to the OS. The pool:
+   - serves buffers of 32 KiB and up from 2 MiB-aligned chunks with transparent huge pages;
+   - keeps freed blocks on per-size free lists.
+
+   Gains: mul 30.9 → 15.2 ms, add 18.3 → 12.2 ms. Cost: memory stays at its peak (demo peak RSS 763 → 875 MB). Set `FHE_POOL=0` to disable it.
+2. **Lazy Montgomery factor** for products (note 12).
+3. **Packed 8×u32 AVX2 kernels** for mul and for scale/affine.
+4. **Outputs written without a zero-fill pass.**
 
 The floor against C is the ciphertext expansion: 16 B per element at ℓ = 2 (24 B for degree-2 outputs) against 4 B. So streaming ops can't beat ≈ 4–6× of memory-bound C. sum, dot and add are within 2× of that floor. mul is still compute-heavy: 6 Montgomery products per coefficient per limb.
 
