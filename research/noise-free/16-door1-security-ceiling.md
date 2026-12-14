@@ -32,3 +32,9 @@ So door-1 security is at most **ECM-hard**. With N having ≥ 1536-bit prime fac
 
 ## Packing under door 1 (link to free-noise note 01, P-pack)
 Packing several plaintext slots into one door-1 ciphertext means CRT over several hidden prime factors rᵢ of the group order. ECM finds each rᵢ in time L_{rᵢ}[1/2], so **every slot prime must be about 1000 bits or more**, and the rate stays low. Door 1 can't be the packed, near-native object. P-pack needs something different.
+
+## Checked: Weil representation / "degree two in the exponent" (from the DEPIR modular-forms paper)
+- The Weil representation turns quadratic phases γ^{⟨x,x⟩} into *linear* operators on C[Z_q^d] (Fourier ρ_S, phase ρ_T).
+- Used for door 1, the encoding of the exponent a would be a vector supported on a (e.g. e_a), and every available operation is linear on a q^d-dimensional space.
+- Either q^d is small, so the encoding is explicit and falls to B1 (linear algebra), or the encoding is compressed. Compression needs a hidden basis, which leads back to the multivariate-gate barriers (note 07).
+- **Dead for door 1.** The trick works in PIR because privacy there comes from information-theoretic masking across servers, not from computational hiding.
