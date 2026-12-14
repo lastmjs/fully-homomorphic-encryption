@@ -40,3 +40,4 @@ In GSW-style external products (CMux: b ⊡ (c₁ − c₀) + c₀), noise grows
 - Selectors computed from intermediate data must first be converted to GSW (circuit bootstrapping), and that is where refresh comes back.
 
 **So the refresh is needed exactly at data-dependent control.** The open problem narrows to cheap conversion of a computed bit into a GSW selector: a "circuit bootstrap" that costs about as much as a CMux. Today it costs ≈ a PBS or more (≈ 10–30 ms scalar).
+- **State of circuit bootstrapping:** Wang et al. (EUROCRYPT 2024, ePrint 2024/323) report 9.9× faster circuit bootstrapping than TFHE's and AES-128 in 26.2 s single thread. Fregata and Thunderbird (2023–24) bring sequential AES to 86 s and 46 s. Per-bit conversion is still ≈ ms-scale (≈ 10⁶–10⁷ cycles), against ≈ 10³ for a CMux. **Gap ≈ 10³–10⁴.**
