@@ -32,10 +32,12 @@ Two Node.js N-API addons. They have the same API shape, except that `fhe31` retu
 | encrypted sum | **1.0×** (was 3.8×) |
 | encrypted · encrypted dot product | **1.9×** (was 2.5×) |
 | encrypted + encrypted | **3.0×** (was 5.7×) |
-| encrypted × encrypted (elementwise) | **5.3×** (was 8.8×) |
+| encrypted × encrypted (elementwise) | **4.1×** (was 8.8×; 5.3× before the lazy Montgomery factor) |
 | 3·x + 7 (fused) | **5.7×** (was 8.4×) |
 | 3·x + 7 (two scalar ops) | 7.8× |
 | a·x + b with plaintext arrays | 21× (re-encoded every call); **6.2× pre-encoded** (`encodePlain`) |
+
+**Lazy Montgomery factor (note 12):** products keep their R⁻¹ factor as a per-vector tag instead of paying three correction multiplies. Linear ops keep it; decryption and serialization remove it. mul at ℓ = 3, n = 2^21: 28.9 → 23.1 ms (6.6× → 5.1× vs JS).
 
 All results are verified equal to plain JS (mod t). Tests: `cargo test --release --offline` in `bgv31/`.
 
@@ -46,7 +48,7 @@ All results are verified equal to plain JS (mod t). Tests: `cargo test --release
 | sum | 4.9 ms | 0.89 ms | **5.5×** | 1.0× |
 | enc·enc dot | 12.3 ms | 1.59 ms | **7.8×** | 1.9× |
 | add | 18.3 ms | 2.28 ms | **8.0×** | 3.0× |
-| mul | 46.2 ms | 2.27 ms | **20×** | 5.3× |
+| mul | 35.7 ms (was 46.2) | 2.27 ms | **15.7×** (was 20×) | 4.1× |
 | 3x + 7 (fused) | 18.5–29 ms | 1.37 ms | **14–21×** | 3.5–5.7× |
 
 The floor against C is the ciphertext expansion: 16 B per element at ℓ = 2 (24 B for degree-2 outputs) against 4 B. So streaming ops can't beat ≈ 4–6× of memory-bound C. sum, dot and add are within 2× of that floor. mul is still compute-heavy: 6 Montgomery products per coefficient per limb.

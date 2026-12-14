@@ -68,11 +68,17 @@ pub struct Ctx {
 /// An encrypted vector: `cts[k][part][limb][coeff]`, degree 1 (2 parts) or 2 (3 parts).
 /// An encoded plaintext vector: per block, per limb, NTT form (reusable operand for plain ops).
 pub struct PVec { pub len: usize, pub blocks: Vec<Vec<Vec<u32>>> }
+/// Bind `$x` to a standard-form view of itself (normalizing a lazily-factored vector once).
+macro_rules! std_form { ($x:ident) => { let __n = $x.normalized(); let $x: &EVec = __n.as_ref().unwrap_or($x); }; }
 pub struct EVec { pub len: usize, pub cts: Vec<Vec<Vec<Vec<u32>>>>,
     /// For fresh ordinary encryptions only: the 32-byte ChaCha20 seed each block's mask c1 was expanded from.
     pub seeds: Option<Vec<[u8; 32]>>,
     /// Random id of the key this vector is encrypted under (0 inside pure-Rust ops; set and checked at the C ABI).
-    pub key_id: u64 }
+    pub key_id: u64,
+    /// Lazy Montgomery factor: stored coefficients are (true value) * R^-rk mod q, R = 2^32. Products of
+    /// ciphertexts leave their R^-1 in place instead of paying 3 correction multiplies; linear ops keep it;
+    /// decryption, serialization and every other op normalize first (see `normalized`).
+    pub rk: u8 }
 
 impl Ctx {
     /// Fresh random key.
@@ -99,8 +105,7 @@ impl Ctx {
         Some(Self::from_secrets(secrets, Rng::new(), id))
     }
     fn from_secrets(secrets: Vec<Vec<i8>>, rng: Rng, key_id: u64) -> Ctx {
-        let step = 2 * N as u64; let mut qs = [0u32; ELL]; let mut p = ((1u64 << 31) / step) * step + 1; let mut k = 0;
-        while k < ELL { p -= step; if is_prime(p) { qs[k] = p as u32; k += 1 } }
+        let qs = moduli();
         assert!(qs.iter().all(|&q| q > (1 << 30)), "Garner fast path assumes 31-bit primes");
         let plans: Vec<Plan> = qs.iter().map(|&q| Plan::try_new(N, q).unwrap()).collect();
         let tplan = Plan::try_new(N, T).unwrap();
@@ -166,7 +171,7 @@ impl Ctx {
     pub fn encrypt(&mut self, m: &[i64]) -> EVec {
         let blocks: Vec<&[i64]> = if m.is_empty() { vec![&[][..]] } else { m.chunks(N).collect() };
         let (cts, seeds): (Vec<_>, Vec<_>) = blocks.into_iter().map(|c| self.encrypt_block_seeded(c)).unzip();
-        EVec { len: m.len(), cts, seeds: Some(seeds), key_id: self.key_id }
+        EVec { len: m.len(), cts, seeds: Some(seeds), key_id: self.key_id, rk: 0 }
     }
     /// Shared-mask encryption: SK*N slots per block in SK+1 polynomials (part 0 = a, parts 1..=SK = b_i).
     /// Linear ops (add, sum) act part-wise exactly as for ordinary ciphertexts.
@@ -183,11 +188,12 @@ impl Ctx {
             }
             cts.push(parts);
         }
-        EVec { len: m.len(), cts, seeds: None, key_id: self.key_id }
+        EVec { len: m.len(), cts, seeds: None, key_id: self.key_id, rk: 0 }
     }
     /// Dot product of two shared-mask vectors. Output (one block): parts [aa', d_1..d_SK, e_1..e_SK] where block i
     /// decrypts as d_i + e_i s_i + (aa') s_i^2; slots of all blocks sum to <x, y>. The aa' term is shared by all i.
     pub fn dot_shared(&self, x: &EVec, y: &EVec) -> EVec {
+        std_form!(x); std_form!(y);
         #[inline(always)] fn mont(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
         let np = 1 + 2 * SK;
         let mut f: Vec<Vec<Vec<u64>>> = (0..np).map(|_| (0..ELL).map(|_| vec![0u64; N]).collect()).collect();
@@ -216,7 +222,7 @@ impl Ctx {
                 out[1 + i].push(d.iter().map(|&z| (z * r % qq) as u32).collect()); out[1 + SK + i].push(e.iter().map(|&z| (z * r % qq) as u32).collect());
             }
         }
-        EVec { len: SK * N, cts: vec![out], seeds: None, key_id: 0 }
+        EVec { len: SK * N, cts: vec![out], seeds: None, key_id: 0, rk: 0 }
     }
     /// Decrypt a dot_shared result and sum all slots (centered mod t).
     pub fn decrypt_total_dot_shared(&self, v: &EVec) -> i64 {
@@ -280,45 +286,53 @@ impl Ctx {
         self.decode(&coeffs)
     }
     pub fn decrypt(&self, v: &EVec) -> Vec<i64> {
+        std_form!(v);
         let mut out = Vec::with_capacity(v.len);
         for ct in &v.cts { let d = self.decrypt_block(ct); for x in d { if out.len() < v.len { out.push(x) } } }
         out
     }
     /// Decrypt and sum all slots (client-side slot-sum for `sum`/`dot` results), centered mod t.
     pub fn decrypt_total(&self, v: &EVec) -> i64 {
+        std_form!(v);
         let mut s: i64 = 0; for ct in &v.cts { for x in self.decrypt_block(ct) { s += x } }
         let r = s.rem_euclid(T as i64); if r > T as i64 / 2 { r - T as i64 } else { r }
     }
 
     // ---------------- server-side operations (no key) ----------------
     pub fn add(&self, x: &EVec, y: &EVec) -> EVec {
+        if x.rk != y.rk { std_form!(x); std_form!(y); return self.add(x, y) }
+        let rk = x.rk;
         let cts = x.cts.iter().zip(&y.cts).map(|(a, b)| { let parts = a.len().max(b.len());
             (0..parts).map(|p| (0..ELL).map(|l| { let q = self.qs[l];
                 match (a.get(p), b.get(p)) {
                     (Some(u), Some(v)) => u[l].iter().zip(&v[l]).map(|(&u, &v)| { let s = u + v; if s >= q { s - q } else { s } }).collect(),
                     (Some(u), None) => u[l].clone(), (None, Some(v)) => v[l].clone(), _ => unreachable!() } }).collect()).collect() }).collect();
-        EVec { len: x.len, cts, seeds: None, key_id: 0 }
+        EVec { len: x.len, cts, seeds: None, key_id: 0, rk }
     }
     /// Elementwise product of two degree-1 vectors -> degree-2 vector (no relinearization; key holder decrypts with s^2).
     pub fn mul(&self, x: &EVec, y: &EVec) -> Option<EVec> {
         if x.cts.iter().chain(&y.cts).any(|c| c.len() != 2) { return None }
+        if x.rk as u32 + y.rk as u32 >= 32 { std_form!(x); std_form!(y); return self.mul(x, y) }
+        let rk = x.rk + y.rk + 1; // Montgomery products leave R^-1 per product: kept lazily
         #[inline(always)] fn mont(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
         let cts = x.cts.iter().zip(&y.cts).map(|(a, b)| {
             let mut o: Vec<Vec<Vec<u32>>> = (0..3).map(|_| (0..ELL).map(|_| vec![0u32; N]).collect()).collect();
             for l in 0..ELL {
-                let (q, qn, r) = (self.qs[l], self.qinv_neg[l], self.r2_mont[l]); let qq = q as u64;
+                let (q, qn) = (self.qs[l], self.qinv_neg[l]); let qq = q as u64;
                 let (a0, a1, b0, b1) = (&a[0][l][..N], &a[1][l][..N], &b[0][l][..N], &b[1][l][..N]);
                 let (lo, rest) = o.split_at_mut(1); let (mid, hi) = rest.split_at_mut(1);
                 let (o0, o1, o2) = (&mut lo[0][l][..N], &mut mid[0][l][..N], &mut hi[0][l][..N]);
                 let _ = (qq, mont as fn(u64, u32, u32) -> u64);
-                mul_row(a0, a1, b0, b1, o0, o1, o2, q, qn, r);
+                mul_row(a0, a1, b0, b1, o0, o1, o2, q, qn);
             }
             o }).collect();
-        Some(EVec { len: x.len, cts, seeds: None, key_id: 0 })
+        Some(EVec { len: x.len, cts, seeds: None, key_id: 0, rk })
     }
     /// Product of ciphertexts of any degrees (schoolbook tensor; degree adds). No relinearization:
     /// the key holder decrypts with powers of s. Correct while total noise < Q/2 (degree <= ~3 at ell = 3).
     pub fn mul_any(&self, x: &EVec, y: &EVec) -> EVec {
+        if x.rk as u32 + y.rk as u32 >= 32 { std_form!(x); std_form!(y); return self.mul_any(x, y) }
+        let rk = x.rk + y.rk + 1;
         #[inline(always)] fn mont(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
         let maxd = x.cts.iter().map(|c| c.len()).max().unwrap_or(2) + y.cts.iter().map(|c| c.len()).max().unwrap_or(2) - 1;
         let mut acc: Vec<Vec<u64>> = (0..maxd).map(|_| vec![0u64; N]).collect();
@@ -326,7 +340,7 @@ impl Ctx {
             let (da, db) = (a.len(), b.len()); let dout = da + db - 1; // callers keep dout <= MAX_PARTS, so min(da, db) <= 7 and z < 12q below
             let mut o: Vec<Vec<Vec<u32>>> = (0..dout).map(|_| (0..ELL).map(|_| vec![0u32; N]).collect()).collect();
             for l in 0..ELL {
-                let (q, qn, r) = (self.qs[l], self.qinv_neg[l], self.r2_mont[l]); let qq = q as u64;
+                let (q, qn) = (self.qs[l], self.qinv_neg[l]); let qq = q as u64;
                 for k in 0..dout { acc[k].iter_mut().for_each(|z| *z = 0); }
                 for i in 0..da { for j in 0..db { let (u, v, w) = (&a[i][l][..N], &b[j][l][..N], &mut acc[i + j][..N]);
                     for t in 0..N { w[t] += mont(u[t] as u64 * v[t] as u64, q, qn); } } }
@@ -334,10 +348,10 @@ impl Ctx {
                     for t in 0..N { let mut z = src[t]; // < 2q * min(da, db) <= 16q for degrees used here
                         z = if z >= 8 * qq { z - 8 * qq } else { z }; z = if z >= 4 * qq { z - 4 * qq } else { z };
                         z = if z >= 2 * qq { z - 2 * qq } else { z }; z = if z >= qq { z - qq } else { z };
-                        let f = mont(z * r, q, qn); dst[t] = (if f >= qq { f - qq } else { f }) as u32; } }
+                        dst[t] = z as u32; } }
             }
             o }).collect();
-        EVec { len: x.len, cts, seeds: None, key_id: 0 }
+        EVec { len: x.len, cts, seeds: None, key_id: 0, rk }
     }
     /// Multiply by a plaintext vector (slotwise). Works for any degree.
     pub fn mul_plain(&self, x: &EVec, p: &[i64]) -> EVec {
@@ -346,7 +360,7 @@ impl Ctx {
             let pt = self.lift_ntt(&self.encode(&block));
             ct.iter().map(|part| (0..ELL).map(|l| { let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &part[l], &pt[l]); let q = self.qs[l]; for z in o.iter_mut() { *z %= q } o }).collect()).collect()
         }).collect();
-        EVec { len: x.len, cts, seeds: None, key_id: 0 }
+        EVec { len: x.len, cts, seeds: None, key_id: 0, rk: x.rk }
     }
     /// Encode a plaintext vector once (NTT form per block and limb) for reuse across many plain ops.
     pub fn encode_plain(&self, p: &[i64]) -> PVec {
@@ -358,24 +372,26 @@ impl Ctx {
         if p.len != x.len || p.blocks.len() != x.cts.len() { return None }
         let cts = x.cts.iter().zip(&p.blocks).map(|(ct, pt)| ct.iter().map(|part| (0..ELL).map(|l| {
             let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &part[l], &pt[l]); o }).collect()).collect()).collect();
-        Some(EVec { len: x.len, cts, seeds: None, key_id: 0 })
+        Some(EVec { len: x.len, cts, seeds: None, key_id: 0, rk: x.rk })
     }
     /// x + p for an encoded plaintext of the same length. Any degree (adds to part 0).
     pub fn add_plain_enc(&self, x: &EVec, p: &PVec) -> Option<EVec> {
+        std_form!(x);
         if p.len != x.len || p.blocks.len() != x.cts.len() { return None }
         let cts = x.cts.iter().zip(&p.blocks).map(|(ct, pt)| { let mut c = ct.clone();
             for l in 0..ELL { let q = self.qs[l]; for (z, &v) in c[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } c }).collect();
-        Some(EVec { len: x.len, cts, seeds: None, key_id: 0 })
+        Some(EVec { len: x.len, cts, seeds: None, key_id: 0, rk: 0 })
     }
     /// Multiply every slot by a constant c (the constant polynomial c: scale all coefficients). Any degree.
     pub fn mul_scalar(&self, x: &EVec, c: i64) -> EVec {
         let c = Self::reduce_t(c);
         let cts = x.cts.iter().map(|ct| ct.iter().map(|part| (0..ELL).map(|l| { let q = self.qs[l] as u64; let cm = c.rem_euclid(q as i64) as u64; let sh = (cm << 32) / q; // Shoup
             part[l].iter().map(|&z| { let z = z as u64; let r = z * cm - ((z * sh) >> 32) * q; (if r >= q { r - q } else { r }) as u32 }).collect::<Vec<u32>>() }).collect()).collect()).collect();
-        EVec { len: x.len, cts, seeds: None, key_id: 0 }
+        EVec { len: x.len, cts, seeds: None, key_id: 0, rk: x.rk }
     }
     /// Fused a*x + b with scalar a, b: one pass, Shoup multiply; b added to c0 only.
     pub fn affine_scalar(&self, x: &EVec, a: i64, b: i64) -> EVec {
+        std_form!(x);
         let (a, b) = (Self::reduce_t(a), Self::reduce_t(b));
         let cts = x.cts.iter().enumerate().map(|(k, ct)| { let pc = self.partial_const(x.len, k, b);
           let mut out: Vec<Vec<Vec<u32>>> = ct.iter().enumerate().map(|(pi, part)| (0..ELL).map(|l| {
@@ -387,25 +403,27 @@ impl Ctx {
             o }).collect()).collect();
           if let Some(pt) = pc { for l in 0..ELL { let q = self.qs[l]; for (z, &v) in out[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } }
           out }).collect();
-        EVec { len: x.len, cts, seeds: None, key_id: 0 }
+        EVec { len: x.len, cts, seeds: None, key_id: 0, rk: 0 }
     }
     /// Add a constant c to every slot (NTT of the constant polynomial c is c in every position).
     pub fn add_scalar(&self, x: &EVec, c: i64) -> EVec {
+        std_form!(x);
         let c = Self::reduce_t(c);
         let cts = x.cts.iter().enumerate().map(|(k, ct)| { let mut ct = ct.clone(); let pc = self.partial_const(x.len, k, c);
             for l in 0..ELL { let q = self.qs[l];
                 match &pc { None => { let cm = c.rem_euclid(q as i64) as u32; for z in ct[0][l].iter_mut() { let s = *z + cm; *z = if s >= q { s - q } else { s } } }
                             Some(pt) => for (z, &v) in ct[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } } ct }).collect();
-        EVec { len: x.len, cts, seeds: None, key_id: 0 }
+        EVec { len: x.len, cts, seeds: None, key_id: 0, rk: 0 }
     }
     /// Add a plaintext vector (slotwise) to c0.
     pub fn add_plain(&self, x: &EVec, p: &[i64]) -> EVec {
+        std_form!(x);
         let cts = x.cts.iter().enumerate().map(|(k, ct)| {
             let lo = k * N; let block: Vec<i64> = (lo..(lo + N).min(p.len()).min(x.len)).map(|i| p[i]).collect();
             let pt = self.lift_ntt(&self.encode(&block));
             let mut c = ct.clone(); for l in 0..ELL { let q = self.qs[l]; for (z, &v) in c[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } c
         }).collect();
-        EVec { len: x.len, cts, seeds: None, key_id: 0 }
+        EVec { len: x.len, cts, seeds: None, key_id: 0, rk: 0 }
     }
     /// Sum of all elements, as one ciphertext whose *slots* sum to the answer (client finishes with decrypt_total).
     pub fn sum(&self, x: &EVec) -> EVec {
@@ -420,11 +438,12 @@ impl Ctx {
         let ct = acc.into_iter().map(|part| part.into_iter().enumerate().map(|(l, v)| { let (q, qn) = (self.qs[l], self.qinv_neg[l]); let qq = q as u64; let r2 = self.r2_mont[l] % qq;
             let red = |z: u64| { let m = mont(z, q, qn); if m >= qq { m - qq } else { m } };
             v.into_iter().map(|z| red(red(z) * r2) as u32).collect() }).collect()).collect();
-        EVec { len: N, cts: vec![ct], seeds: None, key_id: 0 }
+        EVec { len: N, cts: vec![ct], seeds: None, key_id: 0, rk: x.rk }
     }
     /// <x, y>: fused Karatsuba tensor, Montgomery products, lazy u64 accumulators. Returns one degree-2
     /// ciphertext whose slots sum to the dot product (no relinearization; client decrypts with s^2).
     pub fn dot(&self, x: &EVec, y: &EVec) -> EVec {
+        std_form!(x); std_form!(y);
         #[inline(always)] fn mont(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
         let mut f: Vec<Vec<Vec<u64>>> = (0..3).map(|_| (0..ELL).map(|_| vec![0u64; N]).collect()).collect();
         // limb-outer order: one limb's three u64 accumulators (3 * 8 * N = 384 KiB) stay in L2 across all blocks
@@ -455,7 +474,7 @@ impl Ctx {
             }
             out[0].push(o0); out[1].push(o1); out[2].push(o2);
         }
-        EVec { len: N, cts: vec![out], seeds: None, key_id: 0 }
+        EVec { len: N, cts: vec![out], seeds: None, key_id: 0, rk: 0 }
     }
 }
 
@@ -492,22 +511,23 @@ unsafe fn dot_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut 
     dot_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], &mut o0[i..], &mut o1[i..], &mut o2[i..], q, qn);
 }
 /// Degree-1 x degree-1 tensor, fully reduced: (o0, o1, o2) = (a0 b0, a0 b1 + a1 b0, a1 b1) mod q (r = R^2 mod q).
-fn mul_row_scalar(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32, r: u64) {
+/// Karatsuba degree-1 x degree-1 product per coefficient, outputs times R^-1 (the caller tracks the factor).
+fn mul_row_scalar(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32) {
     let qq = q as u64; let red = |m: u64| if m >= qq { m - qq } else { m };
     for i in 0..a0.len() {
         let (x0, x1, y0, y1) = (a0[i] as u64, a1[i] as u64, b0[i] as u64, b1[i] as u64);
         let sx = red(x0 + x1); let sy = red(y0 + y1);
         let p0 = red(mont_s(x0 * y0, q, qn)); let p2 = red(mont_s(x1 * y1, q, qn)); let pk = red(mont_s(sx * sy, q, qn));
         let p1 = red(red(pk + 2 * qq - p0 - p2));
-        o0[i] = red(mont_s(p0 * r, q, qn)) as u32; o1[i] = red(mont_s(p1 * r, q, qn)) as u32; o2[i] = red(mont_s(p2 * r, q, qn)) as u32;
+        o0[i] = p0 as u32; o1[i] = p1 as u32; o2[i] = p2 as u32;
     }
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn mul_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32, r: u64) {
+unsafe fn mul_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32) {
     use std::arch::x86_64::*;
     let n = a0.len(); assert!(a1.len() == n && b0.len() == n && b1.len() == n && o0.len() == n && o1.len() == n && o2.len() == n);
-    let qv = _mm256_set1_epi64x(q as i64); let qnv = _mm256_set1_epi64x(qn as i64); let rv = _mm256_set1_epi64x(r as i64);
+    let qv = _mm256_set1_epi64x(q as i64); let qnv = _mm256_set1_epi64x(qn as i64);
     let q2 = _mm256_set1_epi64x(2 * q as i64);
     macro_rules! ld { ($p:expr, $i:expr) => { _mm256_cvtepu32_epi64(_mm_loadu_si128($p.as_ptr().add($i) as *const __m128i)) } }
     macro_rules! red { ($s:expr) => {{ let s = $s; _mm256_sub_epi64(s, _mm256_andnot_si256(_mm256_cmpgt_epi64(qv, s), qv)) }} }
@@ -521,15 +541,15 @@ unsafe fn mul_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut 
         let sx = red!(_mm256_add_epi64(x0, x1)); let sy = red!(_mm256_add_epi64(y0, y1));
         let p0 = red!(mont!(x0, y0)); let p2 = red!(mont!(x1, y1)); let pk = red!(mont!(sx, sy));
         let p1 = red!(red!(_mm256_sub_epi64(_mm256_add_epi64(pk, q2), _mm256_add_epi64(p0, p2))));
-        st!(o0, i, red!(mont!(p0, rv))); st!(o1, i, red!(mont!(p1, rv))); st!(o2, i, red!(mont!(p2, rv)));
+        st!(o0, i, p0); st!(o1, i, p1); st!(o2, i, p2);
         i += 4;
     }
-    mul_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], &mut o0[i..], &mut o1[i..], &mut o2[i..], q, qn, r);
+    mul_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], &mut o0[i..], &mut o1[i..], &mut o2[i..], q, qn);
 }
-fn mul_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32, r: u64) {
+fn mul_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32) {
     #[cfg(target_arch = "x86_64")]
-    { if std::is_x86_feature_detected!("avx2") { return unsafe { mul_row_avx2(a0, a1, b0, b1, o0, o1, o2, q, qn, r) } } }
-    mul_row_scalar(a0, a1, b0, b1, o0, o1, o2, q, qn, r)
+    { if std::is_x86_feature_detected!("avx2") { return unsafe { mul_row_avx2(a0, a1, b0, b1, o0, o1, o2, q, qn) } } }
+    mul_row_scalar(a0, a1, b0, b1, o0, o1, o2, q, qn)
 }
 fn dot_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u64], o1: &mut [u64], o2: &mut [u64], q: u32, qn: u32) {
     #[cfg(target_arch = "x86_64")]
@@ -547,10 +567,10 @@ mod dot_simd {
             super::dot_row_scalar(&v[0], &v[1], &v[2], &v[3], &mut s0, &mut s1, &mut s2, q, qn);
             super::dot_row(&v[0], &v[1], &v[2], &v[3], &mut v0, &mut v1, &mut v2, q, qn);
             assert_eq!((s0, s1, s2), (v0, v1, v2));
-            let r = c.r2_mont[l]; let z = vec![0u32; n];
+            let z = vec![0u32; n];
             let (mut m0, mut m1, mut m2, mut w0, mut w1, mut w2) = (z.clone(), z.clone(), z.clone(), z.clone(), z.clone(), z.clone());
-            super::mul_row_scalar(&v[0], &v[1], &v[2], &v[3], &mut m0, &mut m1, &mut m2, q, qn, r);
-            super::mul_row(&v[0], &v[1], &v[2], &v[3], &mut w0, &mut w1, &mut w2, q, qn, r);
+            super::mul_row_scalar(&v[0], &v[1], &v[2], &v[3], &mut m0, &mut m1, &mut m2, q, qn);
+            super::mul_row(&v[0], &v[1], &v[2], &v[3], &mut w0, &mut w1, &mut w2, q, qn);
             assert_eq!((m0, m1, m2), (w0, w1, w2)); }
     }
 }
@@ -561,6 +581,7 @@ mod dot_simd {
 const MAGIC: &[u8; 4] = b"BGV2";
 impl EVec {
     pub fn to_bytes(&self) -> Vec<u8> {
+        if let Some(n) = self.normalized() { return n.to_bytes() }
         let mut o = Vec::with_capacity(32 + self.cts.iter().map(|c| 4 + c.len() * ELL * N * 4).sum::<usize>());
         o.extend_from_slice(MAGIC); for v in [T, ELL as u32, N as u32] { o.extend_from_slice(&v.to_le_bytes()) }
         o.extend_from_slice(&(self.len as u64).to_le_bytes()); o.extend_from_slice(&(self.cts.len() as u64).to_le_bytes()); o.extend_from_slice(&self.key_id.to_le_bytes());
@@ -594,7 +615,7 @@ impl EVec {
             cts.push(vec![c0, ctx.expand_mask(&seed)]); seeds.push(seed);
         }
         if pos != b.len() { return None }
-        Some(EVec { len, cts, seeds: Some(seeds), key_id })
+        Some(EVec { len, cts, seeds: Some(seeds), key_id, rk: 0 })
     }
     pub fn from_bytes(b: &[u8], qs: &[u32; ELL]) -> Option<EVec> {
         let rd4 = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
@@ -614,7 +635,7 @@ impl EVec {
             cts.push(ct);
         }
         if pos != b.len() { return None }
-        Some(EVec { len, cts, seeds: None, key_id })
+        Some(EVec { len, cts, seeds: None, key_id, rk: 0 })
     }
 }
 
@@ -638,6 +659,25 @@ fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.c
 /// Export the secret key (free with bgv_free_bytes). KEEP SECRET.
 #[no_mangle] pub unsafe extern "C" fn bgv_export_key(c: *const Ctx, out_len: *mut usize) -> *mut u8 {
     if c.is_null() || out_len.is_null() { return std::ptr::null_mut() } let b = (*c).export_key().into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 }
+/// The RNS moduli: the ELL largest NTT-friendly primes below 2^31 (fixed by the build).
+pub fn moduli() -> [u32; ELL] {
+    static Q: std::sync::OnceLock<[u32; ELL]> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| { let step = 2 * N as u64; let mut qs = [0u32; ELL]; let mut p = ((1u64 << 31) / step) * step + 1; let mut k = 0;
+        while k < ELL { p -= step; if is_prime(p) { qs[k] = p as u32; k += 1 } } qs })
+}
+impl EVec {
+    /// Standard-form copy if this vector carries a lazy Montgomery factor (rk > 0), else None.
+    pub fn normalized(&self) -> Option<EVec> {
+        if self.rk == 0 { return None }
+        let qs = moduli();
+        let f: Vec<u64> = qs.iter().map(|&q| { let q = q as u128; let mut f = 1u128; for _ in 0..self.rk { f = (f << 32) % q } f as u64 }).collect(); // R^rk mod q
+        let cts = self.cts.iter().map(|ct| ct.iter().map(|part| part.iter().enumerate().map(|(l, limb)| {
+            let (q, fl) = (qs[l] as u64, f[l]); let sh = ((fl as u128) << 32) as u128 / q as u128; let sh = sh as u64; // Shoup
+            limb.iter().map(|&z| { let z = z as u64; let r = z.wrapping_mul(fl).wrapping_sub(((z * sh) >> 32).wrapping_mul(q)); (if r >= q { r - q } else { r }) as u32 }).collect()
+        }).collect()).collect()).collect();
+        Some(EVec { len: self.len, cts, seeds: None, key_id: self.key_id, rk: 0 })
+    }
+}
 /// Secret material is wiped when a context is dropped (replaced key, worker exit), not left in freed heap.
 impl Drop for Ctx {
     fn drop(&mut self) {
@@ -855,5 +895,94 @@ mod enc_profile {
         println!("chacha mask       {:.1}", tm(&mut || { std::hint::black_box(c.expand_mask(&seed)); }));
         let mask = c.expand_mask(&seed);
         println!("a*s mulacc        {:.1}", tm(&mut || { for l in 0..ELL { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &mask[l], &c.s[l]); std::hint::black_box(o); } }));
+    }
+}
+#[cfg(test)]
+mod mulrow_bench {
+    use super::*;
+    // Upper bound on the Montgomery-resident gain: the same kernel without the three R^2 correction products.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mul_row_nocorr(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32) {
+        use std::arch::x86_64::*;
+        let n = a0.len(); let qv = _mm256_set1_epi64x(q as i64); let qnv = _mm256_set1_epi64x(qn as i64); let q2 = _mm256_set1_epi64x(2 * q as i64);
+        macro_rules! ld { ($p:expr, $i:expr) => { _mm256_cvtepu32_epi64(_mm_loadu_si128($p.as_ptr().add($i) as *const __m128i)) } }
+        macro_rules! red { ($s:expr) => {{ let s = $s; _mm256_sub_epi64(s, _mm256_andnot_si256(_mm256_cmpgt_epi64(qv, s), qv)) }} }
+        macro_rules! mont { ($a:expr, $b:expr) => {{ let p = _mm256_mul_epu32($a, $b); let m = _mm256_mul_epu32(p, qnv); _mm256_srli_epi64(_mm256_add_epi64(p, _mm256_mul_epu32(m, qv)), 32) }} }
+        let pick = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+        macro_rules! st { ($o:expr, $i:expr, $v:expr) => {{ let w = _mm256_permutevar8x32_epi32($v, pick); _mm_storeu_si128($o.as_mut_ptr().add($i) as *mut __m128i, _mm256_castsi256_si128(w)) }} }
+        let mut i = 0;
+        while i + 4 <= n {
+            let (x0, x1, y0, y1) = (ld!(a0, i), ld!(a1, i), ld!(b0, i), ld!(b1, i));
+            let sx = red!(_mm256_add_epi64(x0, x1)); let sy = red!(_mm256_add_epi64(y0, y1));
+            let p0 = red!(mont!(x0, y0)); let p2 = red!(mont!(x1, y1)); let pk = red!(mont!(sx, sy));
+            let p1 = red!(red!(_mm256_sub_epi64(_mm256_add_epi64(pk, q2), _mm256_add_epi64(p0, p2))));
+            st!(o0, i, p0); st!(o1, i, p1); st!(o2, i, p2); i += 4;
+        }
+    }
+    #[test] #[ignore] fn mulrow_bench() {
+        let c = Ctx::new(); let q = c.qs[0]; let qn = c.qinv_neg[0]; 
+        let n = N; let mut rng = Rng::new();
+        let v: Vec<Vec<u32>> = (0..4).map(|_| (0..n).map(|_| rng.below(q)).collect()).collect();
+        let (mut o0, mut o1, mut o2) = (vec![0u32; n], vec![0u32; n], vec![0u32; n]);
+        let reps = 2000;
+        for pass in 0..2 {
+            let t = std::time::Instant::now();
+            for _ in 0..reps { mul_row(std::hint::black_box(&v[0]), &v[1], &v[2], &v[3], &mut o0, &mut o1, &mut o2, q, qn); std::hint::black_box(&mut o0); std::hint::black_box(&mut o1); std::hint::black_box(&mut o2); }
+            let a = t.elapsed().as_secs_f64() / (reps * n) as f64 * 1e9;
+            let t = std::time::Instant::now();
+            for _ in 0..reps { unsafe { mul_row_nocorr(std::hint::black_box(&v[0]), &v[1], &v[2], &v[3], &mut o0, &mut o1, &mut o2, q, qn) } std::hint::black_box(&mut o0); std::hint::black_box(&mut o1); std::hint::black_box(&mut o2); }
+            let b = t.elapsed().as_secs_f64() / (reps * n) as f64 * 1e9;
+            if pass == 1 { println!("mul_row (L1/L2-resident row): with corrections {a:.3} ns/coef, without {b:.3} ns/coef, ratio {:.2}", a / b); }
+        }
+    }
+}
+#[cfg(test)]
+mod mul_breakdown {
+    use super::*;
+    #[test] #[ignore] fn mul_breakdown() {
+        let mut c = Ctx::new(); let n = 1 << 20; let m: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();
+        let x = c.encrypt(&m); let y = c.encrypt(&m);
+        for _ in 0..2 { let t = std::time::Instant::now(); let z = c.mul(&x, &y).unwrap(); let e = t.elapsed().as_secs_f64(); std::hint::black_box(&z);
+            println!("mul n=2^20 ell={ELL}: {:.2} ns/elem ({:.3} ns/coef-limb)", e / n as f64 * 1e9, e / (n * ELL) as f64 * 1e9); }
+        // allocation + first touch alone
+        for _ in 0..2 { let t = std::time::Instant::now(); let o: Vec<Vec<Vec<Vec<u32>>>> = (0..n / N).map(|_| (0..3).map(|_| (0..ELL).map(|_| vec![0u32; N]).collect()).collect()).collect(); std::hint::black_box(&o);
+            println!("alloc+zero of the output: {:.2} ns/elem", t.elapsed().as_secs_f64() / n as f64 * 1e9); }
+    }
+}
+#[cfg(test)]
+mod lazy_factor {
+    use super::*;
+    fn c(x: i128) -> i64 { let t = T as i128; let r = x.rem_euclid(t); (if r > t / 2 { r - t } else { r }) as i64 }
+    #[test] fn every_op_on_factored_inputs() {
+        let mut k = Ctx::new(); let n = N + 300; // two blocks, partial last
+        let a: Vec<i64> = (0..n as i64).map(|i| i % 13 - 6).collect(); let b: Vec<i64> = (0..n as i64).map(|i| (i * 7) % 11 - 5).collect();
+        let (ea, eb) = (k.encrypt(&a), k.encrypt(&b));
+        let m = k.mul(&ea, &eb).unwrap(); assert_eq!(m.rk, 1);
+        let ab: Vec<i128> = (0..n).map(|i| a[i] as i128 * b[i] as i128).collect();
+        let chk = |v: &EVec, f: &dyn Fn(usize) -> i128, what: &str| { let d = k.decrypt(v); for i in 0..n { assert_eq!(d[i], c(f(i)), "{what} slot {i}") } };
+        chk(&m, &|i| ab[i], "mul");
+        chk(&k.add(&m, &m), &|i| 2 * ab[i], "add same rk");
+        let deg3 = T == 65537 && ELL >= 3; // capacity of this build
+        // (degree-3 checks only where the build can decrypt degree 3; elsewhere they reuse m)
+        let m2 = if deg3 { k.mul_any(&m, &ea) } else { k.mul_scalar(&m, 1) };
+        let a3: Vec<i128> = (0..n).map(|i| if deg3 { ab[i] * a[i] as i128 } else { ab[i] }).collect();
+        assert_eq!(m2.rk, if deg3 { 2 } else { 1 }); chk(&m2, &|i| a3[i], "mul_any");
+        chk(&k.add(&m2, &m), &|i| a3[i] + ab[i], "add mixed rk");
+        chk(&k.add(&ea, &m), &|i| a[i] as i128 + ab[i], "add fresh + factored");
+        chk(&k.add_scalar(&m, 5), &|i| ab[i] + 5, "add_scalar");
+        chk(&k.affine_scalar(&m, 3, -4), &|i| 3 * ab[i] - 4, "affine");
+        chk(&k.mul_scalar(&m, -7), &|i| -7 * ab[i], "mul_scalar");
+        chk(&k.add_plain(&m, &b), &|i| ab[i] + b[i] as i128, "add_plain");
+        if deg3 {chk(&k.mul_plain(&m, &b), &|i| ab[i] * b[i] as i128, "mul_plain"); } // a product times a full plaintext polynomial needs the degree-3 budget
+        let pb = k.encode_plain(&b);
+        if deg3 {chk(&k.mul_plain_enc(&m, &pb).unwrap(), &|i| ab[i] * b[i] as i128, "mul_plain_enc"); } // a product times a full plaintext polynomial needs the degree-3 budget
+        chk(&k.add_plain_enc(&m, &pb).unwrap(), &|i| ab[i] + b[i] as i128, "add_plain_enc");
+        assert_eq!(k.decrypt_total(&k.sum(&m)), c(ab.iter().sum()), "sum");
+        assert_eq!(k.decrypt_total(&k.sum(&m2)), c(a3.iter().sum()), "sum deg 3");
+        let s = k.mul_scalar(&ea, 3); let mm = k.mul(&s, &eb).unwrap(); chk(&mm, &|i| 3 * ab[i], "mul of scaled");
+        let back = EVec::from_bytes(&m2.to_bytes(), &k.qs).unwrap(); assert_eq!(back.rk, 0); chk(&back, &|i| a3[i], "serialize");
+        // deep chain of products keeps factors bounded and correct (degree 4 needs ell >= 4 at t = 65537)
+        if ELL >= 4 && T == 65537 { let m3 = k.mul_any(&m, &m); assert_eq!(m3.rk, 3); chk(&m3, &|i| ab[i] * ab[i], "mul_any deg 4"); }
     }
 }
