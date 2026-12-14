@@ -26,3 +26,15 @@ Elementwise encrypted ops (add, affine) in bgv31 run at memory bandwidth (≈ 11
   - Plaintext add/affine must touch every bᵢ.
   - Products need the same secret on both sides (slot block i × slot block i gives a degree-2 term in sᵢ: fine for results going to the key holder).
   - Security: k RLWE samples sharing a, with independent secrets and errors. By the hybrid argument this is as hard as RLWE (standard, e.g. multi-secret LWE in Regev / Peikert–Vaikuntanathan–Waters packing). No new assumption.
+
+## Result: ℓ = 2 (`--features ell2`, logQ ≈ 62) × shared mask (n = 2^22, out of cache; i7-9750H, 12 MB L3)
+| Format | add ns/elem | sum ns/elem | add vs Node (1.4 ns) | sum vs Node (1.1 ns) |
+|---|---|---|---|---|
+| ℓ = 3, ordinary | 13.7 | 6.2 | 9.8× | 5.6× |
+| ℓ = 3, shared mask k = 4 | 7.6 | 4.3 | 5.4× | 3.9× |
+| ℓ = 2, ordinary | 9.3 | 4.2 | 6.6× | 3.8× |
+| **ℓ = 2, shared mask k = 4** | **5.0** | **2.9** | **≈ 3.6×** | **≈ 2.6×** |
+
+- All bgv31 tests pass at ℓ = 2, including the encrypted·encrypted dot and the degree-2 multiply: depth-1 products fit in 62 bits at these sizes.
+- At n = 2^20 the ℓ = 2 shared format fits in L3 (10 MB) and reads 1.7 ns for add. That is a cache effect, so the out-of-cache numbers above are the honest ones.
+- **Streaming linear encrypted ops at ≈ 2.6–3.6× of a warmed Node loop on one core**, with an exact standard-RLWE scheme.

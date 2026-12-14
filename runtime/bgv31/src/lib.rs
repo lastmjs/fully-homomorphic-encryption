@@ -7,7 +7,11 @@ use tfhe_ntt::prime32::Plan;
 pub const LOGN: usize = 14;
 pub const N: usize = 1 << LOGN;
 pub const T: u32 = 65537;
+#[cfg(not(feature = "ell2"))]
 pub const ELL: usize = 3;
+/// Two limbs (logQ ≈ 62): linear-only data (add, sum, scalar affine, one product returned to the key holder if noise allows).
+#[cfg(feature = "ell2")]
+pub const ELL: usize = 2;
 /// Secrets per shared mask in the shared-mask format: a block is (a, b_1..b_SK), b_i = -a s_i + t e_i + m_i.
 pub const SK: usize = 4;
 
@@ -383,7 +387,7 @@ mod tests {
 mod bench {
     use super::*;
     #[test] #[ignore] fn time_shared() {
-        let mut c = Ctx::new(); let n = 1usize << 20; let x: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();
+        let mut c = Ctx::new(); let n = 1usize << std::env::var("LOGN_ELEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(20); let x: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();
         let (a, b) = (c.encrypt(&x), c.encrypt(&x)); let (sa, sb) = (c.encrypt_shared(&x), c.encrypt_shared(&x));
         let tm = |f: &dyn Fn() -> EVec| { let _ = f(); let t = std::time::Instant::now(); for _ in 0..5 { let _ = f(); } t.elapsed().as_secs_f64() / 5.0 * 1e9 / n as f64 };
         println!("add: ordinary {:.2} ns/elem, shared-mask {:.2}; sum: ordinary {:.2}, shared-mask {:.2}",

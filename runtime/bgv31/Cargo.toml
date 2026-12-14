@@ -10,6 +10,9 @@ publish = false
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+ell2 = []
+
 [dependencies]
 tfhe-ntt = { path = "../../external/tfhe-rs/tfhe-ntt" }
 getrandom = "0.2"
