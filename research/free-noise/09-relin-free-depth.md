@@ -26,3 +26,18 @@
 - Beyond degree ≈ 6, both grow, and refresh enters at ≈ 10 (CPU refresh measured at ≈ 200 µs per slot). Higher degree is door 2 territory.
 - **Why relin-free wins:** a relinearization costs O(ℓ²) NTT-limbs per slot (≈ 10² products), while the extra tensor terms of a growing degree cost O(d·ℓ) products. Relin pays only when the degree would exceed the modulus or the ciphertext must be reused at degree 1 (server-side state, comparisons).
 - **Next measurement:** degree 4–5 chains at ℓ = 4–5 in bgv31 (needs an ELL feature for 4/5 and fused per-degree kernels).
+
+## Measured (bgv31 with Garner decryption, any ℓ; uniform plaintexts over Z_t; 16,384 slots each)
+| Limbs (logQ) | Highest degree that decrypts exactly |
+|---|---|
+| ℓ = 2 (62 bits) | 2 |
+| ℓ = 3 (93) | 3 |
+| ℓ = 4 (124) | 5 |
+| ℓ = 5 (155) | **6** (degree 7 fails) |
+
+So capacity ≈ ℓ + 1 for ℓ ≥ 4, better than the one-limb-per-degree model assumed.
+
+**Chain timing with the *generic* `mul_any` kernel** (n = 2^20, single shot): each step costs 50–112 ns per element. x⁶ at ℓ = 5 ≈ 400 ns per element, **≈ 40× Node.** The model with fused kernels predicts ≈ 120 ns (12×).
+- **The gap is kernel quality:** the generic kernel is ≈ 3× slower than the fused degree-1 kernel, and allocation-heavy. Fused per-degree kernels are the open engineering item.
+
+**Garner decryption.** Mixed-radix reconstruction with u64 arithmetic replaced the u128 CRT. It supports any ℓ and is ≈ 30× faster: the test suite dropped from 6 s to 0.2 s.

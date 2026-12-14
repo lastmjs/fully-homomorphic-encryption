@@ -7,8 +7,12 @@ use tfhe_ntt::prime32::Plan;
 pub const LOGN: usize = 14;
 pub const N: usize = 1 << LOGN;
 pub const T: u32 = 65537;
-#[cfg(not(feature = "ell2"))]
+#[cfg(not(any(feature = "ell2", feature = "ell4", feature = "ell5")))]
 pub const ELL: usize = 3;
+#[cfg(feature = "ell4")]
+pub const ELL: usize = 4;
+#[cfg(feature = "ell5")]
+pub const ELL: usize = 5;
 /// Two limbs (logQ ≈ 62): linear-only data (add, sum, scalar affine, one product returned to the key holder if noise allows).
 #[cfg(feature = "ell2")]
 pub const ELL: usize = 2;
@@ -189,16 +193,28 @@ impl Ctx {
             for x in v.iter_mut() { *x %= q; }
             self.plans[l].inv(&mut v); self.plans[l].normalize(&mut v); limbs.push(v);
         }
-        // CRT to Z_Q (Q < 2^93), center, reduce mod t.
-        let q: Vec<u128> = self.qs.iter().map(|&x| x as u128).collect();
-        let big_q: u128 = q.iter().product();
-        let coef: Vec<u128> = (0..ELL).map(|i| { let qi_hat = big_q / q[i]; let inv = powmod((qi_hat % q[i]) as u64, q[i] as u64 - 2, q[i] as u64) as u128; qi_hat * inv % big_q }).collect();
-        let mulmod = |a: u128, b: u128| -> u128 { // a, b < Q < 2^93: split b to avoid overflow
-            let (mut r, mut a, mut b) = (0u128, a % big_q, b); while b > 0 { if b & 1 == 1 { r = (r + a) % big_q } a = (a << 1) % big_q; b >>= 1 } r };
-        let coeffs: Vec<u32> = (0..N).map(|j| {
-            let mut x: u128 = 0; for i in 0..ELL { x = (x + mulmod(limbs[i][j] as u128, coef[i])) % big_q }
-            let centered: i128 = if x > big_q / 2 { x as i128 - big_q as i128 } else { x as i128 };
-            centered.rem_euclid(T as i128) as u32
+        // Garner mixed-radix reconstruction (any ELL, u64 only): x = v0 + v1 q0 + v2 q0 q1 + ..., 0 <= v_i < q_i.
+        // Centering: compare digits (most significant first) with those of floor(Q/2) = digits of (Q-1)/2.
+        // Then x mod t = sum v_i * prod_{j<i} q_j (mod t), minus Q mod t if x > Q/2.
+        let q: Vec<u64> = self.qs.iter().map(|&x| x as u64).collect(); let t = T as u64;
+        // inv[i][j] = q_j^{-1} mod q_i for j < i
+        let inv: Vec<Vec<u64>> = (0..ELL).map(|i| (0..i).map(|j| powmod(q[j] % q[i], q[i] - 2, q[i])).collect()).collect();
+        let pref_t: Vec<u64> = (0..ELL).map(|i| q[..i].iter().fold(1u64, |a, &b| a * (b % t) % t)).collect();
+        let q_mod_t = q.iter().fold(1u64, |a, &b| a * (b % t) % t);
+        let garner = |r: &[u64]| -> Vec<u64> { let mut v = vec![0u64; ELL];
+            for i in 0..ELL { let mut x = r[i] % q[i];
+                for j in 0..i { x = (x + q[i] - v[j] % q[i]) % q[i]; x = x * inv[i][j] % q[i]; }
+                v[i] = x; } v };
+        // digits of (Q-1)/2: Q is odd, so (Q-1)/2 has mixed-radix digits ((q_i - 1)/2) ... compute via residues of (Q-1)/2.
+        // (Q-1)/2 mod q_i = (Q - 1) * 2^{-1} mod q_i = (-1) * inv2 mod q_i = (q_i - 1)/2.
+        let half: Vec<u64> = garner(&q.iter().map(|&qi| (qi - 1) / 2).collect::<Vec<_>>());
+        let coeffs: Vec<u32> = (0..N).map(|jx| {
+            let r: Vec<u64> = (0..ELL).map(|i| limbs[i][jx] as u64).collect();
+            let v = garner(&r);
+            let mut gt = false; for i in (0..ELL).rev() { if v[i] != half[i] { gt = v[i] > half[i]; break; } }
+            let mut m = 0u64; for i in 0..ELL { m = (m + v[i] % t * pref_t[i]) % t; }
+            if gt { m = (m + t - q_mod_t) % t; }
+            m as u32
         }).collect();
         self.decode(&coeffs)
     }
@@ -397,11 +413,11 @@ mod tests {
     #[test] fn relin_free_depth() {
         let mut c = Ctx::new(); let n = N;
         // worst-case-ish values: uniform over all of Z_t (centered), the noise is plaintext-independent in BGV anyway
-        let v: Vec<Vec<i64>> = (0..4).map(|k| (0..n as i64).map(|i| ((i * (2 * k + 3) * 2654435761) % 65537) - 32768).collect()).collect();
+        let v: Vec<Vec<i64>> = (0..9).map(|k| (0..n as i64).map(|i| ((i * (2 * k + 3) * 2654435761) % 65537) - 32768).collect()).collect();
         let e: Vec<EVec> = v.iter().map(|x| c.encrypt(x)).collect();
         let center = |x: i128| -> i64 { let r = x.rem_euclid(T as i128) as i64; if r > T as i64 / 2 { r - T as i64 } else { r } };
         let mut acc = c.mul_any(&e[0], &e[1]); let mut want: Vec<i128> = (0..n).map(|i| v[0][i] as i128 * v[1][i] as i128).collect();
-        for d in 3..=4 {
+        for d in 3..=9 {
             acc = c.mul_any(&acc, &e[d - 1]); for i in 0..n { want[i] = center(want[i] * v[d - 1][i] as i128) as i128 }
             let got = c.decrypt(&acc); let bad = (0..n).filter(|&i| got[i] != center(want[i])).count();
             println!("degree {d}: {} wrong of {n}", bad);
@@ -445,6 +461,11 @@ mod bench {
         let mut c = Ctx::new(); let n = 1usize << 20;
         let x: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();
         let (a, b, d) = (c.encrypt(&x), c.encrypt(&x), c.encrypt(&x));
+        { // chain x^D for D = 2..=ELL+1 with mul_any (relin-free), timed per step
+            let mut acc = c.mul_any(&a, &b); let mut tot = 0.0;
+            for dd in 3..=(ELL + 1) { let t = std::time::Instant::now(); acc = c.mul_any(&acc, &d); let e = t.elapsed().as_secs_f64(); tot += e;
+                println!("  ELL={ELL} chain step to degree {dd}: {:.1} ns/elem (cumulative from deg 2: {:.1})", e * 1e9 / n as f64, tot * 1e9 / n as f64); }
+        }
         let _ = c.mul(&a, &b); let _ = c.mul_any(&a, &b); let t = std::time::Instant::now(); let m2 = c.mul(&a, &b).unwrap(); let t2 = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now(); let _m3 = c.mul_any(&m2, &d); let t3 = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now(); let _m2b = c.mul_any(&a, &b); let t2b = t.elapsed().as_secs_f64();

@@ -12,6 +12,8 @@ crate-type = ["staticlib", "rlib"]
 
 [features]
 ell2 = []
+ell4 = []
+ell5 = []
 
 [dependencies]
 tfhe-ntt = { path = "../../external/tfhe-rs/tfhe-ntt" }
