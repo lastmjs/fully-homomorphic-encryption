@@ -23,8 +23,14 @@ pub struct LCtx {
     s2: Vec<Vec<u32>>,  // s^2 (decryption of 3-part ciphertexts)
     spow: Vec<Vec<Vec<u32>>>, // s^k, k = 0..=MAXP-1, per modulus (decryption of relin-free ciphertexts)
     ms: Vec<M>,         // arithmetic per modulus (L + 1)
+    sk: Vec<i8>,        // secret, coefficient form (export)
+    pub keyless: bool,  // server-side context (no secret)
     rng: Rng,
 }
+impl Drop for LCtx { fn drop(&mut self) {
+    for v in self.s.iter_mut().chain(self.s2.iter_mut()) { for z in v.iter_mut() { unsafe { std::ptr::write_volatile(z, 0) } } }
+    for k in self.spow.iter_mut() { for v in k.iter_mut() { for z in v.iter_mut() { unsafe { std::ptr::write_volatile(z, 0) } } } }
+    for z in self.sk.iter_mut() { unsafe { std::ptr::write_volatile(z, 0) } } } }
 /// Key-switching key for s^2: per digit i, (b_i, a_i) over the L + 1 moduli, stored times R (Montgomery).
 pub struct Evk { b: Vec<Vec<Vec<u32>>>, a: Vec<Vec<Vec<u32>>> }
 pub struct LCt {
@@ -52,13 +58,14 @@ fn tinv(a: u64) -> u32 { powmod(a % T as u64, T as u64 - 2, T as u64) as u32 }
 
 impl LCtx {
     /// L ciphertext limbs (31-bit primes) plus one special prime.
-    pub fn new(levels: usize) -> LCtx {
+    pub fn new(levels: usize) -> LCtx { let mut rng = Rng::new(); let sk: Vec<i8> = (0..N).map(|_| rng.ternary() as i8).collect(); Self::with_secret(levels, sk) }
+    fn with_secret(levels: usize, sk: Vec<i8>) -> LCtx {
         let step = 2 * N as u64; let mut ps = vec![]; let mut p = ((1u64 << 31) / step) * step + 1;
         while ps.len() < levels + 1 { p -= step; if is_prime(p) { ps.push(p as u32) } }
         let plans: Vec<Plan> = ps.iter().map(|&q| Plan::try_new(N, q).unwrap()).collect();
-        let mut rng = Rng::new();
-        let sc: Vec<i64> = (0..N).map(|_| rng.ternary()).collect();
-        let mut c = LCtx { qs: ps[..levels].to_vec(), p: ps[levels], plans, tplan: Plan::try_new(N, T).unwrap(), s: vec![], s2: vec![], spow: vec![], ms: ps.iter().map(|&q| M::new(q)).collect(), rng };
+        let rng = Rng::new();
+        let sc: Vec<i64> = sk.iter().map(|&x| x as i64).collect();
+        let mut c = LCtx { qs: ps[..levels].to_vec(), p: ps[levels], plans, tplan: Plan::try_new(N, T).unwrap(), s: vec![], s2: vec![], spow: vec![], ms: ps.iter().map(|&q| M::new(q)).collect(), sk, keyless: false, rng };
         c.s = (0..=levels).map(|j| c.ntt_of(&sc, j)).collect();
         c.s2 = (0..=levels).map(|j| { let q = c.modulus(j); c.s[j].iter().map(|&x| mm(x, x, q)).collect() }).collect();
         let mut spow = vec![(0..=levels).map(|_| vec![1u32; N]).collect::<Vec<Vec<u32>>>()];
@@ -131,6 +138,40 @@ impl LCtx {
         let n = x.parts.len().max(y.parts.len());
         let parts = (0..n).map(|p| (0..x.level()).map(|j| { let q = self.qs[j];
             match (x.parts.get(p), y.parts.get(p)) { (Some(a), Some(b)) => (0..N).map(|i| ad(a[j][i], b[j][i], q)).collect(), (Some(a), None) => a[j].clone(), (None, Some(b)) => b[j].clone(), _ => unreachable!() } }).collect()).collect();
+        LCt { parts, fac: x.fac }
+    }
+    /// Bring two ciphertexts to a common level and message factor, keeping the noise growth small:
+    /// - different levels: the higher one is scaled by k = fac_lo / fac_hi' (any size) *before* being switched
+    ///   down, so the switch divides the extra noise away;
+    /// - same level: both are scaled by a short pair (k1, k2), k1 fac_x = k2 fac_y (mod t), found by 2-D lattice
+    ///   reduction, so |k1|, |k2| ~ sqrt(t) instead of up to t/2.
+    pub fn align(&self, x: &LCt, y: &LCt) -> (LCt, LCt) {
+        let (hi_is_x, (hi, lo)) = if x.level() >= y.level() { (true, (x, y)) } else { (false, (y, x)) };
+        if hi.level() > lo.level() {
+            let mut f = hi.fac; for j in lo.level()..hi.level() { f = mm(f, tinv(self.qs[j] as u64), T) } // factor after switching
+            let k = mm(lo.fac, tinv(f as u64), T);
+            let mut h = self.mul_const(hi, k as i64); h.fac = mm(hi.fac, k, T); // encoded value fac m -> fac k m
+            while h.level() > lo.level() { h = self.mod_switch(&h) }
+            debug_assert_eq!(h.fac, lo.fac);
+            let l = LCt { parts: lo.parts.clone(), fac: lo.fac };
+            return if hi_is_x { (h, l) } else { (l, h) };
+        }
+        if x.fac == y.fac { return (LCt { parts: x.parts.clone(), fac: x.fac }, LCt { parts: y.parts.clone(), fac: y.fac }) }
+        // short (k1, k2) with k1 = r k2 (mod t), r = fac_y / fac_x: Gauss-reduce the basis (1, r), (0, t)
+        let r = mm(y.fac, tinv(x.fac as u64), T) as i64; let t = T as i64;
+        let (mut u, mut v) = ((1i64, r), (0i64, t));
+        let n2 = |a: (i64, i64)| a.0 as i128 * a.0 as i128 + a.1 as i128 * a.1 as i128;
+        loop { if n2(u) > n2(v) { std::mem::swap(&mut u, &mut v) }
+            let dot = u.0 as i128 * v.0 as i128 + u.1 as i128 * v.1 as i128; let q = ((dot as f64) / (n2(u) as f64)).round() as i64;
+            if q == 0 { break } v = (v.0 - q * u.0, v.1 - q * u.1); }
+        let (k2, k1) = u; // k1 = r k2 (mod t): x k1 and y k2 then carry fac_x k1 = fac_y k2
+        let mut a = self.mul_const(x, k1); let mut b = self.mul_const(y, k2);
+        let f = mm(x.fac, (k1.rem_euclid(t)) as u32, T); a.fac = f; b.fac = f; (a, b)
+    }
+    /// Multiply every coefficient by a (signed) integer constant k; the message is multiplied by k and the
+    /// factor is unchanged (callers that re-label the factor instead do so themselves).
+    pub fn mul_const(&self, x: &LCt, k: i64) -> LCt {
+        let parts = x.parts.iter().map(|p| p.iter().enumerate().map(|(j, limb)| { let m = self.ms[j]; let kq = k.rem_euclid(m.q as i64) as u32; limb.iter().map(|&z| m.mul(z, kq)).collect() }).collect()).collect();
         LCt { parts, fac: x.fac }
     }
     /// Tensor product of two 2-part ciphertexts -> 3 parts (relinearize next).
@@ -307,6 +348,30 @@ mod tests {
                     for i in 0..n { let want = ((cc.map_or(0, |c| c[i] as u64) + a[i] as u64 * w1 as u64 % q as u64 + q as u64 - e[i] as u64 * w2 as u64 % q as u64) % q as u64) as u32; assert_eq!(r[i], want) } }
             } }
     }
+    #[test] fn serialize_keys_and_align() {
+        if T > 1 << 20 { return }
+        let mut k = LCtx::new(4); let srv = LCtx::public(4); let ev = Evk::from_bytes(&k.evk().to_bytes(), &srv).unwrap();
+        let m: Vec<i64> = (0..N as i64).map(|i| i % 9 - 4).collect(); let x = LCt::from_bytes(&k.encrypt(&m).to_bytes(), &srv).unwrap();
+        let x2 = srv.mod_switch(&srv.mul(&x, &x, &ev)); // server side, no secret
+        let (a, b) = srv.align(&x2, &x); let s = srv.add(&a, &b); // x^2 + x, different levels and factors
+        let k2 = LCtx::import_key(&k.export_key()).unwrap();
+        assert_eq!(k2.decrypt(&LCt::from_bytes(&s.to_bytes(), &k2).unwrap()), m.iter().map(|&v| c(v as i128 * v as i128 + v as i128)).collect::<Vec<_>>());
+        assert!(LCt::from_bytes(&s.to_bytes()[..100], &k).is_none()); let mut bad = s.to_bytes(); bad[20..24].fill(0); assert!(LCt::from_bytes(&bad, &k).is_none());
+    }
+    #[test] fn align_low_noise() {
+        if T > 1 << 20 { return }
+        let mut k = LCtx::new(6); let ev = k.evk(); let m: Vec<i64> = (0..N as i64).map(|i| i % 7 - 3).collect(); let x = k.encrypt(&m);
+        let mut p = x.clone_ct(); for _ in 0..4 { p = k.mod_switch(&k.mul(&p, &p, &ev)) } // x^16, level 2
+        let x2 = k.mod_switch(&k.mul(&x, &x, &ev)); // level 5
+        let p1 = { let (a, b) = k.align(&p, &x); k.mod_switch(&k.mul(&a, &b, &ev)) }; // x^17, level 1
+        let (a, b) = k.align(&p1, &x2); assert_eq!((a.level(), a.fac), (b.level(), b.fac));
+        assert_eq!(k.decrypt(&k.add(&a, &b)), m.iter().map(|&v| c((v as i128).pow(17) + v as i128 * v as i128)).collect::<Vec<_>>());
+        // same level, different factors: short pair
+        let y = k.mod_switch(&x); let y2 = k.mod_switch(&k.mul(&x, &x, &ev)); let y2 = k.mod_switch(&y2); let y = k.mod_switch(&y);
+        let mut z = k.mul_const(&y, 1); z.fac = mm(y.fac, 12345, T); z = k.mul_const(&z, 12345); // same message, other factor... (x * 12345 / 12345)
+        let (a, b) = k.align(&y2, &z); assert_eq!(a.fac, b.fac);
+        assert_eq!(k.decrypt(&k.add(&a, &b)), m.iter().map(|&v| c(v as i128 * v as i128 + v as i128)).collect::<Vec<_>>());
+    }
     #[test] fn relin_and_mod_switch_exact() {
         if T > 1 << 20 { return } // needs a small t (see module docs)
         let mut k = LCtx::new(4); let ev = k.evk();
@@ -355,3 +420,91 @@ mod tests {
         }
     }
 }
+
+// ---------------- serialization and C ABI (lbgv_*) ----------------
+// Ciphertext "BGL1": N u32, T u32, level u32, parts u32, fac u32, then parts * level * N u32 (NTT form).
+// Evaluation key "BGE1": N, T, levels u32, then for each digit i < levels: b (levels + 1 limbs) and a (levels + 1 limbs).
+// The moduli are fixed by (levels) and the build, so both sides recompute them; values are range-checked on load.
+impl LCt {
+    pub fn clone_ct(&self) -> LCt { LCt { parts: self.parts.clone(), fac: self.fac } }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Vec::with_capacity(24 + self.parts.len() * self.level() * N * 4); o.extend_from_slice(b"BGL1");
+        for v in [N as u32, T, self.level() as u32, self.parts.len() as u32, self.fac] { o.extend_from_slice(&v.to_le_bytes()) }
+        for p in &self.parts { for l in p { for &z in l { o.extend_from_slice(&z.to_le_bytes()) } } } o
+    }
+    pub fn from_bytes(b: &[u8], ctx: &LCtx) -> Option<LCt> {
+        let rd = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
+        if b.get(0..4)? != b"BGL1" || rd(4)? as usize != N || rd(8)? != T { return None }
+        let (lv, np, fac) = (rd(12)? as usize, rd(16)? as usize, rd(20)?);
+        if lv < 1 || lv > ctx.levels() || np < 2 || np > MAXP || fac == 0 || fac >= T || b.len() != 24 + np * lv * N * 4 { return None }
+        let mut pos = 24; let mut parts = vec![];
+        for _ in 0..np { let mut limbs = vec![]; for j in 0..lv { let q = ctx.qs[j]; let mut v = Vec::with_capacity(N);
+            for _ in 0..N { let z = rd(pos)?; pos += 4; if z >= q { return None } v.push(z) } limbs.push(v) } parts.push(limbs) }
+        Some(LCt { parts, fac })
+    }
+}
+impl Evk {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = vec![]; o.extend_from_slice(b"BGE1"); for v in [N as u32, T, self.b.len() as u32] { o.extend_from_slice(&v.to_le_bytes()) }
+        for (b, a) in self.b.iter().zip(&self.a) { for limb in b.iter().chain(a) { for &z in limb { o.extend_from_slice(&z.to_le_bytes()) } } } o
+    }
+    pub fn from_bytes(b: &[u8], ctx: &LCtx) -> Option<Evk> {
+        let rd = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
+        let l = ctx.levels();
+        if b.get(0..4)? != b"BGE1" || rd(4)? as usize != N || rd(8)? != T || rd(12)? as usize != l || b.len() != 16 + l * 2 * (l + 1) * N * 4 { return None }
+        let mut pos = 16; let (mut bs, mut as_) = (vec![], vec![]);
+        for _ in 0..l { let mut two = vec![];
+            for _ in 0..2 { let mut limbs = vec![]; for j in 0..=l { let q = ctx.modulus(j); let mut v = Vec::with_capacity(N);
+                for _ in 0..N { let z = rd(pos)?; pos += 4; if z >= q { return None } v.push(z) } limbs.push(v) } two.push(limbs) }
+            as_.push(two.pop().unwrap()); bs.push(two.pop().unwrap()); }
+        Some(Evk { b: bs, a: as_ })
+    }
+}
+impl LCtx {
+    /// Server-side context: moduli and NTT plans only, no secret (encrypt/decrypt must not be called).
+    pub fn public(levels: usize) -> LCtx { let mut c = LCtx::new(levels); for v in c.s.iter_mut().chain(c.s2.iter_mut()) { v.iter_mut().for_each(|z| *z = 0) } c.spow.clear(); c.keyless = true; c }
+    /// Secret key export "BGLK": levels u32, then N ternary coefficients as i8. KEEP SECRET.
+    pub fn export_key(&self) -> Vec<u8> { let mut o = b"BGLK".to_vec(); o.extend_from_slice(&(self.levels() as u32).to_le_bytes()); o.extend(self.sk.iter().map(|&x| x as u8)); o }
+    pub fn import_key(b: &[u8]) -> Option<LCtx> {
+        if b.len() != 8 + N || &b[0..4] != b"BGLK" { return None } let l = u32::from_le_bytes(b[4..8].try_into().ok()?) as usize;
+        if !(2..=13).contains(&l) { return None }
+        let sk: Vec<i8> = b[8..].iter().map(|&x| x as i8).collect(); if sk.iter().any(|&x| !(-1..=1).contains(&x)) { return None }
+        Some(LCtx::with_secret(l, sk))
+    }
+}
+fn lguard<R>(dflt: R, f: impl FnOnce() -> R) -> R { std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(dflt) }
+unsafe fn lsl<'a, T>(p: *const T, n: usize) -> &'a [T] { if p.is_null() || n == 0 { &[] } else { std::slice::from_raw_parts(p, n) } }
+fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slice(); unsafe { *len = b.len() } Box::into_raw(b) as *mut u8 }
+#[no_mangle] pub extern "C" fn lbgv_new(levels: u32) -> *mut LCtx { if !(2..=13).contains(&levels) { return std::ptr::null_mut() } lguard(std::ptr::null_mut(), || Box::into_raw(Box::new(LCtx::new(levels as usize)))) }
+#[no_mangle] pub extern "C" fn lbgv_new_public(levels: u32) -> *mut LCtx { if !(2..=13).contains(&levels) { return std::ptr::null_mut() } lguard(std::ptr::null_mut(), || Box::into_raw(Box::new(LCtx::public(levels as usize)))) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_new_from_key(p: *const u8, n: usize) -> *mut LCtx { let b = lsl(p, n); lguard(std::ptr::null_mut(), || LCtx::import_key(b).map_or(std::ptr::null_mut(), |c| Box::into_raw(Box::new(c)))) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_free_ctx(c: *mut LCtx) { if !c.is_null() { drop(Box::from_raw(c)) } }
+#[no_mangle] pub unsafe extern "C" fn lbgv_levels(c: *const LCtx) -> u32 { if c.is_null() { 0 } else { (*c).levels() as u32 } }
+#[no_mangle] pub unsafe extern "C" fn lbgv_export_key(c: *const LCtx, len: *mut usize) -> *mut u8 { if c.is_null() || len.is_null() || (*c).keyless { return std::ptr::null_mut() } out_bytes((*c).export_key(), len) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_evk(c: *mut LCtx, len: *mut usize) -> *mut u8 { if c.is_null() || len.is_null() || (*c).keyless { return std::ptr::null_mut() } lguard(std::ptr::null_mut(), || out_bytes((*c).evk().to_bytes(), len)) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_load_evk(c: *const LCtx, p: *const u8, n: usize) -> *mut Evk { if c.is_null() { return std::ptr::null_mut() } let b = lsl(p, n); lguard(std::ptr::null_mut(), || Evk::from_bytes(b, &*c).map_or(std::ptr::null_mut(), |e| Box::into_raw(Box::new(e)))) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_free_evk(e: *mut Evk) { if !e.is_null() { drop(Box::from_raw(e)) } }
+#[no_mangle] pub unsafe extern "C" fn lbgv_encrypt(c: *mut LCtx, d: *const i32, n: usize) -> *mut LCt {
+    if c.is_null() || (*c).keyless || n > N { return std::ptr::null_mut() } let m: Vec<i64> = lsl(d, n).iter().map(|&x| x as i64).collect();
+    lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).encrypt(&m)))) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_decrypt(c: *const LCtx, x: *const LCt, out: *mut i32, n: usize) -> bool {
+    if c.is_null() || x.is_null() || out.is_null() || (*c).keyless || n > N { return false }
+    match lguard(None, || Some((*c).decrypt(&*x))) { Some(v) => { let o = std::slice::from_raw_parts_mut(out, n); for i in 0..n { o[i] = v[i] as i32 } true } None => false } }
+#[no_mangle] pub unsafe extern "C" fn lbgv_free(x: *mut LCt) { if !x.is_null() { drop(Box::from_raw(x)) } }
+#[no_mangle] pub unsafe extern "C" fn lbgv_level(x: *const LCt) -> u32 { if x.is_null() { 0 } else { (*x).level() as u32 } }
+#[no_mangle] pub unsafe extern "C" fn lbgv_parts(x: *const LCt) -> u32 { if x.is_null() { 0 } else { (*x).parts.len() as u32 } }
+/// Relinearized product followed by a mod switch (the usual step of a deep program). The higher operand is
+/// switched down to the lower one's level first; returns null at level 1 or for non-2-part operands.
+#[no_mangle] pub unsafe extern "C" fn lbgv_mul(c: *const LCtx, x: *const LCt, y: *const LCt, e: *const Evk) -> *mut LCt {
+    if c.is_null() || x.is_null() || y.is_null() || e.is_null() { return std::ptr::null_mut() }
+    let (x, y, c) = (&*x, &*y, &*c); if x.level().min(y.level()) < 2 || x.parts.len() != 2 || y.parts.len() != 2 || (*e).b.len() != c.levels() { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || { let lo = x.level().min(y.level());
+        let down = |v: &LCt| { let mut v = LCt { parts: v.parts.clone(), fac: v.fac }; while v.level() > lo { v = c.mod_switch(&v) } v };
+        let (xs, ys); let (x, y) = if x.level() == y.level() { (x, y) } else { xs = down(x); ys = down(y); (&xs, &ys) };
+        Box::into_raw(Box::new(c.mod_switch(&c.mul(x, y, &*e)))) }) }
+/// x + y; if levels or factors differ, the higher operand is switched down / the factors aligned first.
+#[no_mangle] pub unsafe extern "C" fn lbgv_add(c: *const LCtx, x: *const LCt, y: *const LCt) -> *mut LCt {
+    if c.is_null() || x.is_null() || y.is_null() { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || { let (x, y) = (*c).align(&*x, &*y); Box::into_raw(Box::new((*c).add(&x, &y))) }) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_serialize(x: *const LCt, len: *mut usize) -> *mut u8 { if x.is_null() || len.is_null() { return std::ptr::null_mut() } out_bytes((*x).to_bytes(), len) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_deserialize(c: *const LCtx, p: *const u8, n: usize) -> *mut LCt { if c.is_null() { return std::ptr::null_mut() } let b = lsl(p, n); lguard(std::ptr::null_mut(), || LCt::from_bytes(b, &*c).map_or(std::ptr::null_mut(), |x| Box::into_raw(Box::new(x)))) }

@@ -22,6 +22,14 @@ EVec* bgv_mul_any(const Ctx*, const EVec*, const EVec*);
 struct PVec; PVec* bgv_encode_plain(const Ctx*, const int32_t*, size_t); void bgv_free_plain(PVec*); size_t bgv_plain_bytes(const PVec*);
 EVec* bgv_mul_plain_enc(const Ctx*, const EVec*, const PVec*); EVec* bgv_add_plain_enc(const Ctx*, const EVec*, const PVec*);
 bool bgv_decrypt(const Ctx*, const EVec*, int32_t*); int64_t bgv_decrypt_total(const Ctx*, const EVec*, bool*);
+// leveled BGV (relinearization + modulus switching; one block of up to 16384 slots per ciphertext)
+struct LCtx; struct LCt; struct Evk;
+LCtx* lbgv_new(uint32_t); LCtx* lbgv_new_public(uint32_t); LCtx* lbgv_new_from_key(const uint8_t*, size_t); void lbgv_free_ctx(LCtx*); uint32_t lbgv_levels(const LCtx*);
+uint8_t* lbgv_export_key(const LCtx*, size_t*); uint8_t* lbgv_evk(LCtx*, size_t*); Evk* lbgv_load_evk(const LCtx*, const uint8_t*, size_t); void lbgv_free_evk(Evk*);
+LCt* lbgv_encrypt(LCtx*, const int32_t*, size_t); bool lbgv_decrypt(const LCtx*, const LCt*, int32_t*, size_t); void lbgv_free(LCt*);
+uint32_t lbgv_level(const LCt*); uint32_t lbgv_parts(const LCt*);
+LCt* lbgv_mul(const LCtx*, const LCt*, const LCt*, const Evk*); LCt* lbgv_add(const LCtx*, const LCt*, const LCt*);
+uint8_t* lbgv_serialize(const LCt*, size_t*); LCt* lbgv_deserialize(const LCtx*, const uint8_t*, size_t);
 }
 // One context (key + RNG) per JS thread: worker_threads each get their own, so no RNG state is shared
 // across threads. (Ciphertexts can't cross workers anyway: externals are per-environment.)
@@ -147,6 +155,70 @@ static napi_value DecryptTotal(napi_env env, napi_callback_info info) {
     bool ok = false; int64_t t = bgv_decrypt_total(G, x, &ok); if (!ok) return err(env, "cannot decrypt (encrypted under a different key, degree too high, or malformed)");
     napi_value r; napi_create_int64(env, t, &r); return r;
 }
+
+// ---------------- leveled BGV bindings ----------------
+static const napi_type_tag LCTX_TAG = {0x6c62677663747821ULL, 0x0a1b2c3d4e5f6071ULL};
+static const napi_type_tag LCT_TAG = {0x6c62677663742121ULL, 0x1a2b3c4d5e6f7081ULL};
+static const napi_type_tag EVK_TAG = {0x6c6267766576216bULL, 0x2a3b4c5d6e7f8091ULL};
+static const size_t LN = 16384;
+static void finLCtx(node_api_basic_env, void* d, void*) { lbgv_free_ctx(static_cast<LCtx*>(d)); }
+static void finEvk(node_api_basic_env env, void* d, void* hint) { int64_t a; napi_adjust_external_memory(env, -static_cast<int64_t>(reinterpret_cast<size_t>(hint)), &a); lbgv_free_evk(static_cast<Evk*>(d)); }
+static void finLCt(node_api_basic_env env, void* d, void* hint) { int64_t a; napi_adjust_external_memory(env, -static_cast<int64_t>(reinterpret_cast<size_t>(hint)), &a); lbgv_free(static_cast<LCt*>(d)); }
+template <typename T> static napi_value wrapT(napi_env env, T* v, const napi_type_tag* tag, node_api_basic_finalize f, size_t bytes, const char* what) {
+    if (!v) return err(env, what); napi_value r;
+    if (napi_create_external(env, v, f, reinterpret_cast<void*>(bytes), &r) != napi_ok) return err(env, "external");
+    if (bytes) { int64_t a; napi_adjust_external_memory(env, static_cast<int64_t>(bytes), &a); }
+    if (napi_type_tag_object(env, r, tag) != napi_ok) return err(env, "tag"); return r; }
+template <typename T> static T* argT(napi_env env, napi_value x, const napi_type_tag* tag) {
+    bool ok = false; if (napi_check_object_type_tag(env, x, tag, &ok) != napi_ok || !ok) return nullptr;
+    void* d = nullptr; if (napi_get_value_external(env, x, &d) != napi_ok) return nullptr; return static_cast<T*>(d); }
+static napi_value wrapLCt(napi_env env, LCt* v) { return wrapT(env, v, &LCT_TAG, finLCt, v ? size_t(lbgv_parts(v)) * lbgv_level(v) * LN * 4 : 0, "leveled operation rejected (levels exhausted, mismatched operands, or bad input)"); }
+static bool bytesArg(napi_env env, napi_value v, void** d, size_t* n) {
+    bool isbuf = false; napi_is_buffer(env, v, &isbuf); if (isbuf) return napi_get_buffer_info(env, v, d, n) == napi_ok;
+    napi_typedarray_type t; napi_value ab; size_t off; return napi_get_typedarray_info(env, v, &t, n, d, &ab, &off) == napi_ok && t == napi_uint8_array; }
+static napi_value bufOut(napi_env env, uint8_t* p, size_t n, bool wipe) {
+    if (!p) return err(env, "failed"); napi_value b; void* d; napi_status st = napi_create_buffer_copy(env, n, p, &d, &b);
+    if (wipe) for (size_t i = 0; i < n; i++) reinterpret_cast<volatile uint8_t*>(p)[i] = 0;
+    bgv_free_bytes(p, n); if (st != napi_ok) return err(env, "buffer"); return b; }
+// lContext(levels) -> client context (fresh secret); lContext(levels, true) -> keyless server context; lContext(keyBytes) -> client from key
+static napi_value LContext(napi_env env, napi_callback_info info) {
+    napi_value a[2]; size_t argc = args(env, info, a, 2); if (argc < 1) return err(env, "lContext(levels | key)");
+    void* d; size_t n; if (bytesArg(env, a[0], &d, &n)) return wrapT(env, lbgv_new_from_key(static_cast<uint8_t*>(d), n), &LCTX_TAG, finLCtx, 0, "invalid leveled key");
+    uint32_t lv = 0; if (napi_get_value_uint32(env, a[0], &lv) != napi_ok) return err(env, "levels must be an integer");
+    bool pub = false; if (argc >= 2) napi_get_value_bool(env, a[1], &pub);
+    return wrapT(env, pub ? lbgv_new_public(lv) : lbgv_new(lv), &LCTX_TAG, finLCtx, 0, "levels must be in [2, 13]"); }
+static LCtx* lctx(napi_env env, napi_value v) { return argT<LCtx>(env, v, &LCTX_TAG); }
+static LCt* lct(napi_env env, napi_value v) { return argT<LCt>(env, v, &LCT_TAG); }
+static napi_value LExportKey(napi_env env, napi_callback_info info) { napi_value a[1]; args(env, info, a, 1); LCtx* c = lctx(env, a[0]); if (!c) return err(env, "expected a leveled context"); size_t n = 0; uint8_t* p = lbgv_export_key(c, &n); return bufOut(env, p, n, true); }
+static napi_value LEvk(napi_env env, napi_callback_info info) { napi_value a[1]; args(env, info, a, 1); LCtx* c = lctx(env, a[0]); if (!c) return err(env, "expected a leveled context"); size_t n = 0; uint8_t* p = lbgv_evk(c, &n); return bufOut(env, p, n, false); }
+static napi_value LLoadEvk(napi_env env, napi_callback_info info) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lLoadEvk(ctx, bytes)"); LCtx* c = lctx(env, a[0]); void* d; size_t n;
+    if (!c || !bytesArg(env, a[1], &d, &n)) return err(env, "lLoadEvk(ctx, Buffer)"); return wrapT(env, lbgv_load_evk(c, static_cast<uint8_t*>(d), n), &EVK_TAG, finEvk, n, "invalid evaluation key (or for other parameters)"); }
+static napi_value LEncrypt(napi_env env, napi_callback_info info) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lEncrypt(ctx, Int32Array)"); LCtx* c = lctx(env, a[0]);
+    napi_typedarray_type t; size_t n; void* d; napi_value ab; size_t off;
+    if (!c || napi_get_typedarray_info(env, a[1], &t, &n, &d, &ab, &off) != napi_ok || t != napi_int32_array || n > LN) return err(env, "lEncrypt(ctx, Int32Array of at most 16384)");
+    return wrapLCt(env, lbgv_encrypt(c, static_cast<int32_t*>(d), n)); }
+static napi_value LDecrypt(napi_env env, napi_callback_info info) {
+    napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lDecrypt(ctx, ct, length)"); LCtx* c = lctx(env, a[0]); LCt* x = lct(env, a[1]); uint32_t n = 0;
+    if (!c || !x || napi_get_value_uint32(env, a[2], &n) != napi_ok || n > LN) return err(env, "lDecrypt(ctx, ct, length <= 16384)");
+    napi_value ab, out; void* d; if (napi_create_arraybuffer(env, size_t(n) * 4, &d, &ab) != napi_ok) return err(env, "alloc");
+    if (!lbgv_decrypt(c, x, static_cast<int32_t*>(d), n)) return err(env, "cannot decrypt (keyless context or malformed)");
+    napi_create_typedarray(env, napi_int32_array, n, ab, 0, &out); return out; }
+static napi_value LMul(napi_env env, napi_callback_info info) {
+    napi_value a[4]; if (args(env, info, a, 4) < 4) return err(env, "lMul(ctx, x, y, evk)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]); Evk* e = argT<Evk>(env, a[3], &EVK_TAG);
+    if (!c || !x || !y || !e) return err(env, "lMul(ctx, x, y, evk)"); return wrapLCt(env, lbgv_mul(c, x, y, e)); }
+static napi_value LAdd(napi_env env, napi_callback_info info) {
+    napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lAdd(ctx, x, y)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]);
+    if (!c || !x || !y) return err(env, "lAdd(ctx, x, y)"); return wrapLCt(env, lbgv_add(c, x, y)); }
+static napi_value LInfo(napi_env env, napi_callback_info info) {
+    napi_value a[1]; args(env, info, a, 1); LCt* x = lct(env, a[0]); if (!x) return err(env, "expected a leveled ciphertext");
+    napi_value o, v; napi_create_object(env, &o); napi_create_uint32(env, lbgv_level(x), &v); napi_set_named_property(env, o, "level", v);
+    napi_create_uint32(env, lbgv_parts(x), &v); napi_set_named_property(env, o, "parts", v); return o; }
+static napi_value LSerialize(napi_env env, napi_callback_info info) { napi_value a[1]; args(env, info, a, 1); LCt* x = lct(env, a[0]); if (!x) return err(env, "expected a leveled ciphertext"); size_t n = 0; uint8_t* p = lbgv_serialize(x, &n); return bufOut(env, p, n, false); }
+static napi_value LDeserialize(napi_env env, napi_callback_info info) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "lDeserialize(ctx, bytes)"); LCtx* c = lctx(env, a[0]); void* d; size_t n;
+    if (!c || !bytesArg(env, a[1], &d, &n)) return err(env, "lDeserialize(ctx, Buffer)"); return wrapLCt(env, lbgv_deserialize(c, static_cast<uint8_t*>(d), n)); }
 static napi_value Module(napi_env env, napi_value exports) {
     // free (and wipe) this thread's context when the environment (main thread or worker) shuts down
     napi_add_env_cleanup_hook(env, [](void*) { if (G) { bgv_free_ctx(G); G = nullptr; } }, nullptr);
@@ -157,7 +229,11 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"mulPlain", 0, MulPlain, 0, 0, 0, napi_default, 0}, {"addPlain", 0, AddPlain, 0, 0, 0, napi_default, 0},
         {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0}, {"mulAny", 0, MulAny, 0, 0, 0, napi_default, 0}, {"encodePlain", 0, EncodePlain, 0, 0, 0, napi_default, 0}, {"exportKey", 0, ExportKey, 0, 0, 0, napi_default, 0}, {"params", 0, Params, 0, 0, 0, napi_default, 0}, {"info", 0, Info, 0, 0, 0, napi_default, 0},
         {"serialize", 0, SerializeT<false>, 0, 0, 0, napi_default, 0}, {"deserialize", 0, DeserializeT<false>, 0, 0, 0, napi_default, 0},
-        {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0}};
+        {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0},
+        {"lContext", 0, LContext, 0, 0, 0, napi_default, 0}, {"lExportKey", 0, LExportKey, 0, 0, 0, napi_default, 0}, {"lEvk", 0, LEvk, 0, 0, 0, napi_default, 0},
+        {"lLoadEvk", 0, LLoadEvk, 0, 0, 0, napi_default, 0}, {"lEncrypt", 0, LEncrypt, 0, 0, 0, napi_default, 0}, {"lDecrypt", 0, LDecrypt, 0, 0, 0, napi_default, 0},
+        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
+        {"lSerialize", 0, LSerialize, 0, 0, 0, napi_default, 0}, {"lDeserialize", 0, LDeserialize, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;
 }
 NAPI_MODULE(fhe31, Module)

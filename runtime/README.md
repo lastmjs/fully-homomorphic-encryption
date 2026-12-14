@@ -179,3 +179,24 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
 - **Encrypted column store** (`server.js`, `examples/store_client.js`): `PUT /col/<name>` stores a validated seeded ciphertext in `DATA_DIR`, and plans reference stored columns with `columns: { "<input index>": "<name>" }`. The client uploads once and keeps only its key.
   - Measured on loopback, n = 2^16: 2 columns uploaded in 78 ms; 3 queries on stored data in 40 ms; all exact.
   - Set `FHE_TOKEN` (bearer auth) and put TLS in front before exposing it. `DELETE /col/<name>` removes a column; the total store is capped by `MAX_STORE` (default 8 GiB).
+
+## Leveled mode (server-side depth, `lContext` / `lMul`)
+A second scheme in the same addon: leveled BGV with relinearization and modulus switching. The server goes deep **without a round trip to the client**, using only an evaluation key. It is the leveled scheme from research/free-noise/13; code in `bgv31/src/leveled.rs`.
+
+```js
+const n = require('./node-addon/fhe31.node');
+const cli = n.lContext(6);                        // client: secret key, 6 limbs (about 5 products deep)
+const evkBytes = n.lEvk(cli);                     // send to the server once (~4 MB at L = 6)
+const srv = n.lContext(6, true);                  // server: no secret
+const evk = n.lLoadEvk(srv, evkBytes);
+const x = n.lDeserialize(srv, n.lSerialize(n.lEncrypt(cli, Int32Array.of(1, 2, 3))));
+const y = n.lAdd(srv, n.lMul(srv, x, x, evk), x);  // x^2 + x on the server
+n.lDecrypt(cli, n.lDeserialize(cli, n.lSerialize(y)), 3); // [2, 6, 12]
+```
+- `lMul` relinearizes and switches down one level. The higher operand is switched down to match first.
+- `lAdd` aligns levels and message factors. The higher operand is scaled before it is switched down; at equal levels both are scaled by a short lattice pair of about √t, so the noise stays small.
+- Each product costs one 31-bit limb. When `lInfo(x).level` reaches 1, no more products are possible.
+- 16384 slots per ciphertext. Plaintext modulus 65537 (default build only; `tbig` builds can't go leveled).
+- Cost: about 150 ns per slot per product at L = 3, 340 at L = 6, 740 at L = 10 (`tests/leveled.js`, `cargo test leveled_bench -- --ignored`).
+
+The non-leveled API stays the faster path for shallow programs: about 7× native per op, with the client refreshing.

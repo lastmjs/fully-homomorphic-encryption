@@ -1,0 +1,30 @@
+// Leveled BGV through the addon: client encrypts, a keyless server context evaluates with the evaluation
+// key only (relinearize + mod switch per product), the client decrypts. Checks exactness, deep chains,
+// level alignment, key export, and refusals.
+const path = require('path');
+const n = require(path.join(__dirname, '../node-addon/fhe31.node'));
+const L = 6, S = 16384;
+const cli = n.lContext(L), srv = n.lContext(L, true);
+const evk = n.lLoadEvk(srv, n.lEvk(cli));
+const m = Int32Array.from({length: S}, (_, i) => (i % 7) - 3);
+const up = c => n.lDeserialize(srv, n.lSerialize(c));
+const x = up(n.lEncrypt(cli, m));
+const T = 65537, red = v => { let r = Number(((BigInt(v) % 65537n) + 65537n) % 65537n); return r > 32768 ? r - T : r; };
+const check = (name, ct, f) => { const out = n.lDecrypt(cli, n.lDeserialize(cli, n.lSerialize(ct)), S); let bad = 0;
+  for (let i = 0; i < S; i++) if (out[i] !== red(f(BigInt(m[i])))) bad++; console.log(bad ? `FAIL ${name}: ${bad} wrong` : `ok ${name}`, n.lInfo(ct)); };
+// x^16 by four squarings (level 6 -> 2)
+let p = x; for (let k = 0; k < 4; k++) p = n.lMul(srv, p, p, evk); check('x^16', p, v => v ** 16n);
+// x^16 * x (x is switched down automatically) + x^2 (different level and message factor)
+const x2 = n.lMul(srv, x, x, evk);
+check('x^17 + x^2', n.lAdd(srv, n.lMul(srv, p, x, evk), x2), v => v ** 17n + v * v);
+// key export round trip
+const k2 = n.lContext(n.lExportKey(cli)); const o = n.lDecrypt(k2, x2, 3); console.log(o[0] === m[0] * m[0] ? 'ok key export' : 'FAIL key export');
+const refuse = (name, f) => { try { f(); console.log(`FAIL ${name} accepted`); } catch { console.log(`ok ${name} refused`); } };
+refuse('keyless decrypt', () => n.lDecrypt(srv, x, 1));
+refuse('keyless evk', () => n.lEvk(srv));
+refuse('mul at level 1', () => n.lMul(srv, n.lMul(srv, p, p, evk), x, evk));
+refuse('bad bytes', () => n.lDeserialize(srv, Buffer.alloc(100)));
+refuse('wrong type', () => n.lMul(srv, {}, x, evk));
+refuse('levels 1', () => n.lContext(1));
+const t0 = process.hrtime.bigint(); for (let k = 0; k < 10; k++) n.lMul(srv, x, x, evk);
+console.log(`lMul at L=${L}: ${(Number(process.hrtime.bigint() - t0) / 10 / S).toFixed(0)} ns/slot`);
