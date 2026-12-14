@@ -108,7 +108,7 @@ Mean, variance, covariance, correlation and a least-squares line over two encryp
 - In one script, an HTTP server on 127.0.0.1 receives ciphertext bytes, runs encrypted `dot` / `sum` with no key, and returns ciphertext bytes. The client decrypts.
 - Result: n = 2^16, 3.1 MB upload, both results match plain JS; an out-of-range coefficient is rejected.
 - **Seeded uploads (`serializeSeeded` / `deserializeSeeded`):** the mask c₁ of a fresh ciphertext is expanded from a 32-byte seed by ChaCha20 (RFC 8439 test vector checked), so only seed + c₀ travel. At n = 2^16 the upload drops from 3.15 MB to 1.57 MB (≈ 12 B per element at ℓ = 3), and results are unchanged. The server regenerates c₁. Only fresh encryptions have a seed; results go back in full form. This is the same technique Kyber and SEAL use.
-- **Deploying to AWS** is the same server code in its own process. I haven't done that: it needs your AWS account and your go-ahead for any resources it creates.
+- **Deploying:** `deploy/Dockerfile` builds a container image of the keyless server (Amazon Linux 2023, Node 24, AVX2), tested end to end locally. `deploy/README.md` covers the variables, TLS and the threat model. Nothing has been created on AWS: that needs your account and your go-ahead.
 
 ## JavaScript API (`node-addon/index.js`)
 `Client` (has the key: `encrypt`, `decrypt`) and `Server` (keyless: `add`, `mul`, `scale`, `shift`, `affine`, `mulPlain`, `addPlain`, `sum`, `dot`). Values are `EncryptedArray` and `EncryptedScalar`, with `toBytes()` and `EncryptedArray.fromBytes(buf, seeded)`. See `examples/api_demo.js`: a weighted score over encrypted features plus an encrypted dot, matching plain JS.
