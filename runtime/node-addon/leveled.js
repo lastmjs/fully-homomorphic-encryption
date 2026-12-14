@@ -330,7 +330,10 @@ class LClient {
   async encryptAsync(arr, { onehot } = {}) {
     if (onehot) { const [lo, hi] = onehot; const a = arr instanceof Int32Array ? arr : Int32Array.from(arr), len = a.length;
       for (let i = 0; i < len; i++) { const v = a[i]; if (v < lo || v > hi) throw new Error(`one-hot value ${v} outside [${lo}, ${hi}]`); }
-      const parts = []; for (let t = lo; t <= (hi > lo ? hi - 1 : hi); t++) { const ind = new Int32Array(len); for (let i = 0; i < len; i++) ind[i] = a[i] === t ? 1 : 0; parts.push(this.encryptAsync(ind)); }
+      // indicator arrays in one pass (the last value's is implicit: 1 - the sum of the others)
+      const np = hi > lo ? hi - lo : 1, inds = Array.from({ length: np }, () => new Int32Array(len));
+      for (let i = 0; i < len; i++) { const t = a[i] - lo; if (t < np) inds[t][i] = 1; }
+      const parts = inds.map((ind) => this.encryptAsync(ind));
       return { length: len, onehot: { lo, k: hi - lo + 1 }, parts: await Promise.all(parts) }; }
     const a = Int32Array.from(arr); const blocks = [];
     for (let o = 0; o < Math.max(a.length, 1); o += S) blocks.push(n.lEncryptBytesAsync(this.ctx, a.slice(o, Math.min(o + S, a.length))));

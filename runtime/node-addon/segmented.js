@@ -110,7 +110,8 @@ class SegClient {
     for (let k = 0; k < prog.segments.length; k++) { const sg = prog.segments[k], cl = this.clients[k];
       const enc = await Promise.all(sg.ins.map((v) => {
         if (v.op === 'digits') { const src = plainVal.get(v.args[0]); if (!src) throw new Error('internal: missing value'); const { B, off, k: dk, lo: dl, hi: dh } = v.extra;
-          stats.refreshed++; return cl.encryptAsync(src.map((y) => Math.floor((y - off) / B ** dk) % B), { onehot: [dl, dh] }); }
+          stats.refreshed++; const p = B ** dk, dg = new Int32Array(src.length); for (let i = 0; i < src.length; i++) dg[i] = Math.floor((src[i] - off) / p) % B;
+          return cl.encryptAsync(dg, { onehot: [dl, dh] }); }
         const x = plainVal.get(v); if (!x) throw new Error('internal: missing value');
         if (v.op === 'plain') return x; if (v.op === 'input') return cl.encryptAsync(x);
         if (v.onehot) { if (v.op !== 'ohinput') stats.refreshed++; return cl.encryptAsync(x, { onehot: [v.extra.lo, v.extra.hi] }); }
