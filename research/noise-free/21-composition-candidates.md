@@ -27,3 +27,10 @@ Both fail for structural reasons.
 
 ## Lesson L9
 "Composition gives multiplication" holds only when one factor is a public map. For two secret encodings, composition and evaluation both act through one group law. The product of two hidden indices needs a self-bilinear map, whatever the representation (matrices, polynomials, isogenies or group elements). That is consistent with notes 16, 19 and 20.
+
+## Literature check (2026-12-14)
+- A web search for 2025–26 self-bilinear-map constructions found nothing newer than the iO-based line:
+  - Yamakawa–Yamada–Hanaoka–Kunihiro (CRYPTO 2014 / Algorithmica 2017): e(g^x, g^y) = g^(2^k·xy) on QR_N^+ with auxiliary information, from iO plus factoring;
+  - the one-way-encoding variants (ePrint 2015/747).
+- The known-order impossibility still holds: a self-bilinear map on a group of known order makes CDH easy.
+- Door 1 stays exactly where note 19 left it.
