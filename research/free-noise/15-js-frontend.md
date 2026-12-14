@@ -311,3 +311,16 @@ BGV ciphertexts carry a message factor (mod switches multiply it by q⁻¹ mod t
   - `lModSwitchKeep` scales by the dropped prime mod t before switching, so the switch divides that noise away.
   - The hoisted rotation's merged switch does the same.
   - `shift_onehot` scales its 0/1 plaintexts by the dropped prime. That costs no noise, because slot values are uniform in coefficient form either way.
+
+## Caveat: where client-aided tricks stop being FHE
+
+Masking pushed to its limit becomes trivial. With one row and a domain D of at most 16384 points:
+- The client uploads Enc of the joint one-hot of r over D, offline.
+- The server answers s = x − r with a single plaintext product: Enc([r = u]) ⊙ f(u + s) over all u. The client decrypts and sums.
+- Online, that is one operation and no noise, but the server evaluates f on all of D in the clear.
+
+For a stateless, public function the client could just compute f(x). Every per-request trick (masks, packing, offline rotations) shortens the path for a *request's parameters*. It does nothing for what FHE is actually for here:
+- **Server-side state:** encrypted records uploaded once, then queried, updated and aggregated by many later requests, with no client work per record.
+- **Computation heavier than the client wants to do.**
+
+So the honest benchmark is **logic over stored encrypted data**: premium over 16384 stored rows is ~44 ms (~2.7 µs per row, ~10³× native), and linear algebra is ~12× vectorized C. The masked and packed modes are latency tools for the request path, not progress on that number.
