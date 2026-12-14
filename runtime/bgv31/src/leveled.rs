@@ -358,6 +358,16 @@ impl LCtx {
         // weights apart, one reduction at the end (no Montgomery product per term)
         let sabs: u64 = ops.iter().map(|o| o.1.unsigned_abs()).fold(0u64, |a, b| a.saturating_add(b));
         if sabs < 1 << 30 {
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                // register-blocked: each 8-slot block sums every input in registers (signed weights, one accumulator)
+                let limbs: Vec<Vec<Vec<u32>>> = pmap(l, |j| { let m = self.ms[j]; let off = ((1u64 << 61) / m.q as u64 + 1) * m.q as u64;
+                    (0..np).map(|pi| { let (ys, cs): (Vec<&[u32]>, Vec<i64>) = ops.iter().filter(|o| o.1 != 0).filter_map(|o| o.0.parts.get(pi).map(|p| (&p[j][..], o.1))).unzip();
+                        let mut acc = vec![0u64; N]; unsafe { lin_small_avx2(&mut acc, &ys, &cs, off) } reduce_u64(&acc, m) }).collect() });
+                let mut parts: Vec<Vec<Vec<u32>>> = vec![vec![]; np];
+                for l1 in limbs { for (pi, v) in l1.into_iter().enumerate() { parts[pi].push(v) } }
+                return LCt { parts, fac };
+            }
             let anyneg = ops.iter().any(|o| o.1 < 0);
             let limbs: Vec<Vec<Vec<u32>>> = pmap(l, |j| { let m = self.ms[j]; let q = m.q;
                 (0..np).map(|pi| { let mut pos = vec![0u64; N]; let mut neg = if anyneg { vec![0u64; N] } else { vec![] };
@@ -695,6 +705,26 @@ unsafe fn mac2_avx2(o0: &mut [u64], o1: &mut [u64], d: &[u32], b: &[u32], a: &[u
 }
 
 /// acc += y * c exactly (c < 2^32; the caller keeps the sum below 2^64).
+/// acc[i] = off + sum_k c_k y_k[i] (signed small weights, |sum| < 2^61, off a multiple of q that keeps it positive):
+/// each block of 8 slots is summed over all inputs in registers, so only the inputs stream from memory.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lin_small_avx2(acc: &mut [u64], ys: &[&[u32]], cs: &[i64], off: u64) {
+    use std::arch::x86_64::*;
+    let n = acc.len(); let ov = _mm256_set1_epi64x(off as i64); let cv: Vec<__m256i> = cs.iter().map(|&c| _mm256_set1_epi64x(c)).collect();
+    let mut i = 0; const PF: usize = 256;
+    while i + 8 <= n {
+        let (mut a0, mut a1) = (ov, ov);
+        let pf = i & 15 == 0 && i + PF < n; // one prefetch per 64-byte line per input, PF slots ahead (many streams: the
+                                            // hardware prefetcher tracks only a few dozen)
+        for (y, c) in ys.iter().zip(&cv) { if pf { _mm_prefetch(y.as_ptr().add(i + PF) as *const i8, _MM_HINT_T0) }
+            let y8 = _mm256_loadu_si256(y.as_ptr().add(i) as *const __m256i);
+            a0 = _mm256_add_epi64(a0, _mm256_mul_epi32(_mm256_cvtepu32_epi64(_mm256_castsi256_si128(y8)), *c));
+            a1 = _mm256_add_epi64(a1, _mm256_mul_epi32(_mm256_cvtepu32_epi64(_mm256_extracti128_si256(y8, 1)), *c)); }
+        _mm256_storeu_si256(acc.as_mut_ptr().add(i) as *mut __m256i, a0); _mm256_storeu_si256(acc.as_mut_ptr().add(i + 4) as *mut __m256i, a1); i += 8;
+    }
+    while i < n { let mut v = off as i64; for (y, &c) in ys.iter().zip(cs) { v += y[i] as i64 * c } acc[i] = v as u64; i += 1 }
+}
 fn mac_small(acc: &mut [u64], y: &[u32], c: u64) {
     let n = y.len(); let mut i = 0;
     #[cfg(target_arch = "x86_64")]
@@ -1487,11 +1517,20 @@ mod lin_prof {
         let t = std::time::Instant::now(); for _ in 0..20 { std::hint::black_box(c.lin_comb_sw(&xr, &ks, 0, &xs[0], false)); } let a = t.elapsed().as_secs_f64() * 50.0;
         let ops: Vec<(&LCt, i64)> = xr.iter().zip(&ks).map(|(x, &k)| (*x, k)).collect();
         let t = std::time::Instant::now(); for _ in 0..20 { std::hint::black_box(c.lin_raw(&ops, 2, 1)); } let b = t.elapsed().as_secs_f64() * 50.0;
+        let mut c7 = LCtx::new(7); let x7: Vec<LCt> = (0..16).map(|f| c7.encrypt(&(0..N as i64).map(|i| (i + f) % 2).collect::<Vec<_>>())).collect();
+        let o7: Vec<(&LCt, i64)> = x7.iter().enumerate().map(|(f, x)| (x, (f as i64 % 5) - 2)).collect();
+        for _ in 0..3 { std::hint::black_box(c7.lin_raw(&o7, 7, 1)); }
+        let t = std::time::Instant::now(); for _ in 0..40 { std::hint::black_box(c7.lin_raw(&o7, 7, 1)); } let b7 = t.elapsed().as_secs_f64() * 25.0;
+        eprintln!("16-term L7 lin_raw {b7:.3} ms ({:.1} GB/s)", 16.0 * 14.0 * N as f64 * 4.0 / (b7 * 1e6));
         let mut acc = vec![0u64; N]; let t = std::time::Instant::now(); for _ in 0..20 { for x in &xs { mac_small(&mut acc, &x.parts[0][0], 3) } } let d = t.elapsed().as_secs_f64() * 50.0;
         let w: Vec<i32> = (0..64 * 64).map(|z| (((z / 64) * 7 + (z % 64) * 5) % 17) as i32 - 8).collect();
         let t = std::time::Instant::now(); for _ in 0..3 { std::hint::black_box(c.mat_small(&xr, &w, 64)); } let e = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
         eprintln!("mat_small 64x64 L2: {e:.2} ms ({:.3} ns per slot-mac)", e * 1e6 / (64.0 * 64.0 * 4.0 * N as f64));
         eprintln!("64-term L2: lin_comb_sw {a:.3} ms, lin_raw {b:.3} ms, bare 64 mac_small over one limb-part {d:.3} ms (x4 = {:.3})", d * 4.0);
+        let ys: Vec<&[u32]> = xs.iter().map(|x| &x.parts[0][0][..]).collect(); let off = ((1u64 << 61) / c.ms[0].q as u64 + 1) * c.ms[0].q as u64;
+        let t = std::time::Instant::now(); for _ in 0..20 { unsafe { lin_small_avx2(&mut acc, &ys, &ks, off) } std::hint::black_box(&acc); } let g = t.elapsed().as_secs_f64() * 50.0;
+        let t = std::time::Instant::now(); for _ in 0..20 { std::hint::black_box(reduce_u64(&acc, c.ms[0])); } let h = t.elapsed().as_secs_f64() * 50.0;
+        eprintln!("register-blocked 64 inputs over one limb-part {g:.3} ms (x4 = {:.3}; {:.1} GB/s), reduce one limb-part {h:.3} ms", g * 4.0, 64.0 * N as f64 * 4.0 / (g * 1e6));
     }
 }
 #[cfg(test)]

@@ -324,3 +324,11 @@ For a stateless, public function the client could just compute f(x). Every per-r
 - **Computation heavier than the client wants to do.**
 
 So the honest benchmark is **logic over stored encrypted data**: premium over 16384 stored rows is ~44 ms (~2.7 µs per row, ~10³× native), and linear algebra is ~12× vectorized C. The masked and packed modes are latency tools for the request path, not progress on that number.
+
+## Lin combs are at the machine's bandwidth for their pattern
+
+Single-threaded, the premium plan spends ~60–70% of server time in small-weight linear combinations over one-hot indicators. These are memory-bound by design: ~2.8 KB of ciphertext per row, against ~12 bytes natively.
+- **Kernel:** now register-blocked. Each 8-slot block sums every input in registers with signed weights (`mul_epi32`) and one accumulator, plus a software prefetch.
+- **Results:** 16 inputs at L7 went from 9.3 to ~11 GB/s; premium over 16384 rows from 87 to ~79 ms on one thread and 44 to ~40 ms on four.
+- **Ceiling:** the same kernel in C reaches ~13–16 GB/s from DRAM with 4–32 streams, and drops to 6.7 GB/s at 64 streams (the prefetchers lose track). A bare single-stream sum reaches ~34 GB/s, but the widen, multiply and accumulator traffic cost the rest. So ≤ 1.5× is left here.
+- **What remains is representation:** ciphertext expansion (2 log q / log t ≈ 31× at L7) times one-hot expansion (~15× for the premium inputs).
