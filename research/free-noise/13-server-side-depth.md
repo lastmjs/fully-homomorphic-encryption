@@ -103,3 +103,9 @@ Relin is now a general hybrid key switch. Galois keys switch s(X^g) to s.
 - **`sum_slots`** doubles over ⟨3⟩ × ⟨−1⟩, 13 + 1 key switches. The Galois group acts transitively on the slots, so the result doesn't depend on the slot order.
 
 Cost: 30 ms per ciphertext at L = 3 and 67 ms at L = 6, against about 1 µs for summing 16384 numbers natively. A total is still far from native (≈ 10⁴×). It is cheap only when amortized over a lot of work per ciphertext, or avoided by keeping data batched across ciphertexts, as the MLP example does.
+
+## Server-side logic: polynomials and lookup tables, 2026-12-14
+`poly` builds powers by a balanced product tree, then forms one scalar combination. Each power's message factor Fᵢ folds into its scalar cᵢ·F/Fᵢ, so mixed factors cost nothing. `lut` interpolates over Z_t.
+- **Example:** `a > b ? a − b : 3b` on 3-bit inputs, exact, 8 µs per element at L = 8, about 10⁴× native.
+- **The cost is the 13 relinearized products of the degree-14 table.** Paterson–Stockmeyer would need about 2√d ≈ 8 non-scalar products, roughly a 1.6× gain. Logic stays the far rung: door 2 territory.
+- **Bug found while building it:** negating by t − 1 is correct mod t but multiplies the noise by 2^16. Scalars must be centered.

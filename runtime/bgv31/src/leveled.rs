@@ -62,6 +62,8 @@ impl M {
 #[inline(always)] fn ad(a: u32, b: u32, q: u32) -> u32 { let s = a + b; if s >= q { s - q } else { s } }
 #[inline(always)] fn sb(a: u32, b: u32, q: u32) -> u32 { if a >= b { a - b } else { a + q - b } }
 fn inv(a: u64, m: u64) -> u64 { powmod(a % m, m - 2, m) }
+/// k mod t as a centered integer (|k| <= t/2): ciphertext scalars multiply the noise by this integer.
+fn ctr(k: u32) -> i64 { if k > T / 2 { k as i64 - T as i64 } else { k as i64 } }
 fn tinv(a: u64) -> u32 { powmod(a % T as u64, T as u64 - 2, T as u64) as u32 }
 
 impl LCtx {
@@ -160,7 +162,7 @@ impl LCtx {
         if hi.level() > lo.level() {
             let mut f = hi.fac; for j in lo.level()..hi.level() { f = mm(f, tinv(self.qs[j] as u64), T) } // factor after switching
             let k = mm(lo.fac, tinv(f as u64), T);
-            let mut h = self.mul_const(hi, k as i64); h.fac = mm(hi.fac, k, T); // encoded value fac m -> fac k m
+            let mut h = self.mul_const(hi, ctr(k)); h.fac = mm(hi.fac, k, T); // encoded value fac m -> fac k m
             while h.level() > lo.level() { h = self.mod_switch(&h) }
             debug_assert_eq!(h.fac, lo.fac);
             let l = LCt { parts: lo.parts.clone(), fac: lo.fac };
@@ -235,13 +237,51 @@ impl LCtx {
             acc });
         self.mod_switch(&LCt { parts, fac: f })
     }
+    /// Relinearized product + switch, bringing both operands to the lower level first.
+    pub fn mul_sw(&self, x: &LCt, y: &LCt, k: &Evk) -> LCt {
+        let lo = x.level().min(y.level()); assert!(lo >= 2, "levels exhausted");
+        let down = |v: &LCt| { let mut v = v.clone_ct(); while v.level() > lo { v = self.mod_switch(&v) } v };
+        let (a, b) = (down(x), down(y)); self.mod_switch(&self.mul(&a, &b, k))
+    }
+    /// sum_i c_i x^i over Z_t (coefficients mod t). Powers by a balanced product tree (depth ceil(log2 d)),
+    /// then one scalar combination and a switch: depth ceil(log2 d) + 1 levels. Each term's factor correction
+    /// folds into its scalar, so it costs nothing extra.
+    pub fn poly(&self, x: &LCt, coeffs: &[i64], k: &Evk) -> LCt {
+        let d = coeffs.iter().rposition(|&c| c.rem_euclid(T as i64) != 0).unwrap_or(0);
+        let mut pw: Vec<Option<LCt>> = (0..=d).map(|_| None).collect(); if d >= 1 { pw[1] = Some(x.clone_ct()) }
+        for i in 2..=d { let (a, b) = (i / 2, i - i / 2); let r = self.mul_sw(pw[a].as_ref().unwrap(), pw[b].as_ref().unwrap(), k); pw[i] = Some(r) }
+        let used: Vec<usize> = (1..=d).filter(|&i| coeffs[i].rem_euclid(T as i64) != 0).collect();
+        let lo = used.iter().map(|&i| pw[i].as_ref().unwrap().level()).min().unwrap_or(x.level());
+        let fac = 1u32; // target factor of the result
+        let mut acc: Option<LCt> = None;
+        for &i in &used { let mut v = pw[i].as_ref().unwrap().clone_ct(); while v.level() > lo { v = self.mod_switch(&v) }
+            let kk = mm(mm(coeffs[i].rem_euclid(T as i64) as u32, fac, T), tinv(v.fac as u64), T); let kk = if kk > T / 2 { kk as i64 - T as i64 } else { kk as i64 };
+            let mut t = self.mul_const(&v, kk); t.fac = fac; acc = Some(match acc { None => t, Some(a) => self.add(&a, &t) }); }
+        let mut r = match acc { Some(a) => a, None => { let mut z = x.clone_ct(); while z.level() > lo { z = self.mod_switch(&z) } let mut z = self.mul_const(&z, 0); z.fac = fac; z } };
+        if !used.is_empty() && r.level() >= 2 { r = self.mod_switch(&r) } // the scalars grew the noise by up to log2(t / 2 * d) bits
+        self.add_plain(&r, &vec![coeffs[0]; N])
+    }
+    /// Coefficients (mod t, centered) of the polynomial of degree < len(values) with f(lo + i) = values[i].
+    pub fn interpolate(lo: i64, values: &[i64]) -> Vec<i64> {
+        let n = values.len(); let t = T as i64; let md = |v: i64| v.rem_euclid(t);
+        let mut out = vec![0i64; n];
+        for (i, &yi) in values.iter().enumerate() {
+            let xi = lo + i as i64; let mut basis = vec![1i64]; let mut den = 1i64; // prod_{j != i} (X - xj) / (xi - xj)
+            for j in 0..n { if j == i { continue } let xj = lo + j as i64; let mut nb = vec![0i64; basis.len() + 1];
+                for (k, &b) in basis.iter().enumerate() { nb[k + 1] = md(nb[k + 1] + b); nb[k] = md(nb[k] - b * md(xj) % t); } basis = nb; den = md(den * md(xi - xj)); }
+            let sc = md(md(yi) * tinv(den as u64) as i64); for k in 0..n { out[k] = md(out[k] + basis[k] * sc % t) } }
+        out.into_iter().map(|v| if v > t / 2 { v - t } else { v }).collect()
+    }
+    /// Lookup table: f(x) for x in [lo, lo + len(values)), via interpolation (depth ceil(log2(len - 1)) + 1).
+    /// Outside that domain the result is unspecified (the interpolant's value).
+    pub fn lut(&self, x: &LCt, lo: i64, values: &[i64], k: &Evk) -> LCt { self.poly(x, &Self::interpolate(lo, values), k) }
     /// x brought to `lvl` with message factor `fac`: scaled before being switched down (no extra noise);
     /// None if it is already at `lvl` with another factor (scaling there would multiply its noise).
     fn to_level_fac(&self, x: &LCt, lvl: usize, fac: u32) -> Option<LCt> {
         if x.level() < lvl { return None }
         if x.level() == lvl { return if x.fac == fac { Some(x.clone_ct()) } else { None } }
         let mut f = x.fac; for j in lvl..x.level() { f = mm(f, tinv(self.qs[j] as u64), T) }
-        let k = mm(fac, tinv(f as u64), T); let mut h = self.mul_const(x, k as i64); h.fac = mm(x.fac, k, T);
+        let k = mm(fac, tinv(f as u64), T); let mut h = self.mul_const(x, ctr(k)); h.fac = mm(x.fac, k, T);
         while h.level() > lvl { h = self.mod_switch(&h) } Some(h)
     }
     /// sum_i x_i y_i with ONE relinearization and one mod switch (lazy relin): the 3-part tensor products
@@ -556,6 +596,26 @@ mod tests {
         let ev = k.evk(); let y = srv.mod_switch(&srv.mul(&x, &x, &ev)); let s2 = srv.sum_slots(&y, &gk);
         assert_eq!(k.decrypt(&s2), vec![c(m.iter().map(|&v| v as i128 * v as i128).sum()); N]);
     }
+    #[test] fn polynomials_and_luts() {
+        if T > 1 << 20 { return }
+        let mut k = LCtx::new(7); let ev = k.evk(); let srv = LCtx::public(7);
+        let m: Vec<i64> = (0..N as i64).map(|i| i % 15 - 7).collect(); let x = k.encrypt(&m);
+        // polynomial with large coefficients
+        let cs = [5i64, -3, 1000, 0, -32000, 7, 1];
+        let want: Vec<i64> = m.iter().map(|&v| c(cs.iter().enumerate().map(|(i, &ci)| ci as i128 * (v as i128).pow(i as u32)).sum())).collect();
+        assert_eq!(k.decrypt(&srv.poly(&x, &cs, &ev)), want);
+        // comparison LUT: sign(x) on [-7, 7] (degree 14: depth 4 + 1)
+        let sign: Vec<i64> = (-7..=7).map(|v: i64| v.signum()).collect(); let sg = srv.lut(&x, -7, &sign, &ev);
+        assert_eq!(k.decrypt(&sg), m.iter().map(|&v| v.signum()).collect::<Vec<_>>()); assert!(sg.level() >= 1);
+        // ReLU, then a branch-free select: relu(x) if x > 0 else 100 - x
+        let relu = srv.lut(&x, -7, &(-7..=7).map(|v: i64| v.max(0)).collect::<Vec<_>>(), &ev);
+        let pos = srv.lut(&x, -7, &(-7..=7).map(|v: i64| (v > 0) as i64).collect::<Vec<_>>(), &ev); // selector bit
+        let alt = srv.add_plain(&srv.mul_const(&x, -1), &vec![100; N]); // 100 - x (fac 1)
+        // sel = pos * relu + (1 - pos) * alt = pos * (relu - alt) + alt
+        let (r2, a2) = srv.align(&relu, &alt); let diff = srv.add(&r2, &srv.mul_const(&a2, -1));
+        let sel = srv.mul_sw(&pos, &diff, &ev); let (s2, a3) = srv.align(&sel, &alt); let out = srv.add(&s2, &a3);
+        assert_eq!(k.decrypt(&out), m.iter().map(|&v| if v > 0 { v } else { 100 - v }).collect::<Vec<_>>());
+    }
     #[test] fn relin_and_mod_switch_exact() {
         if T > 1 << 20 { return } // needs a small t (see module docs)
         let mut k = LCtx::new(4); let ev = k.evk();
@@ -740,5 +800,21 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
 #[no_mangle] pub unsafe extern "C" fn lbgv_sum_slots(c: *const LCtx, x: *const LCt, g: *const GKeys) -> *mut LCt {
     if c.is_null() || x.is_null() || g.is_null() || (*x).parts.len() != 2 || (*g).keys.iter().any(|k| k.1.b.len() != (*c).levels()) { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).sum_slots(&*x, &*g)))) }
+/// sum_i c_i x^i (coefficients mod t); null if the depth does not fit the remaining levels.
+#[no_mangle] pub unsafe extern "C" fn lbgv_poly(c: *const LCtx, x: *const LCt, cs: *const i32, n: usize, e: *const Evk) -> *mut LCt {
+    if c.is_null() || x.is_null() || e.is_null() || n == 0 || n > 1025 || (*x).parts.len() != 2 || (*e).b.len() != (*c).levels() { return std::ptr::null_mut() }
+    let cs: Vec<i64> = lsl(cs, n).iter().map(|&v| v as i64).collect(); let d = cs.iter().rposition(|&v| v.rem_euclid(T as i64) != 0).unwrap_or(0);
+    let need = if d <= 1 { if d == 1 { 2 } else { 1 } } else { (usize::BITS - (d - 1).leading_zeros()) as usize + 2 }; // product tree + combination switch + 1 to decrypt
+    if (*x).level() < need { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).poly(&*x, &cs, &*e)))) }
+/// f(x) for x in [lo, lo + n) from a table of n values (interpolated over Z_t).
+#[no_mangle] pub unsafe extern "C" fn lbgv_lut(c: *const LCtx, x: *const LCt, lo: i64, vals: *const i32, n: usize, e: *const Evk) -> *mut LCt {
+    if n == 0 || n > 1025 { return std::ptr::null_mut() } let v: Vec<i64> = lsl(vals, n).iter().map(|&v| v as i64).collect();
+    let cs: Vec<i32> = LCtx::interpolate(lo, &v).into_iter().map(|v| v as i32).collect(); lbgv_poly(c, x, cs.as_ptr(), cs.len(), e) }
+#[no_mangle] pub unsafe extern "C" fn lbgv_mul_scalar(c: *const LCtx, x: *const LCt, k: i64) -> *mut LCt {
+    if c.is_null() || x.is_null() { return std::ptr::null_mut() } lguard(std::ptr::null_mut(), || { let k = k.rem_euclid(T as i64); let k = if k > T as i64 / 2 { k - T as i64 } else { k }; Box::into_raw(Box::new((*c).mul_const(&*x, k))) }) } // centered: noise grows by |k| <= t/2
+#[no_mangle] pub unsafe extern "C" fn lbgv_sub(c: *const LCtx, x: *const LCt, y: *const LCt) -> *mut LCt {
+    if c.is_null() || x.is_null() || y.is_null() { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || { let c = &*c; let (a, b) = c.align(&*x, &*y); Box::into_raw(Box::new(c.add(&a, &c.mul_const(&b, -1)))) }) } // -1, not t - 1: the noise is multiplied by the integer
 #[no_mangle] pub unsafe extern "C" fn lbgv_serialize(x: *const LCt, len: *mut usize) -> *mut u8 { if x.is_null() || len.is_null() { return std::ptr::null_mut() } out_bytes((*x).to_bytes(), len) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_deserialize(c: *const LCtx, p: *const u8, n: usize) -> *mut LCt { if c.is_null() { return std::ptr::null_mut() } let b = lsl(p, n); lguard(std::ptr::null_mut(), || LCt::from_bytes(b, &*c).map_or(std::ptr::null_mut(), |x| Box::into_raw(Box::new(x)))) }
