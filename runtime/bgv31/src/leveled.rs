@@ -184,6 +184,48 @@ impl LCtx {
             parts[2].push((0..N).map(|i| m.mul(a1[i], b1[i])).collect()); let _ = q; }
         LCt { parts, fac: mm(x.fac, y.fac, T) }
     }
+    /// x brought to `lvl` with message factor `fac`: scaled before being switched down (no extra noise);
+    /// None if it is already at `lvl` with another factor (scaling there would multiply its noise).
+    fn to_level_fac(&self, x: &LCt, lvl: usize, fac: u32) -> Option<LCt> {
+        if x.level() < lvl { return None }
+        if x.level() == lvl { return if x.fac == fac { Some(x.clone_ct()) } else { None } }
+        let mut f = x.fac; for j in lvl..x.level() { f = mm(f, tinv(self.qs[j] as u64), T) }
+        let k = mm(fac, tinv(f as u64), T); let mut h = self.mul_const(x, k as i64); h.fac = mm(x.fac, k, T);
+        while h.level() > lvl { h = self.mod_switch(&h) } Some(h)
+    }
+    /// sum_i x_i y_i with ONE relinearization and one mod switch (lazy relin): the 3-part tensor products
+    /// are summed first. Operands are brought to the lowest level among them; equal-level operands with a
+    /// different factor are aligned with the short-pair method.
+    pub fn dot(&self, xs: &[&LCt], ys: &[&LCt], k: &Evk) -> LCt {
+        assert!(!xs.is_empty() && xs.len() == ys.len());
+        let lo = xs.iter().chain(ys).map(|c| c.level()).min().unwrap(); assert!(lo >= 2, "levels exhausted");
+        // target factors: those of the first operands once switched down to `lo`
+        let tf = |c: &LCt| { let mut f = c.fac; for j in lo..c.level() { f = mm(f, tinv(self.qs[j] as u64), T) } f };
+        let (fx, fy) = (tf(xs[0]), tf(ys[0]));
+        // fast path: every operand reaches (lo, fx) / (lo, fy) -> fused u64 accumulation, one reduction
+        let cx: Vec<Option<LCt>> = xs.iter().map(|x| if x.level() == lo && x.fac == fx { None } else { self.to_level_fac(x, lo, fx) }).collect();
+        let cy: Vec<Option<LCt>> = ys.iter().map(|y| if y.level() == lo && y.fac == fy { None } else { self.to_level_fac(y, lo, fy) }).collect();
+        let ok = |v: &[&LCt], c: &[Option<LCt>], f: u32| v.iter().zip(c).all(|(a, b)| b.is_some() || (a.level() == lo && a.fac == f && a.parts.len() == 2));
+        if ok(xs, &cx, fx) && ok(ys, &cy, fy) && xs.len() < 1 << 30 {
+            let parts: Vec<Vec<Vec<u32>>> = { let mut p = vec![vec![], vec![], vec![]];
+                for j in 0..lo { let m = self.ms[j]; let (mut o0, mut o1, mut o2) = (vec![0u64; N], vec![0u64; N], vec![0u64; N]);
+                    for i in 0..xs.len() { let a = cx[i].as_ref().unwrap_or(xs[i]); let b = cy[i].as_ref().unwrap_or(ys[i]);
+                        let (a0, a1, b0, b1) = (&a.parts[0][j], &a.parts[1][j], &b.parts[0][j], &b.parts[1][j]);
+                        mac2(&mut o0, &mut o1, a0, b0, b1, m); mac2(&mut o2, &mut o1, a1, b1, b0, m); }
+                    let r3 = (m.r2 as u128 * ((1u128 << 32) % m.q as u128) % m.q as u128) as u64; // R^3 mod q
+                    p[0].push(reduce_u64_c(&o0, m, r3)); p[1].push(reduce_u64_c(&o1, m, r3)); p[2].push(reduce_u64_c(&o2, m, r3)); }
+                p };
+            return self.mod_switch(&self.relin(&LCt { parts, fac: mm(fx, fy, T) }, k));
+        }
+        let mut acc: Option<LCt> = None;
+        for (x, y) in xs.iter().zip(ys) {
+            let pr = match (self.to_level_fac(x, lo, fx), self.to_level_fac(y, lo, fy)) {
+                (Some(a), Some(b)) => self.mul_raw(&a, &b),
+                _ => { let a = self.to_level_fac(x, lo, tf(x)).unwrap(); let b = self.to_level_fac(y, lo, tf(y)).unwrap(); self.mul_raw(&a, &b) } };
+            acc = Some(match acc { None => pr, Some(a) => { let (a, b) = if a.fac == pr.fac { (a, pr) } else { self.align(&a, &pr) }; self.add(&a, &b) } });
+        }
+        self.mod_switch(&self.relin(&acc.unwrap(), k))
+    }
     /// delta = t * [t^-1 x]_d (centered), for x in [0, d) coefficients: delta = x mod d, delta = 0 mod t.
     /// Returns r with delta = t * r, |r| <= d / 2.
     /// x_raw = N * x (unnormalized inverse NTT output); N^-1 is folded into the constant.
@@ -275,17 +317,19 @@ unsafe fn mac2_avx2(o0: &mut [u64], o1: &mut [u64], d: &[u32], b: &[u32], a: &[u
     i
 }
 /// out = acc mod q for acc < q 2^32 (two Montgomery steps: mont(mont(z) R^2) = z).
-fn reduce_u64(acc: &[u64], m: M) -> Vec<u32> {
+fn reduce_u64(acc: &[u64], m: M) -> Vec<u32> { reduce_u64_c(acc, m, m.r2) }
+/// out = acc R^-2 c mod q (c = R^2: plain reduction; c = R^3: also undo one Montgomery factor).
+fn reduce_u64_c(acc: &[u64], m: M, c: u64) -> Vec<u32> {
     let n = acc.len(); let mut o: Vec<u32> = Vec::with_capacity(n); let p = o.as_mut_ptr(); let mut i = 0;
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") { i = unsafe { reduce_u64_avx2(acc, m, p) } }
-    unsafe { while i < n { p.add(i).write(m.reduce(acc[i])); i += 1 } o.set_len(n) } o
+    if std::is_x86_feature_detected!("avx2") { i = unsafe { reduce_u64_avx2(acc, m, c, p) } }
+    unsafe { while i < n { p.add(i).write(m.red(m.mont(m.red(m.mont(acc[i])) * c)) as u32); i += 1 } o.set_len(n) } o
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn reduce_u64_avx2(acc: &[u64], m: M, out: *mut u32) -> usize {
+unsafe fn reduce_u64_avx2(acc: &[u64], m: M, c: u64, out: *mut u32) -> usize {
     use std::arch::x86_64::*;
-    let (qv, qnv, r2v) = (_mm256_set1_epi64x(m.q as i64), _mm256_set1_epi64x(m.qn as i64), _mm256_set1_epi64x(m.r2 as i64));
+    let (qv, qnv, r2v) = (_mm256_set1_epi64x(m.q as i64), _mm256_set1_epi64x(m.qn as i64), _mm256_set1_epi64x(c as i64));
     macro_rules! red { ($s:expr) => {{ let s = $s; _mm256_sub_epi64(s, _mm256_andnot_si256(_mm256_cmpgt_epi64(qv, s), qv)) }} }
     // mont of a full 64-bit x: k = lo32(x) * qn; (x + k q) >> 32 (x < q 2^32 so no overflow: x + kq < 2^64)
     macro_rules! mont64 { ($x:expr) => {{ let x = $x; let k = _mm256_mul_epu32(x, qnv); _mm256_srli_epi64(_mm256_add_epi64(x, _mm256_mul_epu32(k, qv)), 32) }} }
@@ -372,6 +416,24 @@ mod tests {
         let (a, b) = k.align(&y2, &z); assert_eq!(a.fac, b.fac);
         assert_eq!(k.decrypt(&k.add(&a, &b)), m.iter().map(|&v| c(v as i128 * v as i128 + v as i128)).collect::<Vec<_>>());
     }
+    #[test] fn lazy_relin_dot() {
+        if T > 1 << 20 { return }
+        let mut k = LCtx::new(5); let ev = k.evk(); let n = 8;
+        let ms: Vec<Vec<i64>> = (0..2 * n).map(|r| (0..N as i64).map(|i| (i * (r as i64 + 3)) % 11 - 5).collect()).collect();
+        let cs: Vec<LCt> = ms.iter().map(|m| k.encrypt(m)).collect();
+        let mut cs2: Vec<LCt> = cs.iter().map(|c| c.clone_ct()).collect(); cs2[3] = k.mod_switch(&cs2[3]); // a lower-level operand
+        let xs: Vec<&LCt> = cs2[..n].iter().collect(); let ys: Vec<&LCt> = cs2[n..].iter().collect();
+        let d = k.dot(&xs, &ys, &ev); assert_eq!((d.parts.len(), d.level()), (2, 3));
+        let want: Vec<i64> = (0..N).map(|i| c((0..n).map(|r| ms[r][i] as i128 * ms[n + r][i] as i128).sum())).collect();
+        assert_eq!(k.decrypt(&d), want);
+        // deeper: dot of dots
+        let d2 = k.dot(&[&d, &d], &[&d, &cs[0]], &ev); let w0: Vec<i64> = (0..N).map(|i| c(2 * want[i] as i128 * want[i] as i128 - want[i] as i128 * want[i] as i128 + want[i] as i128 * ms[0][i] as i128)).collect();
+        assert_eq!(k.decrypt(&d2), w0);
+        // fallback path: same level, different factors (same messages, relabelled)
+        let mut z = k.mul_const(&cs[1], 12345); z.fac = 12345;
+        let d3 = k.dot(&[&cs[0], &z], &[&cs[2], &cs[3]], &ev);
+        assert_eq!(k.decrypt(&d3), (0..N).map(|i| c(ms[0][i] as i128 * ms[2][i] as i128 + ms[1][i] as i128 * ms[3][i] as i128)).collect::<Vec<_>>());
+    }
     #[test] fn relin_and_mod_switch_exact() {
         if T > 1 << 20 { return } // needs a small t (see module docs)
         let mut k = LCtx::new(4); let ev = k.evk();
@@ -413,6 +475,9 @@ mod tests {
             let z = z.unwrap(); let t0 = std::time::Instant::now(); for _ in 0..reps { std::hint::black_box(k.mod_switch(&z)); } let ts = t0.elapsed().as_secs_f64() / reps as f64;
             let ns = |s: f64| s / N as f64 * 1e9;
             println!("L={levels}: tensor {:.1} ns/slot, relin {:.1} ns/slot, mod_switch {:.1} ns/slot", ns(tm), ns(tr), ns(ts));
+            if levels >= 3 { let xs: Vec<&LCt> = (0..16).map(|_| &x).collect(); let t0 = std::time::Instant::now(); std::hint::black_box(k.dot(&xs, &xs, &ev)); let a = t0.elapsed().as_secs_f64();
+              let t0 = std::time::Instant::now(); let mut s = k.mod_switch(&k.mul(&x, &x, &ev)); for _ in 1..16 { s = k.add(&s, &k.mod_switch(&k.mul(&x, &x, &ev))) } std::hint::black_box(&s); let b = t0.elapsed().as_secs_f64();
+              println!("      16-term dot at L={levels}: lazy relin {:.0} ns/slot, relin per product {:.0} ns/slot", ns(a), ns(b)); }
             // relin-free alternative: x^8 by 3 squarings with mod switches vs with relinearization
             if levels >= 4 { let t0 = std::time::Instant::now(); let x2 = k.mod_switch(&k.mul_any(&x, &x)); let x4 = k.mod_switch(&k.mul_any(&x2, &x2)); let x8 = k.mod_switch(&k.mul_any(&x4, &x4)); std::hint::black_box(&x8); let a = t0.elapsed().as_secs_f64();
               let t0 = std::time::Instant::now(); let y2 = k.mod_switch(&k.mul(&x, &x, &ev)); let y4 = k.mod_switch(&k.mul(&y2, &y2, &ev)); let y8 = k.mod_switch(&k.mul(&y4, &y4, &ev)); std::hint::black_box(&y8); let b = t0.elapsed().as_secs_f64();
@@ -506,5 +571,12 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
 #[no_mangle] pub unsafe extern "C" fn lbgv_add(c: *const LCtx, x: *const LCt, y: *const LCt) -> *mut LCt {
     if c.is_null() || x.is_null() || y.is_null() { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || { let (x, y) = (*c).align(&*x, &*y); Box::into_raw(Box::new((*c).add(&x, &y))) }) }
+/// sum_i x_i y_i with one relinearization (lazy relin) and one mod switch. xs, ys: arrays of n pointers.
+#[no_mangle] pub unsafe extern "C" fn lbgv_dot(c: *const LCtx, xs: *const *const LCt, ys: *const *const LCt, n: usize, e: *const Evk) -> *mut LCt {
+    if c.is_null() || xs.is_null() || ys.is_null() || e.is_null() || n == 0 || n > 1 << 20 { return std::ptr::null_mut() }
+    let (xs, ys) = (lsl(xs, n), lsl(ys, n)); if xs.iter().chain(ys).any(|p| p.is_null()) { return std::ptr::null_mut() }
+    let xs: Vec<&LCt> = xs.iter().map(|&p| &*p).collect(); let ys: Vec<&LCt> = ys.iter().map(|&p| &*p).collect(); let c = &*c;
+    if (*e).b.len() != c.levels() || xs.iter().chain(&ys).any(|v| v.parts.len() != 2 || v.level() < 2) { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || Box::into_raw(Box::new(c.dot(&xs, &ys, &*e)))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_serialize(x: *const LCt, len: *mut usize) -> *mut u8 { if x.is_null() || len.is_null() { return std::ptr::null_mut() } out_bytes((*x).to_bytes(), len) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_deserialize(c: *const LCtx, p: *const u8, n: usize) -> *mut LCt { if c.is_null() { return std::ptr::null_mut() } let b = lsl(p, n); lguard(std::ptr::null_mut(), || LCt::from_bytes(b, &*c).map_or(std::ptr::null_mut(), |x| Box::into_raw(Box::new(x)))) }

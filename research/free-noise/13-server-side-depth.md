@@ -85,3 +85,14 @@ x^8 by three switched squarings from L = 6 takes 763 ns per slot with relineariz
 
   So a client refresh is *cheaper in compute* than server-side key switching. Leveled mode doesn't buy speed. It buys **autonomy**: the server can go deep with the client offline, which is the deployed-Node-app case.
 - **What the planner should do:** stay in the non-leveled mode, at about 3.6 ns/slot per product, while the noise budget allows; use client refresh when the client is online; use leveled segments only for depth that must run unattended.
+
+## Lazy relinearization (`dot`), 2026-12-14
+Σ xᵢ yᵢ accumulates the 3-part tensor products in u64 Montgomery accumulators (the AVX2 `mac2` kernel; the final reduction uses R³ to undo the Montgomery factor), followed by one relin and one switch. 16-term dot, per slot:
+
+| L | lazy | relin per product | speed-up |
+|---|---|---|---|
+| 3 | 213 ns | 2382 ns | 11× |
+| 6 | 470 ns | 5532 ns | 12× |
+| 10 | 906 ns | 12499 ns | 14× |
+
+At L = 3 that is about 13 ns per encrypted product, inside a dot. Linear algebra (matrix × vector, which is most of ML inference) gets server-side depth at roughly a few tens of times native, not hundreds.

@@ -194,6 +194,7 @@ const y = n.lAdd(srv, n.lMul(srv, x, x, evk), x);  // x^2 + x on the server
 n.lDecrypt(cli, n.lDeserialize(cli, n.lSerialize(y)), 3); // [2, 6, 12]
 ```
 - `lMul` relinearizes and switches down one level. The higher operand is switched down to match first.
+- `lDot(srv, xs, ys, evk)` computes Σ xᵢ·yᵢ with **one** relinearization (lazy relin). The tensor products accumulate in fused AVX2 u64 accumulators. A 16-term dot costs 213 ns/slot at L = 3 (about 13 ns per encrypted product) versus 2.4 µs with a relin per product. Use it for every inner product and matrix row.
 - `lAdd` aligns levels and message factors. The higher operand is scaled before it is switched down; at equal levels both are scaled by a short lattice pair of about √t, so the noise stays small.
 - Each product costs one 31-bit limb. When `lInfo(x).level` reaches 1, no more products are possible.
 - 16384 slots per ciphertext. Plaintext modulus 65537 (default build only; `tbig` builds can't go leveled).

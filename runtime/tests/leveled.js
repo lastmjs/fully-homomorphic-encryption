@@ -17,6 +17,15 @@ let p = x; for (let k = 0; k < 4; k++) p = n.lMul(srv, p, p, evk); check('x^16',
 // x^16 * x (x is switched down automatically) + x^2 (different level and message factor)
 const x2 = n.lMul(srv, x, x, evk);
 check('x^17 + x^2', n.lAdd(srv, n.lMul(srv, p, x, evk), x2), v => v ** 17n + v * v);
+function refuse_(name, f) { try { f(); console.log(`FAIL ${name} accepted`); } catch { console.log(`ok ${name} refused`); } }
+// lazy relinearization: 8-term dot with one relin
+{ const ms = Array.from({length: 16}, (_, r) => Int32Array.from({length: S}, (_, i) => ((i * (r + 2)) % 9) - 4));
+  const cs = ms.map(v => up(n.lEncrypt(cli, v))); const d = n.lDot(srv, cs.slice(0, 8), cs.slice(8), evk);
+  const out = n.lDecrypt(cli, d, S); let bad = 0; for (let i = 0; i < S; i++) { let w = 0; for (let r = 0; r < 8; r++) w += ms[r][i] * ms[8 + r][i]; if (out[i] !== w) bad++; }
+  console.log(bad ? `FAIL lDot ${bad}` : 'ok lDot', n.lInfo(d));
+  const t0 = process.hrtime.bigint(); for (let k = 0; k < 5; k++) n.lDot(srv, cs.slice(0, 8), cs.slice(8), evk);
+  console.log(`lDot 8 terms at L=${L}: ${(Number(process.hrtime.bigint() - t0) / 5 / S).toFixed(0)} ns/slot`);
+  refuse_('lDot length mismatch', () => n.lDot(srv, cs.slice(0, 2), cs.slice(0, 3), evk)); }
 // key export round trip
 const k2 = n.lContext(n.lExportKey(cli)); const o = n.lDecrypt(k2, x2, 3); console.log(o[0] === m[0] * m[0] ? 'ok key export' : 'FAIL key export');
 const refuse = (name, f) => { try { f(); console.log(`FAIL ${name} accepted`); } catch { console.log(`ok ${name} refused`); } };

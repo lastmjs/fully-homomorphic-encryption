@@ -9,6 +9,7 @@
 #include <node_api.h>
 #include <cstdint>
 #include <cstddef>
+#include <vector>
 extern "C" {
 struct Ctx; struct EVec;
 Ctx* bgv_new(); uint32_t bgv_param_t(); uint32_t bgv_param_ell(); Ctx* bgv_new_from_key(const uint8_t*, size_t); uint8_t* bgv_export_key(const Ctx*, size_t*); void bgv_free_ctx(Ctx*); EVec* bgv_encrypt(Ctx*, const int32_t*, size_t); void bgv_free(EVec*); size_t bgv_len(const EVec*); size_t bgv_bytes(const EVec*); size_t bgv_nblocks(const EVec*);
@@ -28,7 +29,7 @@ LCtx* lbgv_new(uint32_t); LCtx* lbgv_new_public(uint32_t); LCtx* lbgv_new_from_k
 uint8_t* lbgv_export_key(const LCtx*, size_t*); uint8_t* lbgv_evk(LCtx*, size_t*); Evk* lbgv_load_evk(const LCtx*, const uint8_t*, size_t); void lbgv_free_evk(Evk*);
 LCt* lbgv_encrypt(LCtx*, const int32_t*, size_t); bool lbgv_decrypt(const LCtx*, const LCt*, int32_t*, size_t); void lbgv_free(LCt*);
 uint32_t lbgv_level(const LCt*); uint32_t lbgv_parts(const LCt*);
-LCt* lbgv_mul(const LCtx*, const LCt*, const LCt*, const Evk*); LCt* lbgv_add(const LCtx*, const LCt*, const LCt*);
+LCt* lbgv_mul(const LCtx*, const LCt*, const LCt*, const Evk*); LCt* lbgv_dot(const LCtx*, const LCt* const*, const LCt* const*, size_t, const Evk*); LCt* lbgv_add(const LCtx*, const LCt*, const LCt*);
 uint8_t* lbgv_serialize(const LCt*, size_t*); LCt* lbgv_deserialize(const LCtx*, const uint8_t*, size_t);
 }
 // One context (key + RNG) per JS thread: worker_threads each get their own, so no RNG state is shared
@@ -208,6 +209,15 @@ static napi_value LDecrypt(napi_env env, napi_callback_info info) {
 static napi_value LMul(napi_env env, napi_callback_info info) {
     napi_value a[4]; if (args(env, info, a, 4) < 4) return err(env, "lMul(ctx, x, y, evk)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]); Evk* e = argT<Evk>(env, a[3], &EVK_TAG);
     if (!c || !x || !y || !e) return err(env, "lMul(ctx, x, y, evk)"); return wrapLCt(env, lbgv_mul(c, x, y, e)); }
+// lDot(ctx, [x...], [y...], evk): sum x_i y_i with a single relinearization
+static napi_value LDot(napi_env env, napi_callback_info info) {
+    napi_value a[4]; if (args(env, info, a, 4) < 4) return err(env, "lDot(ctx, xs, ys, evk)"); LCtx* c = lctx(env, a[0]); Evk* e = argT<Evk>(env, a[3], &EVK_TAG);
+    bool ax = false, ay = false; napi_is_array(env, a[1], &ax); napi_is_array(env, a[2], &ay); uint32_t nx = 0, ny = 0;
+    if (!c || !e || !ax || !ay || napi_get_array_length(env, a[1], &nx) != napi_ok || napi_get_array_length(env, a[2], &ny) != napi_ok || nx != ny || nx == 0 || nx > (1u << 20)) return err(env, "lDot(ctx, xs, ys, evk): equal-length non-empty arrays");
+    std::vector<const LCt*> px(nx), py(nx);
+    for (uint32_t i = 0; i < nx; i++) { napi_value v; napi_get_element(env, a[1], i, &v); px[i] = lct(env, v); napi_get_element(env, a[2], i, &v); py[i] = lct(env, v);
+        if (!px[i] || !py[i]) return err(env, "lDot: every element must be a leveled ciphertext"); }
+    return wrapLCt(env, lbgv_dot(c, px.data(), py.data(), nx, e)); }
 static napi_value LAdd(napi_env env, napi_callback_info info) {
     napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "lAdd(ctx, x, y)"); LCtx* c = lctx(env, a[0]); LCt *x = lct(env, a[1]), *y = lct(env, a[2]);
     if (!c || !x || !y) return err(env, "lAdd(ctx, x, y)"); return wrapLCt(env, lbgv_add(c, x, y)); }
@@ -232,7 +242,7 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0},
         {"lContext", 0, LContext, 0, 0, 0, napi_default, 0}, {"lExportKey", 0, LExportKey, 0, 0, 0, napi_default, 0}, {"lEvk", 0, LEvk, 0, 0, 0, napi_default, 0},
         {"lLoadEvk", 0, LLoadEvk, 0, 0, 0, napi_default, 0}, {"lEncrypt", 0, LEncrypt, 0, 0, 0, napi_default, 0}, {"lDecrypt", 0, LDecrypt, 0, 0, 0, napi_default, 0},
-        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
+        {"lMul", 0, LMul, 0, 0, 0, napi_default, 0}, {"lDot", 0, LDot, 0, 0, 0, napi_default, 0}, {"lAdd", 0, LAdd, 0, 0, 0, napi_default, 0}, {"lInfo", 0, LInfo, 0, 0, 0, napi_default, 0},
         {"lSerialize", 0, LSerialize, 0, 0, 0, napi_default, 0}, {"lDeserialize", 0, LDeserialize, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;
 }
