@@ -6,7 +6,7 @@
 | Sums and dot products with plaintext weights | 5–8× | **done** | — |
 | Encrypted · encrypted dot products (lazy relin, tuned) | 2× streaming, 5–12× total | **done / close** | — |
 | Elementwise encrypted × encrypted (relin) | ≈ 42× (tuned) | ≈ 4× | engineering + compiler (lazy relin) |
-| Deep multiplicative chains | + refresh ≈ 10³–10⁴ | 10²–10³ | **2** (cheap refresh) or **1** (noise-free ×) |
+| Polynomial / multiplicative chains (PS-tree, compiler) | CPU boot ≈ 10⁴–10⁵; GPU boot (0.3 µs/slot, published) ≈ 10–50× | CPU 10³; **GPU ≈ 1–5×** | **2** on CPU; GPU path is engineering |
 | Data-dependent branches and comparisons | ≈ 10⁴–10⁶ | 10³–10⁵ | **2** (cheap selector conversion / LUT) |
 | Random memory access (heap) | ≈ 10⁵ at 2^20 | 10⁴ | **3** (sublinear oblivious access) |
 
@@ -15,4 +15,5 @@
 2. **Door 2 research:** a refresh or selector conversion ≥ 100× cheaper than today's CKKS bootstrapping (12 s per 4096 slots measured). Candidates: batched LWE refresh with small q (note 02), StC-first and small-ℓ variants (measured 2×), and new ideas.
 3. **Door 1 research (noise-free ×):** equivalent to a self-bilinear map or a Verheul isomorphism at composite order (notes 03, 16, 19). Open even under iO. 19 candidate families checked; none survives.
 4. **Door 3 research:** sublinear oblivious access. The fixed-T HPN candidate is broken (door3/01); random-subset permuted puzzles are open. Interactive ORAM is no better than a scan at 2^20.
-5. **Milestone design:** client-aided refresh (≈ 10³× cheaper, needs an online key holder) can serve as an interim "real-time" product.
+5. **Deployment path for the goal (AWS):** a GPU instance running full-slot CKKS/BGV bootstrapping makes refresh ≈ 0.3 µs/slot. Together with lazy relinearization and the PS-tree passes, arithmetic code lands near the 10× rung. Branches and memory remain the open doors.
+6. **Milestone design:** client-aided refresh (≈ 10³× cheaper, needs an online key holder) can serve as an interim "real-time" product.
