@@ -37,3 +37,9 @@ All results are verified equal to plain JS (mod t). Tests: `cargo test --release
 - Client-side encryption costs ≈ 125 ns per element and isn't counted in the ratios.
 - Feeding a dot-product result into further server computation would need relinearization and rotations (≈ 20 ms fixed per result, estimated).
 - Deeper multiplication, comparisons and memory access are not covered (see `research/ROADMAP.md`).
+
+## Relinearization-free products (results to the key holder)
+- `mul_any` multiplies ciphertexts of any degree without relinearization (degree adds). The key holder decrypts with s, s², s³, …
+- **Measured noise limit at ℓ = 3 (logQ ≈ 93), uniform plaintexts:** degree 3 (x·y·z) decrypts exactly in 16,384 of 16,384 slots. Degree 4 fails in every slot (it needs ℓ = 4).
+- Cost at n = 2^20 (single shot, one core): fused degree-1 × degree-1 ≈ 15–26 ns per element; generic `mul_any` degree-1 × degree-1 ≈ 41 ns; degree-2 × degree-1 ≈ 53 ns. So x·y·z costs ≈ 68 ns per element, against ≈ 120 ns for the relinearize-every-step path (est.) and ≈ 2 ns for plain JS (≈ 34×).
+- The generic kernel is ≈ 3× slower than the fused degree-1 kernel. A fused kernel per degree pair is the next optimization.

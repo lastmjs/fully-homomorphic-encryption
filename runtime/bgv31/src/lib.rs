@@ -36,6 +36,7 @@ pub struct Ctx {
     r2_mont: [u64; ELL],    // 2^64 mod q (to undo Montgomery R^-1 with one more Montgomery step)
     s: Vec<Vec<u32>>,       // secret key, NTT form per limb
     s2: Vec<Vec<u32>>,      // s^2, NTT form per limb
+    spow: Vec<Vec<Vec<u32>>>, // s^k for k = 0..=8, NTT form per limb (spow[1] = s)
     rng: Rng,
 }
 
@@ -52,9 +53,12 @@ impl Ctx {
         for i in 0..ELL { let q = qs[i]; let mut x: u32 = 1; for _ in 0..5 { x = x.wrapping_mul(2u32.wrapping_sub(q.wrapping_mul(x))) } qinv_neg[i] = x.wrapping_neg(); r_mod[i] = (1u64 << 32) % q as u64; r2_mont[i] = ((1u128 << 64) % q as u128) as u64; }
         let mut rng = Rng::new();
         let sc: Vec<i64> = (0..N).map(|_| rng.ternary()).collect();
-        let mut c = Ctx { qs, plans, tplan, qinv_neg, r_mod, r2_mont, s: vec![], s2: vec![], rng };
+        let mut c = Ctx { qs, plans, tplan, qinv_neg, r_mod, r2_mont, s: vec![], s2: vec![], spow: vec![], rng };
         c.s = c.lift_ntt(&sc);
         c.s2 = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &c.s[l], &c.s[l]); o }).collect();
+        let mut spow = vec![c.lift_ntt(&{ let mut one = vec![0i64; N]; one[0] = 1; one })];
+        for k in 1..=8 { let prev: &Vec<Vec<u32>> = &spow[k - 1]; let nx = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &prev[l], &c.s[l]); for z in o.iter_mut() { *z %= c.qs[l] } o }).collect(); spow.push(nx); }
+        c.spow = spow;
         c
     }
     /// Small signed coefficients -> NTT form in every limb.
@@ -96,8 +100,7 @@ impl Ctx {
         let mut limbs: Vec<Vec<u32>> = vec![];
         for l in 0..ELL {
             let q = self.qs[l]; let mut v = ct[0][l].clone();
-            self.plans[l].mul_accumulate(&mut v, &ct[1][l], &self.s[l]);
-            if ct.len() == 3 { self.plans[l].mul_accumulate(&mut v, &ct[2][l], &self.s2[l]); }
+            for k in 1..ct.len() { self.plans[l].mul_accumulate(&mut v, &ct[k][l], &self.spow[k][l]); for z in v.iter_mut() { *z %= q } }
             for x in v.iter_mut() { *x %= q; }
             self.plans[l].inv(&mut v); self.plans[l].normalize(&mut v); limbs.push(v);
         }
@@ -158,6 +161,29 @@ impl Ctx {
             }
             o }).collect();
         Some(EVec { len: x.len, cts })
+    }
+    /// Product of ciphertexts of any degrees (schoolbook tensor; degree adds). No relinearization:
+    /// the key holder decrypts with powers of s. Correct while total noise < Q/2 (degree <= ~3 at ell = 3).
+    pub fn mul_any(&self, x: &EVec, y: &EVec) -> EVec {
+        #[inline(always)] fn mont(x: u64, q: u32, qn: u32) -> u64 { let m = (x as u32).wrapping_mul(qn); (x + m as u64 * q as u64) >> 32 }
+        let maxd = x.cts.iter().map(|c| c.len()).max().unwrap_or(2) + y.cts.iter().map(|c| c.len()).max().unwrap_or(2) - 1;
+        let mut acc: Vec<Vec<u64>> = (0..maxd).map(|_| vec![0u64; N]).collect();
+        let cts = x.cts.iter().zip(&y.cts).map(|(a, b)| {
+            let (da, db) = (a.len(), b.len()); let dout = da + db - 1; assert!(da.min(db) <= 8);
+            let mut o: Vec<Vec<Vec<u32>>> = (0..dout).map(|_| (0..ELL).map(|_| vec![0u32; N]).collect()).collect();
+            for l in 0..ELL {
+                let (q, qn, r) = (self.qs[l], self.qinv_neg[l], self.r2_mont[l]); let qq = q as u64;
+                for k in 0..dout { acc[k].iter_mut().for_each(|z| *z = 0); }
+                for i in 0..da { for j in 0..db { let (u, v, w) = (&a[i][l][..N], &b[j][l][..N], &mut acc[i + j][..N]);
+                    for t in 0..N { w[t] += mont(u[t] as u64 * v[t] as u64, q, qn); } } }
+                for k in 0..dout { let (src, dst) = (&acc[k][..N], &mut o[k][l][..N]);
+                    for t in 0..N { let mut z = src[t]; // < 2q * min(da, db) <= 16q for degrees used here
+                        z = if z >= 8 * qq { z - 8 * qq } else { z }; z = if z >= 4 * qq { z - 4 * qq } else { z };
+                        z = if z >= 2 * qq { z - 2 * qq } else { z }; z = if z >= qq { z - qq } else { z };
+                        let f = mont(z * r, q, qn); dst[t] = (if f >= qq { f - qq } else { f }) as u32; } }
+            }
+            o }).collect();
+        EVec { len: x.len, cts }
     }
     /// Multiply by a plaintext vector (slotwise). Works for any degree.
     pub fn mul_plain(&self, x: &EVec, p: &[i64]) -> EVec {
@@ -262,6 +288,8 @@ impl Ctx {
 #[no_mangle] pub unsafe extern "C" fn bgv_mul_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { Box::into_raw(Box::new((*c).mul_scalar(&*x, k))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_add_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { Box::into_raw(Box::new((*c).add_scalar(&*x, k))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_affine_scalar(c: *const Ctx, x: *const EVec, a: i64, b: i64) -> *mut EVec { Box::into_raw(Box::new((*c).affine_scalar(&*x, a, b))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_mul_any(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
+    if (*x).cts.len() != (*y).cts.len() { return std::ptr::null_mut() } Box::into_raw(Box::new((*c).mul_any(&*x, &*y))) }
 /// Decrypt into out[0..len) (values centered mod t).
 #[no_mangle] pub unsafe extern "C" fn bgv_decrypt(c: *const Ctx, v: *const EVec, out: *mut i32) {
     let d = (*c).decrypt(&*v); let o = std::slice::from_raw_parts_mut(out, d.len()); for (a, b) in o.iter_mut().zip(d) { *a = b as i32 } }
@@ -270,6 +298,19 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn relin_free_depth() {
+        let mut c = Ctx::new(); let n = N;
+        // worst-case-ish values: uniform over all of Z_t (centered), the noise is plaintext-independent in BGV anyway
+        let v: Vec<Vec<i64>> = (0..4).map(|k| (0..n as i64).map(|i| ((i * (2 * k + 3) * 2654435761) % 65537) - 32768).collect()).collect();
+        let e: Vec<EVec> = v.iter().map(|x| c.encrypt(x)).collect();
+        let center = |x: i128| -> i64 { let r = x.rem_euclid(T as i128) as i64; if r > T as i64 / 2 { r - T as i64 } else { r } };
+        let mut acc = c.mul_any(&e[0], &e[1]); let mut want: Vec<i128> = (0..n).map(|i| v[0][i] as i128 * v[1][i] as i128).collect();
+        for d in 3..=4 {
+            acc = c.mul_any(&acc, &e[d - 1]); for i in 0..n { want[i] = center(want[i] * v[d - 1][i] as i128) as i128 }
+            let got = c.decrypt(&acc); let bad = (0..n).filter(|&i| got[i] != center(want[i])).count();
+            println!("degree {d}: {} wrong of {n}", bad);
+        }
+    }
     fn center(x: i64) -> i64 { let r = x.rem_euclid(T as i64); if r > T as i64 / 2 { r - T as i64 } else { r } }
     #[test] fn roundtrip_add_sum_dot() {
         let mut c = Ctx::new();
@@ -291,5 +332,20 @@ mod tests {
         let af = c.add_scalar(&c.mul_scalar(&ex, 3), 7); let d = c.decrypt(&af); for i in 0..n { assert_eq!(d[i], center(3 * x[i] + 7)) }
         let d = c.decrypt(&c.affine_scalar(&ex, -9, 13)); for i in 0..n { assert_eq!(d[i], center(-9 * x[i] + 13)) }
         let af2 = c.add_scalar(&c.mul_scalar(&m, -5), 11); let d = c.decrypt(&af2); for i in 0..n { assert_eq!(d[i], center(-5 * x[i] * y[i] + 11)) }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    #[test] #[ignore] fn time_mul_any() {
+        let mut c = Ctx::new(); let n = 1usize << 20;
+        let x: Vec<i64> = (0..n as i64).map(|i| i % 100).collect();
+        let (a, b, d) = (c.encrypt(&x), c.encrypt(&x), c.encrypt(&x));
+        let _ = c.mul(&a, &b); let _ = c.mul_any(&a, &b); let t = std::time::Instant::now(); let m2 = c.mul(&a, &b).unwrap(); let t2 = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now(); let _m3 = c.mul_any(&m2, &d); let t3 = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now(); let _m2b = c.mul_any(&a, &b); let t2b = t.elapsed().as_secs_f64();
+        println!("n=2^20: mul (deg1*deg1, fused) {:.1} ns/elem; mul_any deg1*deg1 {:.1} ns/elem; mul_any deg2*deg1 {:.1} ns/elem",
+            t2 * 1e9 / n as f64, t2b * 1e9 / n as f64, t3 * 1e9 / n as f64);
     }
 }
