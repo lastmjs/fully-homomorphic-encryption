@@ -1,0 +1,16 @@
+{
+  "name": "fhe-runtime",
+  "version": "0.1.0",
+  "description": "Encrypted computation for Node.js: secret-key RNS-BGV (Rust) behind a Client/Server API, a tracing compiler, and a keyless HTTP server. Research code; not audited.",
+  "license": "MIT",
+  "private": true,
+  "main": "node-addon/index.js",
+  "exports": { ".": "./node-addon/index.js", "./trace": "./node-addon/trace.js", "./crt": "./node-addon/crt.js" },
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "cd node-addon && ./build31.sh",
+    "build:all": "cd node-addon && ./build31.sh && BGV_FEATURES=ell4 OUT=fhe31_l4.node ./build31.sh && BGV_FEATURES=tbig OUT=fhe31_t1.node ./build31.sh && BGV_FEATURES=tbig2 OUT=fhe31_t2.node ./build31.sh",
+    "test": "cd bgv31 && cargo test --release --offline && cd .. && ./test.sh",
+    "server": "node examples/server.js"
+  }
+}
