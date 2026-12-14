@@ -60,3 +60,19 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 **So a non-polynomial operation (comparison, branch) costs ≈ 10⁶× native, amortized.** This is the bottleneck for branchy code (the door-2 regime in note 05).
 
 **Polynomial-sign alternative (estimate).** A comparison on packed CKKS/BGV data via a composite minimax sign polynomial (Lee et al.) uses, for 8–16-bit inputs, depth ≈ 10–14 and ≈ 15–25 non-scalar multiplications. At ≈ 2–3·10³ cycles per slot each, that is **≈ 5·10⁴ cycles per slot plus the refresh share: ≈ 10⁴–10⁵× native.** It beats the 0.75 ms LUT figure when only comparisons, not arbitrary LUTs, are needed.
+
+## CKKS bootstrapping on this machine (OpenFHE 1.6.1, `ofhe-bench/`)
+**Parameters:** HEStd_128_classic, SPARSE_ENCAPSULATED secret, N = 2^16, depth 18, logQ = 1123, level budget {3,3}, dnum = 2, **4096 slots (sparse packing)**.
+
+| Threads | Bootstrap | Per slot | ct mult+relin+rescale | ct add | Peak RSS |
+|---|---|---|---|---|---|
+| 1 | **12.0 s** | 2.94 ms | 79 ms (19 µs per slot) | 0.59 ms | 5.9 GB |
+| 12 | 5.4 s | 1.32 ms | 40 ms | 0.48 ms | 6.2 GB |
+
+- Output precision 21–22 bits; 3 levels available after bootstrap (one is consumed by the measured multiplication).
+- **Full packing (32768 slots) did not fit the 6 GB memory cap** (the rotation keys are too large), so it was not measured. Published: 15.8 s full-slot ≈ 0.48 ms per slot (note 01), consistent with ≈ 8× better amortization than this sparse run.
+- Multithreading gives only 2.2× on 12 threads (memory-bound).
+
+**Consequences.**
+1. **Refresh per slot ≈ 0.5–3 ms ≈ 1.5–9·10⁶ cycles.** With 3–10 levels per refresh and intensity I, the refresh share per op is ≈ 10⁶/(L·I) cycles. Near-native for general code would need L·I ≈ 10⁵, so **refresh is the dominant gap: ≈ 10³–10⁴× too expensive for branchy code.** This confirms note 05 with real numbers.
+2. **Memory is a hard constraint on commodity machines.** A full-slot bootstrap at 128-bit security needs more than 6 GB of keys and working set. That sets the CKKS bootstrapping floor on a 32 GB box at one job at a time.

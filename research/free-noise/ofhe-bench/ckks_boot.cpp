@@ -14,22 +14,25 @@ int main(int argc, char** argv) {
     p.SetSecurityLevel(HEStd_128_classic);
     p.SetScalingModSize(59); p.SetFirstModSize(60);
     p.SetScalingTechnique(FLEXIBLEAUTO);
+    if (argc > 5) p.SetNumLargeDigits(std::stoi(argv[5]));
     std::vector<uint32_t> levelBudget = {lb, lb};
     uint32_t depth = after + FHECKKSRNS::GetBootstrapDepth(levelBudget, dist);
     p.SetMultiplicativeDepth(depth);
     auto cc = GenCryptoContext(p);
     for (auto f : {PKE, KEYSWITCH, LEVELEDSHE, ADVANCEDSHE, FHE}) cc->Enable(f);
-    uint32_t N = cc->GetRingDimension(), slots = N / 2;
+    uint32_t N = cc->GetRingDimension(), slots = argc > 4 ? std::stoi(argv[4]) : N / 2;
     std::cout << "N=" << N << " slots=" << slots << " depth=" << depth << " levelsAfter=" << after
               << " dist=" << (dist == SPARSE_ENCAPSULATED ? "sparse_encap" : "uniform_ternary") << " logQ=" << cc->GetModulus().GetMSB() << std::endl;
     double t0 = now();
-    cc->EvalBootstrapSetup(levelBudget);
+    cc->EvalBootstrapSetup(levelBudget, {0, 0}, slots);
+    std::cout << "setup_done_s=" << now() - t0 << std::endl;
     auto kp = cc->KeyGen();
     cc->EvalMultKeyGen(kp.secretKey);
+    std::cout << "multkey_done" << std::endl;
     cc->EvalBootstrapKeyGen(kp.secretKey, slots);
     std::cout << "keygen_s=" << now() - t0 << std::endl;
     std::vector<double> x(slots); for (uint32_t i = 0; i < slots; i++) x[i] = 0.25 + 0.5 * std::sin(i);
-    auto pt = cc->MakeCKKSPackedPlaintext(x, 1, depth - 1);
+    auto pt = cc->MakeCKKSPackedPlaintext(x, 1, depth - 1, nullptr, slots);
     auto ct = cc->Encrypt(kp.publicKey, pt);
     auto r = cc->EvalBootstrap(ct); // warm-up
     int reps = 2; t0 = now();
