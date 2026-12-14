@@ -344,15 +344,8 @@ impl LCtx {
         // operands sharing one message factor (e.g. the indicators of one computed one-hot value) keep it: scalars stay k
         let common = sw.iter().all(|v| v.fac == sw[0].fac); let tfac = if common { sw[0].fac } else { 1 };
         let ops: Vec<(Cow<LCt>, i64)> = sw.into_iter().zip(&used).map(|(v, &i)| { let kk = mm(ks[i].rem_euclid(self.t as i64) as u32, mm(tfac as u32, tinv(v.fac as u64, self.t), self.t), self.t); (v, ctr(kk, self.t)) }).collect();
-        let np = ops.iter().map(|o| o.0.parts.len()).max().unwrap();
-        let limbs: Vec<Vec<Vec<u32>>> = pmap(lo, |j| { let m = self.ms[j]; let rmod = ((1u64 << 32) % m.q as u64) as u32;
-            let cs: Vec<u64> = ops.iter().map(|o| mm(o.1.rem_euclid(m.q as i64) as u32, rmod, m.q) as u64).collect(); // k R: mont(x k R) = x k
-            (0..np).map(|pi| { let mut acc = vec![0u64; N];
-                for (o, &cr) in ops.iter().zip(&cs) { if let Some(p) = o.0.parts.get(pi) { mac_c(&mut acc, &p[j], cr, m) } }
-                reduce_u64(&acc, m) }).collect() });
-        let mut parts: Vec<Vec<Vec<u32>>> = vec![vec![]; np];
-        for l1 in limbs { for (pi, v) in l1.into_iter().enumerate() { parts[pi].push(v) } }
-        let a = LCt { parts, fac: tfac };
+        let refs: Vec<(&LCt, i64)> = ops.iter().map(|(v, k)| (v.as_ref(), *k)).collect();
+        let a = self.lin_raw(&refs, lo, tfac);
         // the scalars grew the noise by log2(sum |k|) bits: switch unless asked not to, or the growth is tiny (<= 2^4)
         let growth: i64 = ops.iter().map(|o| o.1.abs()).sum();
         let a = if (switch && growth > 16 || growth > 1 << 12) && a.level() >= if a.parts.len() >= 3 { 3 } else { 2 } { self.mod_switch(&a) } else { a };
@@ -361,6 +354,22 @@ impl LCtx {
     /// sum k_i x_i over operands all at level l, result factor `fac` (the scalars already include fac / fac_i)
     fn lin_raw(&self, ops: &[(&LCt, i64)], l: usize, fac: u32) -> LCt {
         let np = ops.iter().map(|o| o.0.parts.len()).max().unwrap();
+        // small integer weights (sum |c| < 2^30): plain products y |c| < 2^47 summed exactly in u64, positive and negative
+        // weights apart, one reduction at the end (no Montgomery product per term)
+        let sabs: u64 = ops.iter().map(|o| o.1.unsigned_abs()).fold(0u64, |a, b| a.saturating_add(b));
+        if sabs < 1 << 30 {
+            let anyneg = ops.iter().any(|o| o.1 < 0);
+            let limbs: Vec<Vec<Vec<u32>>> = pmap(l, |j| { let m = self.ms[j]; let q = m.q;
+                (0..np).map(|pi| { let mut pos = vec![0u64; N]; let mut neg = if anyneg { vec![0u64; N] } else { vec![] };
+                    const CH: usize = 512; // slot tiles: the accumulator tile stays in L1 across all terms
+                    for t0 in (0..N).step_by(CH) { let t1 = t0 + CH;
+                        for o in ops { if o.1 == 0 { continue } if let Some(p) = o.0.parts.get(pi) { let y = &p[j][t0..t1];
+                            if o.1 > 0 { mac_small(&mut pos[t0..t1], y, o.1 as u64) } else { mac_small(&mut neg[t0..t1], y, o.1.unsigned_abs()) } } } }
+                    let mut r = reduce_u64(&pos, m); if anyneg { let rn = reduce_u64(&neg, m); for (a, b) in r.iter_mut().zip(&rn) { *a = if *a >= *b { *a - *b } else { *a + q - *b } } } r }).collect() });
+            let mut parts: Vec<Vec<Vec<u32>>> = vec![vec![]; np];
+            for l1 in limbs { for (pi, v) in l1.into_iter().enumerate() { parts[pi].push(v) } }
+            return LCt { parts, fac };
+        }
         let limbs: Vec<Vec<Vec<u32>>> = pmap(l, |j| { let m = self.ms[j]; let rmod = ((1u64 << 32) % m.q as u64) as u32;
             let cs: Vec<u64> = ops.iter().map(|o| mm(o.1.rem_euclid(m.q as i64) as u32, rmod, m.q) as u64).collect();
             (0..np).map(|pi| { let mut acc = vec![0u64; N];
@@ -647,6 +656,27 @@ unsafe fn mac2_avx2(o0: &mut [u64], o1: &mut [u64], d: &[u32], b: &[u32], a: &[u
     i
 }
 
+/// acc += y * c exactly (c < 2^32; the caller keeps the sum below 2^64).
+fn mac_small(acc: &mut [u64], y: &[u32], c: u64) {
+    let n = y.len(); let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") { i = unsafe { mac_small_avx2(acc, y, c) } }
+    while i < n { acc[i] += y[i] as u64 * c; i += 1 }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mac_small_avx2(acc: &mut [u64], y: &[u32], c: u64) -> usize {
+    use std::arch::x86_64::*;
+    let cv = _mm256_set1_epi64x(c as i64); let n = y.len(); let mut i = 0;
+    while i + 8 <= n {
+        let y8 = _mm256_loadu_si256(y.as_ptr().add(i) as *const __m256i);
+        let lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(y8)); let hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256(y8, 1));
+        let a0 = acc.as_mut_ptr().add(i) as *mut __m256i; let a1 = acc.as_mut_ptr().add(i + 4) as *mut __m256i;
+        _mm256_storeu_si256(a0, _mm256_add_epi64(_mm256_loadu_si256(a0), _mm256_mul_epu32(lo, cv)));
+        _mm256_storeu_si256(a1, _mm256_add_epi64(_mm256_loadu_si256(a1), _mm256_mul_epu32(hi, cv))); i += 8;
+    }
+    i
+}
 /// acc += mont(y * c) for a broadcast constant c < q (u64 accumulators; each term < 2q).
 fn mac_c(acc: &mut [u64], y: &[u32], c: u64, m: M) {
     let n = y.len(); let mut i = 0;
@@ -1070,6 +1100,56 @@ impl LCtx {
         Some(pmap(b, |j| { let ps: Vec<&LPlain> = (0..b).map(|k| &masks[(j + b - k) % b]).collect(); self.dot_plain(parts, &ps) }))
     }
 }
+impl LCtx {
+    /// out[r] = sum_i w[r][i] x_i for a k x d matrix of small integers (each row's sum |w| < 2^30), all x_i at one level
+    /// with one factor. One pass over the inputs: slot tiles of every input feed every output's accumulator tile
+    /// (k separate linear combinations would stream all d inputs from memory k times). No level is used.
+    pub fn mat_small(&self, xs: &[&LCt], w: &[i32], k: usize) -> Option<Vec<LCt>> {
+        let d = xs.len(); if d == 0 || k == 0 || w.len() != k * d { return None }
+        let (l, fac, np) = (xs[0].level(), xs[0].fac, xs[0].parts.len());
+        if xs.iter().any(|x| x.level() != l || x.fac != fac || x.parts.len() != np) || l < 1 { return None }
+        if self.qs[..l].iter().any(|&q| q < 1 << 30) { return None }
+        // |sum| < 2^29 * 2^31 = 2^60; + q 2^30 (>= 2^60) keeps it positive and below q 2^32 for reduce_u64
+        if (0..k).any(|r| w[r * d..(r + 1) * d].iter().map(|&v| v.unsigned_abs() as u64).sum::<u64>() >= 1 << 29) { return None }
+        // nonzero weights per row, as (input, weight)
+        let rows: Vec<Vec<(usize, i32)>> = (0..k).map(|r| (0..d).filter(|&i| w[r * d + i] != 0).map(|i| (i, w[r * d + i])).collect()).collect();
+        const CH: usize = 64; // slot tile: d inputs x 64 slots x 4 bytes stay in L1/L2 while every row reads them
+        let blocks: Vec<Vec<Vec<u32>>> = pmap(l * np, |z| { let (j, pi) = (z / np, z % np); let m = self.ms[j]; let off = (m.q as u64) << 30;
+            let mut out: Vec<Vec<u32>> = (0..k).map(|_| vec![0u32; N]).collect(); let mut acc = [0u64; CH];
+            let ys: Vec<&[u32]> = xs.iter().map(|x| &x.parts[pi][j][..]).collect();
+            for t0 in (0..N).step_by(CH) {
+                for (r, row) in rows.iter().enumerate() { dot_small_tile(&mut acc, &ys, row, t0, off);
+                    let red = reduce_u64(&acc, m); out[r][t0..t0 + CH].copy_from_slice(&red); } }
+            out });
+        Some((0..k).map(|r| LCt { parts: (0..np).map(|pi| (0..l).map(|j| blocks[j * np + pi][r].clone()).collect()).collect(), fac }).collect())
+    }
+}
+/// acc[s] = off + sum over (i, c) of c * ys[i][t0 + s], s < 64, in signed 64-bit lanes held in registers.
+fn dot_small_tile(acc: &mut [u64; 64], ys: &[&[u32]], row: &[(usize, i32)], t0: usize, off: u64) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") { unsafe { dot_small_tile_avx2(acc, ys, row, t0, off) }; return }
+    for s in 0..64 { let mut v: i64 = 0; for &(i, c) in row { v += c as i64 * ys[i][t0 + s] as i64 } acc[s] = (v + off as i64) as u64 }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_small_tile_avx2(acc: &mut [u64; 64], ys: &[&[u32]], row: &[(usize, i32)], t0: usize, off: u64) {
+    use std::arch::x86_64::*;
+    // no lane-crossing converts: mul_epi32 reads the even u32 of each 64-bit lane; a 32-bit shift brings up the odd ones.
+    // Accumulators hold even slots (0,2,4,6) and odd slots (1,3,5,7) of each 8; interleaved back at the end.
+    let mut ev = [0i64; 32]; let mut od = [0i64; 32];
+    for g in (0..64).step_by(32) {
+        let mut e = [_mm256_setzero_si256(); 4]; let mut o = [_mm256_setzero_si256(); 4];
+        for &(i, c) in row { let cv = _mm256_set1_epi64x(c as i64); let p = ys.get_unchecked(i).as_ptr().add(t0 + g);
+            for u in 0..4 { let v = _mm256_loadu_si256(p.add(8 * u) as *const __m256i);
+                e[u] = _mm256_add_epi64(e[u], _mm256_mul_epi32(v, cv)); o[u] = _mm256_add_epi64(o[u], _mm256_mul_epi32(_mm256_srli_epi64(v, 32), cv)); } }
+        for u in 0..4 { _mm256_storeu_si256(ev.as_mut_ptr().add(g / 2 + 4 * u) as *mut __m256i, e[u]); _mm256_storeu_si256(od.as_mut_ptr().add(g / 2 + 4 * u) as *mut __m256i, o[u]); } }
+    for z in 0..32 { acc[2 * z] = (ev[z] + off as i64) as u64; acc[2 * z + 1] = (od[z] + off as i64) as u64; }
+}
+#[no_mangle] pub unsafe extern "C" fn lbgv_mat_small(c: *const LCtx, xs: *const *const LCt, n: usize, w: *const i32, k: usize, out: *mut *mut LCt) -> bool {
+    if c.is_null() || xs.is_null() || w.is_null() || out.is_null() || n == 0 || n > 1 << 16 || k == 0 || k > 1 << 16 { return false }
+    let xs = lsl(xs, n); if xs.iter().any(|p| p.is_null()) { return false } let xs: Vec<&LCt> = xs.iter().map(|&p| &*p).collect();
+    match (*c).mat_small(&xs, lsl(w, n * k), k) { Some(v) => { for (j, x) in v.into_iter().enumerate() { *out.add(j) = Box::into_raw(Box::new(x)) } true } None => false }
+}
 #[no_mangle] pub unsafe extern "C" fn lbgv_shift_onehot(c: *const LCtx, xs: *const *const LCt, n: usize, s: *const i32, len: usize, out: *mut *mut LCt) -> bool {
     if c.is_null() || xs.is_null() || s.is_null() || out.is_null() || n == 0 || n > 256 || len > N { return false }
     let xs = lsl(xs, n); if xs.iter().any(|p| p.is_null()) { return false } let xs: Vec<&LCt> = xs.iter().map(|&p| &*p).collect();
@@ -1303,5 +1383,21 @@ mod shift_prof {
             let p = c.encode_plain(&m); let ps = vec![&p; 4]; let td = tm(&|| { std::hint::black_box(c.dot_plain(&pr, &ps)); });
             let ts = tm(&|| { std::hint::black_box(c.shift_onehot(&pr, &s)); });
             eprintln!("L{lv}: encode_plain {te:.2} ms (slot encode {tc:.2}), dot_plain(4) {td:.2} ms, shift_onehot B=4 {ts:.2} ms (pool)"); }
+    }
+}
+#[cfg(test)]
+mod lin_prof {
+    use super::*;
+    #[test] #[ignore] fn lin_profile() {
+        let mut c = LCtx::new(2); let xs: Vec<LCt> = (0..64).map(|f| c.encrypt(&(0..N as i64).map(|i| (i * (f + 3) + f) % 16).collect::<Vec<_>>())).collect();
+        let xr: Vec<&LCt> = xs.iter().collect(); let ks: Vec<i64> = (0..64).map(|f| ((f * 5) % 17) - 8).collect();
+        let t = std::time::Instant::now(); for _ in 0..20 { std::hint::black_box(c.lin_comb_sw(&xr, &ks, 0, &xs[0], false)); } let a = t.elapsed().as_secs_f64() * 50.0;
+        let ops: Vec<(&LCt, i64)> = xr.iter().zip(&ks).map(|(x, &k)| (*x, k)).collect();
+        let t = std::time::Instant::now(); for _ in 0..20 { std::hint::black_box(c.lin_raw(&ops, 2, 1)); } let b = t.elapsed().as_secs_f64() * 50.0;
+        let mut acc = vec![0u64; N]; let t = std::time::Instant::now(); for _ in 0..20 { for x in &xs { mac_small(&mut acc, &x.parts[0][0], 3) } } let d = t.elapsed().as_secs_f64() * 50.0;
+        let w: Vec<i32> = (0..64 * 64).map(|z| (((z / 64) * 7 + (z % 64) * 5) % 17) as i32 - 8).collect();
+        let t = std::time::Instant::now(); for _ in 0..3 { std::hint::black_box(c.mat_small(&xr, &w, 64)); } let e = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        eprintln!("mat_small 64x64 L2: {e:.2} ms ({:.3} ns per slot-mac)", e * 1e6 / (64.0 * 64.0 * 4.0 * N as f64));
+        eprintln!("64-term L2: lin_comb_sw {a:.3} ms, lin_raw {b:.3} ms, bare 64 mac_small over one limb-part {d:.3} ms (x4 = {:.3})", d * 4.0);
     }
 }

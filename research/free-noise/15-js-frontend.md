@@ -239,3 +239,21 @@ A floor for this design: every ciphertext operation reads and writes 2·L·N wor
 For branchy scalar logic, the 10× target is therefore out of reach with packed RLWE at these parameters; the remaining factor (660 → ~30) is key switching and the product chain.
 
 Where 10× is plausible: arithmetic-dense work in which one ciphertext operation stands for many native operations, e.g. a plaintext-matrix by encrypted-vector product (one `dot_plain` per output, no key switch). Measuring that against native is the next honest check.
+
+## Arithmetic-dense work: a plaintext integer matrix over encrypted columns
+
+The test: 64×64 small-integer weights times 64 encrypted columns of 16384 rows (exact, L2). Laptop i7-9750H, shared and thermally throttled, so timings vary ±20%.
+
+| implementation | time | relative |
+|---|---|---|
+| C `-O3 -march=native`, one thread | 7.0 ms | 1× |
+| Node loop over Int32Arrays | 150–200 ms | 21–28× |
+| FHE, 64 `lLinComb` calls, one thread | ~105 ms | ~15× C, ~0.6× Node |
+| FHE, `lMatrix`, one thread | ~85 ms | ~12× C, **~0.45× Node** |
+| FHE, `lMatrix` rows split over 4 jobs | ~27 ms | |
+
+**Why `lMatrix`:** 64 separate linear combinations each stream all inputs, 16 MB (2 parts × 2 limbs × 64 × 64 KB), which exceeds L3. `lMatrix` (`LCtx::mat_small`) reads slot tiles of every input once per tile and serves all rows from L1, with signed 32×32→64 products summed in registers and one reduction per output tile (weights with Σ|w| < 2^29 per row).
+
+**Cost per slot-multiply-add:** ~0.35 ns against C's 0.1 ns, and FHE does 4 of them per native one (two ciphertext parts, two limbs). The ~12× is that product. The kernel still runs ~3× above my port-count estimate; without `perf` (blocked by the machine's `perf_event_paranoid`) I left it there.
+
+**So:** for linear algebra with plaintext weights, encrypted data runs within ~12× of vectorized C and faster than plain Node. The ≤10× target is in reach for this class of work. It is not in reach for branchy logic (see the status above).
