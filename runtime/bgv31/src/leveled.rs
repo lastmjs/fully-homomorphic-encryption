@@ -69,6 +69,8 @@ impl M {
     #[inline(always)] fn reduce(&self, x: u64) -> u32 { self.red(self.mont(self.red(self.mont(x)) * self.r2)) as u32 }
 }
 #[inline(always)] fn ad(a: u32, b: u32, q: u32) -> u32 { let s = a + b; if s >= q { s - q } else { s } }
+/// a + b mod q elementwise, branch-free (min(s, s - q) picks the reduced value; vectorizes).
+fn add_vec(a: &[u32], b: &[u32], q: u32) -> Vec<u32> { a.iter().zip(b).map(|(&x, &y)| { let s = x + y; s.min(s.wrapping_sub(q)) }).collect() }
 #[inline(always)] fn sb(a: u32, b: u32, q: u32) -> u32 { if a >= b { a - b } else { a + q - b } }
 fn inv(a: u64, m: u64) -> u64 { powmod(a % m, m - 2, m) }
 /// k mod t as a centered integer (|k| <= t/2): ciphertext scalars multiply the noise by this integer.
@@ -170,7 +172,7 @@ impl LCtx {
         assert!(x.level() == y.level() && x.fac == y.fac, "operands must be at the same level and factor");
         let n = x.parts.len().max(y.parts.len());
         let parts = (0..n).map(|p| (0..x.level()).map(|j| { let q = self.qs[j];
-            match (x.parts.get(p), y.parts.get(p)) { (Some(a), Some(b)) => (0..N).map(|i| ad(a[j][i], b[j][i], q)).collect(), (Some(a), None) => a[j].clone(), (None, Some(b)) => b[j].clone(), _ => unreachable!() } }).collect()).collect();
+            match (x.parts.get(p), y.parts.get(p)) { (Some(a), Some(b)) => add_vec(&a[j], &b[j], q), (Some(a), None) => a[j].clone(), (None, Some(b)) => b[j].clone(), _ => unreachable!() } }).collect()).collect();
         LCt { parts, fac: x.fac }
     }
     /// Bring two ciphertexts to a common level and message factor, keeping the noise growth small:
@@ -303,7 +305,7 @@ impl LCtx {
         let a = LCt { parts, fac: tfac };
         // the scalars grew the noise by log2(sum |k|) bits: switch unless asked not to, or the growth is tiny (<= 2^4)
         let growth: i64 = ops.iter().map(|o| o.1.abs()).sum();
-        let a = if (switch && growth > 16 || growth > 1 << 12) && a.level() >= 2 { self.mod_switch(&a) } else { a };
+        let a = if (switch && growth > 16 || growth > 1 << 12) && a.level() >= if a.parts.len() >= 3 { 3 } else { 2 } { self.mod_switch(&a) } else { a };
         self.add_const(&a, c0)
     }
     /// Paterson-Stockmeyer split for degree d: baby step k (powers x..x^k) and m = ceil((d + 1) / k) blocks,
@@ -535,7 +537,9 @@ impl LCtx {
     }
     /// Drop the last limb (divide by q_{l-1} with the BGV correction). Message factor *= q^-1 mod t.
     pub fn mod_switch(&self, x: &LCt) -> LCt {
-        let l = x.level(); assert!(l >= 2); let qk = self.qs[l - 1];
+        let l = x.level(); assert!(l >= 2);
+        // a 3+-part ciphertext switched into one 31-bit limb carries rounding noise ~ t r s^2: too large (note 13)
+        assert!(x.parts.len() < 3 || l >= 3, "cannot switch a 3-part ciphertext to the last level"); let qk = self.qs[l - 1];
         let parts = x.parts.iter().map(|p| self.div_round(p, l - 1, l - 1)).collect();
         LCt { parts, fac: mm(x.fac, tinv(qk as u64), T) }
     }
@@ -864,7 +868,9 @@ impl LCt {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut o = Vec::with_capacity(24 + self.parts.len() * self.level() * N * 4); o.extend_from_slice(b"BGL1");
         for v in [N as u32, T, self.level() as u32, self.parts.len() as u32, self.fac] { o.extend_from_slice(&v.to_le_bytes()) }
-        for p in &self.parts { for l in p { for &z in l { o.extend_from_slice(&z.to_le_bytes()) } } } o
+        for p in &self.parts { for l in p {
+            #[cfg(target_endian = "little")] o.extend_from_slice(unsafe { std::slice::from_raw_parts(l.as_ptr() as *const u8, l.len() * 4) }); // u32 LE = its bytes
+            #[cfg(not(target_endian = "little"))] for &z in l { o.extend_from_slice(&z.to_le_bytes()) } } } o
     }
     pub fn from_bytes(b: &[u8], ctx: &LCtx) -> Option<LCt> {
         let rd = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
@@ -872,8 +878,9 @@ impl LCt {
         let (lv, np, fac) = (rd(12)? as usize, rd(16)? as usize, rd(20)?);
         if lv < 1 || lv > ctx.levels() || np < 2 || np > MAXP || fac == 0 || fac >= T || b.len() != 24 + np * lv * N * 4 { return None }
         let mut pos = 24; let mut parts = vec![];
-        for _ in 0..np { let mut limbs = vec![]; for j in 0..lv { let q = ctx.qs[j]; let mut v = Vec::with_capacity(N);
-            for _ in 0..N { let z = rd(pos)?; pos += 4; if z >= q { return None } v.push(z) } limbs.push(v) } parts.push(limbs) }
+        for _ in 0..np { let mut limbs = vec![]; for j in 0..lv { let q = ctx.qs[j];
+            let v: Vec<u32> = b[pos..pos + 4 * N].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(); pos += 4 * N;
+            if v.iter().fold(0u32, |m, &z| m.max(z)) >= q { return None } limbs.push(v) } parts.push(limbs) }
         Some(LCt { parts, fac })
     }
 }
@@ -948,11 +955,13 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
     lguard(std::ptr::null_mut(), || { let lo = x.level().min(y.level());
         let down = |v: &LCt| { let mut v = LCt { parts: v.parts.clone(), fac: v.fac }; while v.level() > lo { v = c.mod_switch(&v) } v };
         let (xs, ys); let (x, y) = if x.level() == y.level() { (x, y) } else { xs = down(x); ys = down(y); (&xs, &ys) };
-        Box::into_raw(Box::new(c.mod_switch(&c.mul(x, y, &*e)))) }) }
+        Box::into_raw(Box::new(c.relin_sw(&c.mul_raw(x, y), &*e))) }) }
 /// x + y; if levels or factors differ, the higher operand is switched down / the factors aligned first.
 #[no_mangle] pub unsafe extern "C" fn lbgv_add(c: *const LCtx, x: *const LCt, y: *const LCt) -> *mut LCt {
     if c.is_null() || x.is_null() || y.is_null() { return std::ptr::null_mut() }
-    lguard(std::ptr::null_mut(), || { let (x, y) = (*c).align(&*x, &*y); Box::into_raw(Box::new((*c).add(&x, &y))) }) }
+    lguard(std::ptr::null_mut(), || { let (x, y, c) = (&*x, &*y, &*c);
+        if x.level() == y.level() && x.fac == y.fac { return Box::into_raw(Box::new(c.add(x, y))) } // no copies when already aligned
+        let (x, y) = c.align(x, y); Box::into_raw(Box::new(c.add(&x, &y))) }) }
 /// sum_i x_i y_i with one relinearization (lazy relin) and one mod switch. xs, ys: arrays of n pointers.
 #[no_mangle] pub unsafe extern "C" fn lbgv_dot(c: *const LCtx, xs: *const *const LCt, ys: *const *const LCt, n: usize, e: *const Evk) -> *mut LCt {
     if c.is_null() || xs.is_null() || ys.is_null() || e.is_null() || n == 0 || n > 1 << 20 { return std::ptr::null_mut() }
@@ -1006,8 +1015,15 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
     if c.is_null() || xs.is_null() || ks.is_null() || n == 0 || n > 1 << 16 { return std::ptr::null_mut() }
     let xs = lsl(xs, n); if xs.iter().any(|p| p.is_null()) { return std::ptr::null_mut() }
     let xs: Vec<&LCt> = xs.iter().map(|&p| &*p).collect(); let ks: Vec<i64> = lsl(ks, n).iter().map(|&v| v as i64).collect();
-    if xs.iter().any(|x| x.parts.len() != 2) { return std::ptr::null_mut() }
+    if xs.iter().any(|x| x.parts.len() < 2 || x.parts.len() > 3) { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).lin_comb_sw(&xs, &ks, c0, xs[0], switch)))) }
+/// x * y without relinearization (3 parts, aligned levels, then one mod switch): for products that only flow linearly
+/// into results the key holder decrypts (it decrypts with s^2; no evaluation key involved).
+#[no_mangle] pub unsafe extern "C" fn lbgv_mul_raw(c: *const LCtx, x: *const LCt, y: *const LCt) -> *mut LCt {
+    if c.is_null() || x.is_null() || y.is_null() || (*x).parts.len() != 2 || (*y).parts.len() != 2 { return std::ptr::null_mut() }
+    let (x, y, c) = (&*x, &*y, &*c); let lo = x.level().min(y.level()); if lo < 2 { return std::ptr::null_mut() }
+    lguard(std::ptr::null_mut(), || { let down = |v: &LCt| { let mut v = v.clone_ct(); while v.level() > lo { v = c.mod_switch(&v) } v };
+        let r = c.mul_raw(&down(x), &down(y)); Box::into_raw(Box::new(if lo >= 3 { c.mod_switch(&r) } else { r })) }) } // 3 parts never go to level 1
 #[no_mangle] pub unsafe extern "C" fn lbgv_mod_switch(c: *const LCtx, x: *const LCt) -> *mut LCt {
     if c.is_null() || x.is_null() || (*x).level() < 2 { return std::ptr::null_mut() } lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).mod_switch(&*x)))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_serialize(x: *const LCt, len: *mut usize) -> *mut u8 { if x.is_null() || len.is_null() { return std::ptr::null_mut() } out_bytes((*x).to_bytes(), len) }

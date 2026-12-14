@@ -165,3 +165,12 @@ Cost: 30 ms per ciphertext at L = 3 and 67 ms at L = 6, against about 1 µs for 
 
   An earlier note compared against an unwarmed loop (9–10 ms). That comparison flattered nothing, but it was wrong; this one replaces it.
 - **Honest framing.** Below 10× holds for arithmetic-dense, SIMD-packed integer work, and only when FHE gets 4 cores against JS's 1. On equal cores it is about 12×. Logic (comparisons) remains 10³–10⁴×.
+
+## Relinearization elision, and cheap-op overheads (2026-12-14)
+- **Elision.** In the single-user model the key holder decrypts with s², so a product whose value flows only through linear ops (add, sub, scale, constant add, scalar combination) into results stays 3-part: no key switch at all (`lMulRaw`, chosen by the compiler).
+  - **Constraint, from the earlier negative result:** a 3-part ciphertext must never be switched into the last 31-bit limb, where the rounding noise is about t·r·s². The Rust code now refuses such a switch loudly. The compiler elides a product only when it and all its linear consumers stay at level ≥ 2, and it adds one level when that unlocks enough elisions.
+  - Measured on the scalar-weight 8 → 8 → 4 network: L goes from 4 to 5, all 8 relins disappear, and one-thread CPU drops only 37.6 → 34.4 ms (−8%). The extra level costs most of the gain. Elision is worth more when outputs already sit at level ≥ 2.
+- **Cheap ops were not cheap** (L=5, per ciphertext):
+  - add: 0.54 → 0.21 ms (no clones when already aligned; branch-free `min(s, s−q)` vectorizes);
+  - deserialize: 0.40 → 0.135 ms (bulk conversion);
+  - serialize: 0.47 → 0.36 ms (the rest is the N-API buffer copy).

@@ -84,7 +84,7 @@ function table(x, y, f, out) {
 const growth = (vals) => vals.reduce((a, v) => a + Math.abs(v), 0);
 const MAP_SWITCH = 16, ROW_NOSWITCH = 1 << 10; // noise growth (sum |k|) thresholds: see lin_comb_sw and note 14
 
-function compileLeveled(fn, { arity, plainInputs = [], onehot = {} } = {}) {
+function compileLeveled(fn, { arity, plainInputs = [], onehot = {}, elideRelin = 'auto' } = {}) {
   const plainSet = new Set(plainInputs);
   const oh = new Map(Object.entries(onehot).map(([k, d]) => { const i = Number(k);
     if (!Number.isInteger(i) || plainSet.has(i) || !Array.isArray(d) || d.length !== 2 || !d.every(Number.isSafeInteger) || d[1] < d[0] || d[1] - d[0] > 255) throw new Error('onehot: { index: [lo, hi] } with at most 256 values');
@@ -164,7 +164,20 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {} } = {}) {
     info.set(s, r);
   }
   const depth = Math.max(...order.map((s) => info.get(s).depth));
-  const levels = Math.max(2, depth + 1);
+  let levels = Math.max(2, depth + 1);
+  // relinearization elision: a product whose value flows only through linear ops into results stays 3-part (the key
+  // holder decrypts with s^2), so it needs no key switch at all. 3-part values must stay at level >= 2 (a switch into
+  // the last 31-bit limb adds noise ~ t r s^2), so each such value needs levels - depth >= 2.
+  { const LIN = new Set(['add', 'sub', 'scale', 'addc', 'lcomb']); const cons = new Map(order.map((s) => [s, []]));
+    for (const s of order) for (const a of s.args) cons.get(a)?.push(s);
+    const elig = (L) => { const ok3 = new Map();
+      for (let i = order.length - 1; i >= 0; i--) { const s = order[i]; ok3.set(s, L - info.get(s).depth >= 2 && cons.get(s).every((c) => LIN.has(c.op) && ok3.get(c))); }
+      return order.filter((s) => s.op === 'mul' && !s.args.some((a) => info.get(a).plain) && ok3.get(s)); };
+    let raw = elideRelin ? elig(levels) : [];
+    if (elideRelin) { const more = levels + 1 <= MAX_LEVELS ? elig(levels + 1) : [];
+      // one more level costs about 1/levels more per operation; a relin costs several operations' worth
+      if (more.length > raw.length && (elideRelin === true || (more.length - raw.length) * 3 >= order.length / levels)) { levels++; raw = more; } }
+    for (const s of order) s.raw = raw.includes(s); }
   if (levels > MAX_LEVELS) throw new Error(`program needs ${depth} levels of depth; at most ${MAX_LEVELS - 1} fit (N = 2^14, 128-bit security). Split it, or refresh through the key holder.`);
   for (const s of order) if (!['ohmap', 'ohmapoh', 'oh2', 'ohgen'].includes(s.op) && s.args.some((a) => a.onehot)) throw new Error('internal: one-hot value used directly');
   const plan = { levels, depth, usesSum, order, info, outs: out.args, multi, arity: inputs.length, plainInputs: [...plainSet], onehot: Object.fromEntries([...oh].map(([i, d]) => [i, [d.lo, d.hi]])) };
@@ -340,7 +353,7 @@ class LServer {
         const b = a[0].bcast && a[1].bcast; return { blocks: each(b ? 1 : nb, (i) => fn(c, blk(a[0], i), blk(a[1], i))), bcast: b }; }
       case 'mul': {
         if (a[0].plain || a[1].plain) { const [e, p] = a[0].plain ? [a[1], a[0]] : [a[0], a[1]]; return { blocks: each(nb, (i) => n.lMulPlain(c, blk(e, i), p.plain[i])), bcast: false }; }
-        const b = a[0].bcast && a[1].bcast; return { blocks: yield each(b ? 1 : nb, (i) => ['lMul', c, blk(a[0], i), blk(a[1], i), this.evk]), bcast: b }; }
+        const b = a[0].bcast && a[1].bcast; return { blocks: yield each(b ? 1 : nb, (i) => (s.raw ? ['lMulRaw', c, blk(a[0], i), blk(a[1], i)] : ['lMul', c, blk(a[0], i), blk(a[1], i), this.evk])), bcast: b }; }
       case 'scale': return { blocks: a[0].blocks.map((x) => { const y = n.lMulScalar(c, x, s.extra); return Math.abs(s.extra) > 1 ? n.lModSwitch(c, y) : y; }), bcast: a[0].bcast };
       case 'addc': return { blocks: a[0].blocks.map((x) => n.lAddPlain(c, x, this.#const(s.extra))), bcast: a[0].bcast };
       case 'lut': return { blocks: yield a[0].blocks.map((x) => ['lLut', c, x, s.extra.lo, s.extra.vals, this.evk]), bcast: a[0].bcast };
