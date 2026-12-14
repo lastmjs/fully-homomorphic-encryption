@@ -41,6 +41,18 @@ fn main() {
         t_ntt * 1e6, t_intt * 1e6, t_mac * 1e6, t_add * 1e6);
     println!("per-limb per-coefficient cycles @3GHz: ntt={:.1} mulacc={:.2} add={:.2}",
         t_ntt * ghz / n as f64, t_mac * ghz / n as f64, t_add * ghz / n as f64);
+    // 31-bit primes (AVX2 has a native 32x32->64 multiply)
+    {
+        let p32 = primes(31, n, 1)[0] as u32;
+        let plan32 = tfhe_ntt::prime32::Plan::try_new(n, p32).expect("plan32");
+        let mut a32: Vec<u32> = (0..n as u32).map(|i| i.wrapping_mul(2654435761) % p32).collect();
+        let b32: Vec<u32> = (0..n as u32).map(|i| (i * 40503 + 7) % p32).collect();
+        let mut acc32 = vec![0u32; n];
+        let t1 = time(reps, || plan32.fwd(&mut a32));
+        let t2 = time(reps, || plan32.mul_accumulate(&mut acc32, &a32, &b32));
+        println!("31-bit prime {p32}: ntt={:.1}us ({:.1} cyc/coeff) mulacc={:.1}us ({:.2} cyc/coeff); per modulus bit vs 50-bit: ntt x{:.2}",
+            t1 * 1e6, t1 * ghz / n as f64, t2 * 1e6, t2 * ghz / n as f64, (t1 / 31.0) / (t_ntt / 50.0));
+    }
     println!("\nell | ct add | pt-scalar mul | ct mul+relin (hybrid, dnum=3)  -- cycles per slot (slots={slots})");
     for ell in [2usize, 4, 8, 16, 24] {
         let l = ell as f64;

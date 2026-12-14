@@ -41,3 +41,11 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 - Scalar TFHE word ops: ≈ 10⁹–10¹⁰×.
 - Packed BGV, per slot: add ≈ 10–30×, plaintext mul ≈ 40–90×, ct mul ≈ 10³×, before refresh.
 - **For packed word arithmetic, add and scalar ops are already near the 10–100× rung.** The gap to near-native is carried by (i) ct-ct multiplications (≈ 10³) and (ii) refresh.
+
+## 31-bit vs 50-bit RNS primes on AVX2
+| Prime | NTT, cycles per coefficient | Mul-acc, cycles per coefficient |
+|---|---|---|
+| 31-bit | 10.9 | 1.89 |
+| 50-bit | 27.3 | 6.0 |
+
+**Per bit of modulus**, 31-bit primes are 0.65× the NTT cost and 0.5× the mul-acc cost. Since one level costs ≈ 26–30 bits, a **31-bit limb is about one level**, which makes it the natural unit. Projected ct-mul+relin at an equivalent modulus: ≈ 0.6× the 50-bit figures, i.e. **≈ 1.8·10³ cycles per slot for 4 levels of headroom.**
