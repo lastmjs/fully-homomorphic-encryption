@@ -203,11 +203,15 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     const b = v.base, n = b.hi - b.lo + 1;
     if (n > MAX_TABLE) return radixTable(redigit(b), v.f);
     // a wide table (about 2 sqrt(n) products, deep) vs digits: free for a raw input (the client encodes them), else a refresh
-    if (n > 32 && !b.sym.onehot) { const lutCost = 2 * Math.ceil(Math.sqrt(n)); const r = redigit(b);
+    if (n > (b.sym.op === 'input' ? 4 : 32) && !b.sym.onehot) { const lutCost = 2 * Math.ceil(Math.sqrt(n)); const r = redigit(b);
       const reCost = (b.sym.op === 'input' ? 0 : REFRESH) + estR(r, v.f); if (reCost < lutCost) return radixTable(r, v.f); }
     if (n > MAX_TABLE) throw new FheError(`a comparison or function of an encrypted value in [${b.lo}, ${b.hi}] needs a table of ${n} entries (at most ${MAX_TABLE}). Narrow its range (input ranges, or Math.min/Math.max to clamp first)`);
     const vals = []; for (let x = b.lo; x <= b.hi; x++) { const r = num(v.f(x)); if (!Number.isInteger(r)) throw new FheError(`a function of an encrypted value gave ${r} for input ${x}: only integers can be encrypted (use Math.floor/Math.round)`); vals.push(r); }
     if (vals.every((r) => r === vals[0])) return vals[0]; // constant function: no table needed
+    // affine on the domain (always so for two values, e.g. booleans): a scale and a constant, no table
+    if (vals.length >= 2) { const sl = vals[1] - vals[0]; if (vals.every((r, i) => r === vals[0] + sl * i)) { const c0 = vals[0] - sl * b.lo;
+        const lo2 = Math.min(vals[0], vals[vals.length - 1]), hi2 = Math.max(vals[0], vals[vals.length - 1]);
+        if (sl === 1 && c0 === 0) return b; return mk(sl === 1 ? b.sym.add(c0) : c0 ? b.sym.mul(sl).add(c0) : b.sym.mul(sl), lo2, hi2, 'affine'); } }
     const lo = Math.min(...vals), hi = Math.max(...vals);
     if (vals.every((r, i) => r === b.lo + i)) return b; // identity
     return mk(b.sym.lut(b.lo, b.hi, (x) => vals[x - b.lo]), lo, hi, 'table');
@@ -264,7 +268,10 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
       const a = af(), b = bf(); const l = lazy([c, a, b], (x, y, z) => (x ? y : z)); if (l !== null) return l;
       // different bases: cond as 0/1, then b + cond * (a - b)
       const cc = force(lazy([c], (x) => (x ? 1 : 0))); if (isNum(cc)) return cc ? a : b;
-      return h.op('+', h.op('*', cc, h.op('-', force(a), force(b))), force(b)); },
+      const fa = force(a), fb = force(b); const r = h.op('+', h.op('*', cc, h.op('-', fa, fb)), fb);
+      // the result is a or b: its range is the union (the arithmetic range is wider and would cost wider tables later)
+      if (r instanceof E) { const lr = (v) => (isNum(v) ? [num(v), num(v)] : [v.lo, v.hi]); const [al, ah] = lr(fa), [bl, bh] = lr(fb); return new E(r.sym, Math.min(al, bl), Math.max(ah, bh)); }
+      return r; },
     div(mode, a, b) { if (!isSym(a) && !isSym(b)) return Math[mode](a / b); if (isSym(b)) throw new FheError('dividing by an encrypted value is not supported');
       return lazy([a, b], (x, y) => Math[mode](x / y)); },
     call(f, args) { if (typeof f !== 'function') throw new FheError('calling a non-function');
