@@ -1,0 +1,50 @@
+// Ergonomic JS layer over fhe31.node. Single-user model: the same process (or the key holder) creates a
+// Client to encrypt/decrypt; a Server needs no key and works on EncryptedArray values or their bytes.
+//
+//   const { Client, Server } = require('./index.js');
+//   const client = new Client();
+//   const x = client.encrypt([1, 2, 3]), y = client.encrypt([4, 5, 6]);
+//   const server = new Server();
+//   const r = server.dot(x, y);              // EncryptedScalar (degree 2, slots sum to the answer)
+//   client.decrypt(r)                         // -> 32
+//
+// Values are integers modulo the build's plaintext modulus (65537 by default), returned centered.
+const native = require('./fhe31.node');
+let inited = false;
+function init() { if (!inited) { native.init(); inited = true; } }
+
+class EncryptedArray {
+  constructor(handle, length, fresh = false) { this.handle = handle; this.length = length; this.fresh = fresh; }
+  toBytes() { return this.fresh ? native.serializeSeeded(this.handle) : native.serialize(this.handle); }
+  static fromBytes(buf, seeded) {
+    init(); const h = seeded ? native.deserializeSeeded(buf) : native.deserialize(buf);
+    return new EncryptedArray(h, undefined, false);
+  }
+}
+class EncryptedScalar { constructor(handle) { this.handle = handle; } toBytes() { return native.serialize(this.handle); } }
+
+const toInt32 = (v) => (v instanceof Int32Array ? v : Int32Array.from(v));
+
+class Client {
+  constructor() { init(); }
+  encrypt(values) { const a = toInt32(values); return new EncryptedArray(native.encrypt(a), a.length, true); }
+  decrypt(enc) {
+    if (enc instanceof EncryptedScalar) return native.decryptTotal(enc.handle);
+    const out = native.decrypt(enc.handle); return enc.length === undefined ? out : out.subarray(0, enc.length);
+  }
+}
+
+class Server {
+  constructor() { init(); }
+  add(a, b) { return new EncryptedArray(native.add(a.handle, b.handle), a.length); }
+  mul(a, b) { return new EncryptedArray(native.mul(a.handle, b.handle), a.length); }
+  scale(a, k) { return new EncryptedArray(native.mulScalar(a.handle, k), a.length); }
+  shift(a, k) { return new EncryptedArray(native.addScalar(a.handle, k), a.length); }
+  affine(a, k, c) { return new EncryptedArray(native.affine(a.handle, k, c), a.length); }
+  mulPlain(a, p) { return new EncryptedArray(native.mulPlain(a.handle, toInt32(p)), a.length); }
+  addPlain(a, p) { return new EncryptedArray(native.addPlain(a.handle, toInt32(p)), a.length); }
+  sum(a) { return new EncryptedScalar(native.sum(a.handle)); }
+  dot(a, b) { return new EncryptedScalar(native.dot(a.handle, b.handle)); }
+}
+
+module.exports = { Client, Server, EncryptedArray, EncryptedScalar };
