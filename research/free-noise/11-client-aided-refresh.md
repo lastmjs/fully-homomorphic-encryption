@@ -42,3 +42,16 @@ Profiling `encrypt_block` (ns per slot, ℓ = 3) went from 119 to 70:
 Decryption: Garner reconstruction used heap vectors and divisions per coefficient: 138 → 57 ns per element.
 
 Net effect: refresh (decrypt + re-encrypt) went from 265 to **135 ns per element**.
+
+## When refresh is worth it (honest accounting)
+A refresh costs the client ≈ 135 ns per refreshed element. Native computation is ≈ 1 ns per element per op. So:
+- **Refreshing data-sized vectors is self-defeating** if the client could simply hold the data. The client would spend more CPU refreshing than computing the answer itself. The x¹⁶ and (x·y)⁸ demos show the *mechanism*, not a sensible workload.
+- **Refresh pays when the refreshed state is small relative to the server's data:**
+  - model parameters or other iterative state (d values per round against n·d of data);
+  - aggregates;
+  - the client's query vector.
+
+  The server does O(n·d) work; the client does O(d) work per round.
+- It also pays when the client *can't* hold the data: it was uploaded once and deleted locally, or it's too large for the client. Even then, client work per refreshed element must be weighed against simply downloading the data.
+
+**Design rule for the planner (future work):** prefer refresh points on low-dimensional values (after reductions, on broadcast parameters). Restructure programs so that large vectors stay at degree ≤ capacity: sufficient statistics, one multiplicative level over the data, and the rest on the client.
