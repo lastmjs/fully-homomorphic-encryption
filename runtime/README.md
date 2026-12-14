@@ -26,6 +26,17 @@ Two Node.js N-API addons. They have the same API shape, except that `fhe31` retu
 | a·x + b, scalars as two ops | 23× | two passes, two allocations |
 | a·x + b, plaintext arrays a, b | 42× | re-encodes the plaintexts each call |
 
+**Two limbs (`BGV_FEATURES=ell2 ./build31.sh`, logQ ≈ 62), n = 2^22, end-to-end from JS, all verified correct:**
+| Workload | vs warmed Node loop |
+|---|---|
+| encrypted sum | **3.8×** |
+| encrypted · encrypted dot product | **2.5×** |
+| encrypted + encrypted | **5.7×** |
+| encrypted × encrypted (elementwise) | **8.8×** |
+| 3·x + 7 (fused) | **8.4×** |
+| 3·x + 7 (two scalar ops) | 13× |
+| a·x + b with plaintext arrays | 32× (plaintext re-encoded every call) |
+
 All results are verified equal to plain JS (mod t). Tests: `cargo test --release --offline` in `bgv31/`.
 
 **Why elementwise ops sit at ≈ 9–13×.** A ciphertext slot occupies 2 parts × 3 limbs × 4 B = 24 B, against 4 B for an Int32. `add` moves ≈ 144 B per element (two inputs, one output) in 12.9 ms at 2^20, which is ≈ 11.6 GB/s: memory bandwidth. **For streaming elementwise ops the floor is the ciphertext expansion, 2·logQ / log t ≈ 11.6× here,** not the arithmetic.
