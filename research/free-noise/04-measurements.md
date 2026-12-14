@@ -106,3 +106,19 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 - **Encrypted × encrypted is ≈ 10³×** even without refresh. BFV multiplication (scale-invariant tensoring with base extension) is costlier than BGV/CKKS; the bench-h1 BGV estimate is ≈ 3·10³ cycles per slot ≈ 10³×.
 - **Native baselines are auto-vectorized loops (≈ 0.3 ns per element).** Against scalar JS (Node) the ratios would be ≈ 3–10× smaller. For the "Node app" goal, linear workloads are ≈ 10–30× slower than plain JS today.
 - Multithreading barely helps at this size (memory-bound, and OpenFHE parallelizes within operations).
+
+
+### Against plain Node.js v24 (JS arrays, n = 2^20, same machine)
+| Workload | Node.js | FHE (OpenFHE BFV, 1 thread) | **Slowdown vs Node** |
+|---|---|---|---|
+| sum | 3.71 ms | 29.8 ms | **8×** |
+| affine | 1.76 ms | 103.2 ms | **59×** |
+| dot | 8.91 ms | 47.9 ms | **5×** |
+| mul | 2.31 ms | 1388.8 ms | **603×** |
+
+**Measured, for the "Node app" goal:**
+- sum ≈ 8×, dot product with plaintext weights ≈ 5× (already near-native);
+- affine map ≈ 59×;
+- encrypted × encrypted ≈ 600×.
+
+Linear and aggregate JS workloads on encrypted data are **within 10× of plain Node today**, before any refresh is needed. The affine number is library overhead: plaintext-scalar multiplication through a full plaintext encoding.
