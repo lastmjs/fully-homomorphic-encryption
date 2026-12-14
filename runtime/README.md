@@ -109,3 +109,12 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
   - 2.9 µs per element end to end at n = 2^16, counting input upload, HTTP and refreshes;
   - refresh traffic 36 B per element down (degree 2) and 12 B per element up (seeded).
 - **Security reminder:** the client must refresh *unconditionally* and must not reveal failures (see the CCA note above).
+
+## Encrypted linear regression (`examples/regression.js`)
+- The server computes XᵀX and Xᵀy as encrypted dot products: one multiplicative level, exact to ≈ 2^60 via CRT. The client decrypts (d+1)(d+2)/2 + (d+1) numbers and solves the normal equations.
+- **Measured** at n = 2^18, d = 6 (+ intercept): 35 encrypted dots.
+  - The statistics are bit-exact against BigInt, and the fitted weights match the true ones to 3 decimals.
+  - Server: **15.9×** a warmed plain-JS computation of the same statistics.
+  - Why: two CRT primes × ≈ 4–5× per ℓ = 3 dot, and each dot re-reads both columns from memory.
+  - Levers: a batched Gram kernel reading each block once (cuts memory traffic ≈ D/2×), and a single prime when the totals fit in 30 bits.
+- This is the workload shape where FHE is closest to native: big data on the server, one multiplicative level, and small sufficient statistics returned to the key holder.
