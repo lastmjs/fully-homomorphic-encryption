@@ -58,3 +58,5 @@ Composed per-slot costs (32768 slots), in cycles per slot:
 | Dumezy–Alexandru–Polyakov et al. (2025/1301) | 16-bit LUT | 47.5× amortized speedup over AKP |
 
 **So a non-polynomial operation (comparison, branch) costs ≈ 10⁶× native, amortized.** This is the bottleneck for branchy code (the door-2 regime in note 05).
+
+**Polynomial-sign alternative (estimate).** A comparison on packed CKKS/BGV data via a composite minimax sign polynomial (Lee et al.) uses, for 8–16-bit inputs, depth ≈ 10–14 and ≈ 15–25 non-scalar multiplications. At ≈ 2–3·10³ cycles per slot each, that is **≈ 5·10⁴ cycles per slot plus the refresh share: ≈ 10⁴–10⁵× native.** It beats the 0.75 ms LUT figure when only comparisons, not arbitrary LUTs, are needed.
