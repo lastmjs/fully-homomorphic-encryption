@@ -131,3 +131,13 @@ Instead of hidden order, use a cyclic G of **known** order N = q₁·q₂ with h
 - (a) composite-order pairing groups have e: G × G → G_T ≅ μ_N ⊂ F_{p^k}^*. The missing piece is an efficient isomorphism μ_N → G, i.e., pairing inversion or a DL-type map. Believed hard.
 - (b) Orlandi-type square-zero extensions are ruled out by L6.
 - (c) Open: structures of known composite order where multiplication of exponents is *native*. In additive Z_N it is native but DL is trivial. Can DL be made hard in a ring of known order through an encoding that keeps both + and × public? That is exactly a **"ring with hard DL and known characteristic N"**: a one-way encoding of the ring Z_N with public ring operations. Generic hardness then rests on factoring.
+
+### 7.1 Notes on (c), a one-way encoding of Z_N with public + and ×
+- **Iso is free, DL is the point.** Any ring of order N and characteristic N is Z_N, and k ↦ k·Enc(1) (double-and-add) computes the isomorphism forward. So the object is exactly **a cyclic additive group of order N with hard DL plus a native multiplication.**
+- **"One native operation" principle.**
+  - Elements as residues: + and × both native, DL trivial.
+  - Elements as gˣ: + native, × = CDH.
+  - Elements as Zech exponents a (x = gᵃ): × native (add exponents), but + needs the Zech log Z(k) = log_g(1 + gᵏ), which is DL.
+  - Every natural encoding makes exactly one operation native. **Route B′ needs an encoding in which both are native and decoding is hard.**
+- **Parameter bound from B3 (Boneh–Lipton; Maurer–Raub).** If such an encoding existed, a generic attacker could still recover x mod p by running Maurer's DL-from-CDH reduction with auxiliary elliptic curves over Z_N, hoping E(F_p) is smooth. That is ECM-like, cost about L_p[1/2, √2]. So the prime factors of N need p ≳ 2^1024 for ≈ 2^139 security (estimate: ln p ≈ 710, √(ln p · ln ln p) ≈ 68.3, so e^{96.6}). This is compatible with RSA-3072-type moduli.
+- **Linear-algebra caveat.** Kernels over Z_N are computable without factoring (Howell form). So eigenvector or linear schemes over Z_N fail even when the plaintext ring is all of Z_N (C7 extended).
