@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Noise-Free FHE: Barriers, an Equivalence, and One Break</title>
+<style>
+@page { size: Letter; margin: 0.9in 0.9in 0.9in 0.9in; }
+body { font-family: Georgia, "Times New Roman", serif; font-size: 11pt; line-height: 1.45; color:#111; }
+h1 { font-size: 20pt; margin: 0 0 4pt 0; }
+h2 { font-size: 14pt; margin-top: 18pt; border-bottom: 1px solid #999; }
+h3 { font-size: 12pt; margin-top: 12pt; }
+.sub { color:#444; margin-bottom: 14pt; }
+.box { border-left: 3px solid #335; background:#f3f4f8; padding: 6pt 10pt; margin: 8pt 0; }
+.thm { border-left: 3px solid #a33; background:#fbf3f3; padding: 6pt 10pt; margin: 8pt 0; }
+table { border-collapse: collapse; width: 100%; font-size: 10pt; margin: 6pt 0; }
+th, td { border: 1px solid #aaa; padding: 3pt 5pt; vertical-align: top; text-align: left; }
+th { background: #e8e8ee; }
+code { font-family: "DejaVu Sans Mono", monospace; font-size: 9.5pt; }
+.small { font-size: 9.5pt; color:#333; }
+</style></head><body>
+
+<h1>Noise-Free FHE: Barriers, an Equivalence, and One Break</h1>
+<div class="sub">Research report, 14 December 2026. The source notes are research/noise-free/01–12 in this repository. Status tags: <b>[proved]</b> means a proof or proof sketch is given here. <b>[cited]</b> means taken from the literature, at abstract level unless marked otherwise. <b>[heuristic]</b> means an argument that is not a complete proof.</div>
+
+<h2>1. The question</h2>
+<p>Every practical fully homomorphic encryption (FHE) scheme hides data with <i>noise</i>: small random errors that grow with each operation. Before the noise grows too large, it has to be reset by <i>bootstrapping</i>. Bootstrapping is why FHE runs about a million times slower than plain computation. A <b>noise-free</b> scheme would let encrypted operations be ordinary algebra. If those operations were cheap, encrypted programs could run at close to native speed.</p>
+<p>The goal was to find a noise-free FHE scheme I could not break. This report records where that search stands. Every family of constructions I tried is either broken or reduces to one precisely stated missing object. That object is a recognized open problem.</p>
+
+<h2>2. Main results</h2>
+
+<div class="thm"><b>Proposition 1 (compact means finite) [proved].</b> If ciphertexts have at most s bits and are closed under the homomorphic operations, then the structure they generate has at most 2<sup>s</sup> elements. So infinite groups (hyperbolic, automaton, Thompson-type groups) cannot be the ciphertext space of a compact scheme.</div>
+
+<div class="thm"><b>Theorem 7 (a deterministic scheme has at most n keys) [proved].</b> Let ciphertexts be n-bit strings, let P be a public deterministic gate, and let D be a decryption map with D(P(x,y)) = NAND(D(x),D(y)) exactly. Then there are at most n distinct decryption maps D.<br>
+<i>Proof idea.</i> The two-element NAND algebra is primal. By Foster's theorem, the image of the ciphertext algebra under all decryption maps is a power 2<sup>j</sup>, so j ≤ n.<br>
+<i>Meaning.</i> Security can't come from a large key space. It has to come from the hardness of computing a structure that the public gate already determines, the way factoring works.</div>
+
+<div class="thm"><b>Theorem 10 (noise that never grows is uniform on a hidden subgroup) [proved; uses Kawada–Itô].</b> Suppose XOR is the group operation, and adding two encryptions of 0 always yields a <i>fresh</i> encryption of 0. Then encryptions of 0 are uniform on a subgroup H.<br>
+<i>Meaning.</i> "Free noise" without bootstrapping is the same thing as a hidden-subgroup scheme. Lattice noise is the opposite case.</div>
+
+<div class="thm"><b>Theorem 11 (unbounded additions need hidden subgroup structure) [proved].</b> Suppose ciphertexts are explicit elements of a public finite abelian group, such as Z<sub>q</sub><sup>k</sup>, and stay correct under any number of additions. Then the scheme is insecure. Encryptions of 0 generate a subgroup H that contains no encryption of 1, and Smith normal form computes H.<br>
+<i>Meaning.</i> This explains why lattice noise must grow. It also gives the only two escapes:
+<ul>
+<li><b>hidden subgroup structure with hard discrete log</b>, as in Goldwasser–Micali, Paillier, class groups and BGN;</li>
+<li><b>a refresh step</b>, which is bootstrapping.</li>
+</ul></div>
+
+<div class="thm"><b>Theorem 12 (Weil obstruction) [proved sketch].</b> If decryption is a multiplicative character mod a hidden prime, as in quadratic residuosity, then low-degree polynomial gates act on plaintexts only through the group law. That gives XOR, never AND.</div>
+
+<div class="thm"><b>Proposition 9 (composition-form obstruction) [proved over large fields; heuristic over F<sub>2</sub>].</b> Suppose the AND gate is a quadratic map whose top part is bilinear. Then the top-degree form of D is a form that permits composition. By Schafer and McCrimmon, such forms are norms of separable alternative algebras, which can be decomposed algorithmically.</div>
+
+<div class="thm"><b>Theorem 13 (algebraic encodings, after Weierstrass) [proved sketch].</b> Encodings with an algebraic addition law come from commutative algebraic groups. There are three cases:
+<ul>
+<li><b>Additive.</b> The encoding is polynomial, and interpolation inverts it (lemma L7, §4).</li>
+<li><b>Multiplicative or elliptic.</b> Multiplying hidden values requires solving CDH, and no algebraic multiplication law exists, by rigidity.</li>
+</ul>
+So <b>no algebraic encoding supports both addition and multiplication while keeping extraction hard.</b></div>
+
+<div class="thm"><b>Proposition 2 and Barcau–Pașol [proved sketch / cited].</b> Unique-encoding group schemes and commutative ring schemes fall to quantum period finding and black-box group algorithms. Strong noise-free schemes of this shape can have classical security at most.</div>
+
+<h2>3. The equivalence: what remains open</h2>
+<div class="box">
+<b>Route B′ (reduction) [proved].</b> Let G be cyclic of known order N = q<sub>1</sub>q<sub>2</sub> with the factors hidden. Encode a bit b as g<sup>x</sup>, where x ≡ b (mod q<sub>2</sub>) and x mod q<sub>1</sub> is random. Suppose there is an efficient public map e(g<sup>x</sup>, g<sup>y</sup>) = g<sup>xy</sup> (a self-bilinear map). Then:
+<ul>
+<li>AND is e;</li>
+<li>XOR is x + y − 2xy, computed with e and group products;</li>
+<li>decryption compares c<sup>q<sub>1</sub></sup> with 1;</li>
+<li>this gives <b>exact, compact, unbounded-depth FHE</b> with no noise.</li>
+</ul>
+<b>Generic security [heuristic proof].</b> In the generic ring model, deciding the bit requires a nontrivial factor of N.<br>
+<b>The missing object.</b> A cyclic group of squarefree composite order with <b>easy CDH and hard discrete log</b>. Equivalently: secure ring-homomorphic encryption over Z<sub>N</sub>, or a self-bilinear map without auxiliary input.<br>
+<b>Status.</b>
+<ul>
+<li>Open even assuming indistinguishability obfuscation (iO) (Yamakawa et al. 2018; Altuğ–Chen 2019).</li>
+<li>Not excluded generically: Altmann–Jager–Rupp reduce black-box extraction to factoring.</li>
+<li>Orlandi (2026) gives easy CDH with hard DL for order p², through a square-zero extension. Lemma L6 shows that mechanism can never hide a bit. Squarefree order has no nilpotent part, so a different mechanism is needed.</li>
+</ul>
+</div>
+
+<p>Every other route I examined leads either to this object or to a refresh step:</p>
+<ul>
+<li>non-solvable groups with Barrington-style AND, through the funnel argument (note 05);</li>
+<li>deterministic multivariate gates (Proposition 9 and the dimension-count attack);</li>
+<li>lift-back constructions (pairings, Heisenberg groups, quadratic functional encryption);</li>
+<li>relaxations: slow ciphertext growth (Gromov), secret-key use, leveled depth, sparse correctness sets.</li>
+</ul>
+
+<h2>4. A concrete break: Hriljac's multilinear maps (arXiv 2011.03779)</h2>
+<p><b>The construction.</b> Hriljac encodes Z<sub>p</sub> as the points of a hidden rational curve θ(ρ(line)), where θ is a secret tame automorphism. The group law and a k-linear map are published as polynomials. If the target group is set equal to the source group, this becomes a public, noise-free ring encoding of F<sub>p</sub>. That would immediately give noise-free FHE.</p>
+<p><b>The attack [proved, implemented].</b> Each coordinate of t ↦ θ(ρ(t)) is a univariate polynomial of degree e ≤ d<sup>n−1</sup>.</p>
+<ol>
+<li>Use the public group law to compute e+1 known multiples k·P<sub>0</sub>.</li>
+<li>Interpolate each coordinate from those multiples.</li>
+<li>Root-find on the challenge to recover the discrete log.</li>
+</ol>
+<p>The public law has degree at least e, so the attack runs in time polynomial in the size of the public key.</p>
+<table>
+<tr><th>p</th><th>n</th><th>d</th><th>degree e</th><th>result</th></tr>
+<tr><td>1801 (the paper's example size)</td><td>3</td><td>2</td><td>4</td><td>discrete log recovered</td></tr>
+<tr><td>2<sup>31</sup>−1</td><td>4</td><td>2</td><td>8</td><td>recovered</td></tr>
+<tr><td>2<sup>61</sup>−1</td><td>5</td><td>2</td><td>16</td><td>recovered</td></tr>
+</table>
+<p class="small">Code: research/noise-free/attacks/hriljac_interpolation.py. I found no earlier cryptanalysis of this paper, but my search was limited.</p>
+
+<h2>5. Candidates tried and broken</h2>
+<table>
+<tr><th>#</th><th>Candidate</th><th>Attack</th></tr>
+<tr><td>C1</td><td>Class group extended by C<sub>2</sub></td><td>Solvable: no AND gate is possible (Nuida)</td></tr>
+<tr><td>C2</td><td>Wreath product of a class group with A<sub>5</sub></td><td>Power and commutation law test (L1)</td></tr>
+<tr><td>C3</td><td>Product action of A<sub>5</sub> × A<sub>5</sub> with secret relabeling</td><td>Block-system algorithms (L2)</td></tr>
+<tr><td>C4a</td><td>Möbius action of PSL<sub>2</sub>(Z/N)</td><td>tr²/det − 4, then gcd (L3)</td></tr>
+<tr><td>C5</td><td>A<sub>5</sub> × abelian group of hidden order</td><td>Commutators remove the abelian part</td></tr>
+<tr><td>C6</td><td>Isotopes with one-way twists</td><td>Medial law (L4)</td></tr>
+<tr><td>C7</td><td>Eigenvector schemes over Z<sub>N</sub></td><td>Reduce modulo the plaintext modulus, then linear algebra (L5, Howell form)</td></tr>
+<tr><td>C8, C9</td><td>Chebyshev and module encodings</td><td>Multiplication is CDH</td></tr>
+<tr><td>C10</td><td>Rivest–Adleman–Dertouzos style over Z<sub>N</sub></td><td>gcd and resultants</td></tr>
+<tr><td>C11</td><td>Multivariate quadratic gate</td><td>Proposition 9, rank-1 MinRank, linearization</td></tr>
+<tr><td>C12</td><td>Galois action on class groups</td><td>Addition needs Zech logarithms, i.e. DL</td></tr>
+<tr><td>R4</td><td>Sparse hidden embedding</td><td>Dimension count: the embedded set has quadratic equations that linearization finds</td></tr>
+<tr><td>Hriljac</td><td>Affine-automorphism curve groups</td><td>Univariate interpolation (L7)</td></tr>
+</table>
+
+<h2>6. What exists, and the two open doors</h2>
+<ul>
+<li><b>Noise-free FHE that cannot be broken under standard assumptions exists, but it is impractical.</b> CLTV (TCC 2015) combines probabilistic iO with ElGamal, using iO built from LPN, SXDH and local PRGs (Jain–Lin–Sahai 2021). It is classical only and astronomically slow.</li>
+<li><b>FHE whose noise never accumulates exists and is practical.</b> TFHE gate bootstrapping is a class-preserving re-randomizing gate (note 06). It costs about 10 ms per gate on one CPU core.</li>
+</ul>
+<p>The two open doors:</p>
+<ol>
+<li><b>An efficient group of squarefree composite order with easy CDH and hard DL.</b> This would give fast, strong noise-free FHE that is classically secure.</li>
+<li><b>A much cheaper refresh step than blind rotation.</b> This would give fast "free-noise" FHE that can be post-quantum.</li>
+</ol>
+<p class="small">Many citations are from abstracts or search summaries. Several key PDFs (on ePrint) were not reachable from this environment. Items marked [cited] should be checked against the full papers before publication.</p>
+</body></html>
