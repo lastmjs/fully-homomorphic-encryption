@@ -14,7 +14,7 @@
 ## Cost per slot (BGV/CKKS with N = 2^16, S = 2^15, ℓ limbs)
 - Step 1: n·ℓ·N / S word operations per slot = n·ℓ·2 ≈ 630·4·2 ≈ **5·10³**. These are scalar×vector operations, which vectorize well.
 - Step 2: ≈ 6 ciphertext multiplications per slot ≈ 6·ℓ²·log N ≈ 6·16·16 ≈ **1.5·10³**.
-- Step 3: SlotToCoeff ≈ log N rotations ≈ 16·ℓ²·log N/S·N... ≈ **3·10³**.
+- Step 3: SlotToCoeff with ≈ log N rotation levels (BSGS). Each rotation costs ≈ ℓ²·N·log N word operations per ciphertext, which is ≈ 2ℓ²·log N per slot. Over ≈ 16 levels: ≈ 16·2·16·16 ≈ **8·10³** (skip it if the data stays packed).
 - **Total ≈ 10⁴ word operations per refreshed LWE ciphertext.** At the CKKS-gate record of 17 µs (≈ 5·10⁴ cycles), this model agrees to within the expected constant factors.
 
 ## What it means
