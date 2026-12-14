@@ -48,3 +48,12 @@ These are division-free Montgomery kernels, but not yet fused: about 80 memory p
   - fuse the passes (lift + NTT + accumulate, fold N⁻¹ into constants);
   - lazy relinearization, so sums of products relinearize once;
   - wire `LCt` into the C ABI and the tracer (choosing per node between mod switch, client refresh and relin-free).
+
+## Negative result: mod switching without relinearization (2026-12-14)
+**Idea.** Keep the relin-free ciphertexts (no evaluation key, the single-user model) and manage noise with mod switching alone, hoping each product costs one limb whatever its degree.
+
+**It doesn't help.** Switching a k-part ciphertext adds rounding noise δ_k·s^k / q to the decryption, and ‖s^k‖ grows like N^{k/2}. For x^8 that is ≈ 2^50 or more. Measured (test `relin_free_with_mod_switch`, bench `leveled_bench`):
+- x^8 by three switched squarings fails at 4 limbs and passes at 6. Plain relin-free x^8 needs about 7 limbs, so the limb saving is small.
+- Cost is no better than the relinearized path: x^8 from L = 6 takes 1400 vs 1441 ns per slot. From L = 10 it's 2853 vs 3814.
+
+**Why relinearization matters for depth:** it keeps the parts at 2, so mod-switch noise stays at about t·‖s‖.
