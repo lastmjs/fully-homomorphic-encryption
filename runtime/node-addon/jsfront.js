@@ -17,7 +17,7 @@
 //   if / while on an encrypted condition, or two encrypted values inside one table: refused with a hint
 const acorn = require('acorn');
 const { compileSegmented } = require('./segmented.js');
-const { table, LSym } = require('./leveled.js');
+const { table, LSym, lutDepth } = require('./leveled.js');
 
 const MAX_TABLE = 1025;
 // plaintext moduli tried in order (t = 'auto'): the smallest whose +-(t-1)/2 holds every value of the program
@@ -60,7 +60,9 @@ function rewrite(source) {
   }
   if (!['FunctionExpression', 'ArrowFunctionExpression'].includes(ast.type)) throw new FheError('compileJS: pass a function (function (a, b) { ... } or (a, b) => ...)');
   const params = ast.params.map((p) => { if (p.type !== 'Identifier') throw new FheError('compileJS: parameters must be plain names'); return p.name; });
-  return { code: emit(ast), params };
+  // integer literals: candidate digit bases (x % 97 and Math.floor(x / 97) are separable in base 97)
+  const lits = new Set(); const scan = (n) => { if (!n || typeof n.type !== 'string') return; if (n.type === 'Literal' && Number.isInteger(n.value) && n.value >= 3 && n.value <= 256) lits.add(n.value); for (const c of children(n)) scan(c); }; scan(ast);
+  return { code: emit(ast), params, lits: [...lits] };
 }
 
 // ---------- symbolic values ----------
@@ -93,11 +95,13 @@ const num = (v) => (typeof v === 'boolean' ? +v : v);
 function sepFit(vals, B, n, t, maxP = 8) {
   const U = n * B, pieces = []; let u = 0;
   const md = (x) => ((x % t) + t) % t; const inv = (a) => { let r = 1, b = md(a), e = t - 2; while (e > 0) { if (e & 1) r = (r * b) % t; b = (b * b) % t; e = Math.floor(e / 2); } return r; };
-  const mulm = (a, b) => Number((BigInt(a) * BigInt(b)) % BigInt(t)); // a, b < 2^20: exact in doubles as well, but keep it simple
+  const mulm = (a, b) => (a * b) % t; // a, b < t < 2^20: the product is exact in a double
   while (u < vals.length) { const start = u; const rows = []; // basis rows: { piv, a: Float64Array(U) as residues, y }
     const pivOf = new Map();
     for (; u < vals.length; u++) { const a = new Array(U).fill(0); let x = u; for (let k = 0; k < n; k++) { a[k * B + (x % B)] = 1; x = Math.floor(x / B); } let y = md(vals[u]);
-      for (const rw of rows) { const c = a[rw.piv]; if (!c) continue; for (let i = 0; i < U; i++) if (rw.a[i]) a[i] = md(a[i] - mulm(c, rw.a[i])); y = md(y - mulm(c, rw.y)); }
+      // rows are fully reduced: only the pivots among this point's n features need subtracting
+      for (let k = 0, x2 = u; k < n; k++, x2 = Math.floor(x2 / B)) { const col = k * B + (x2 % B); const ri = pivOf.get(col); if (ri === undefined) continue; const rw = rows[ri]; const c = a[col]; if (!c) continue;
+        for (let i = 0; i < U; i++) if (rw.a[i]) a[i] = md(a[i] - mulm(c, rw.a[i])); y = md(y - mulm(c, rw.y)); }
       let piv = -1; for (let i = 0; i < U; i++) if (a[i]) { piv = i; break; }
       if (piv < 0) { if (y !== 0) break; continue; } // dependent: consistent, or the run ends here
       const ip = inv(a[piv]); for (let i = 0; i < U; i++) if (a[i]) a[i] = mulm(a[i], ip); y = mulm(y, ip);
@@ -107,7 +111,7 @@ function sepFit(vals, B, n, t, maxP = 8) {
     const h = Array.from({ length: n }, () => new Array(B).fill(0)); for (const rw of rows) h[Math.floor(rw.piv / B)][rw.piv % B] = rw.y;
     pieces.push({ start, h }); if (pieces.length > maxP) return null; }
   return pieces; }
-function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4, uploadWeight = 1 }) {
+function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4, uploadWeight = 1, lits = [] }) {
   const check = (lo, hi, what) => {
     if (!wrap && (lo < -HALF || hi > HALF)) throw wrapErr(`${what}: the value may lie in [${lo}, ${hi}], outside +-${HALF} (plaintext modulus ${T}), so it could wrap. Narrow the input ranges, rescale, or pass { wrap: true } for modular arithmetic`);
     return [Math.max(lo, -HALF), Math.min(hi, HALF)]; };
@@ -171,6 +175,10 @@ function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4, uploadWeight
     const vals = []; for (let x = r.lo; x <= r.hi; x++) vals.push(num(f(x)));
     const n = r.digits.length; const pieces = vals.length > 1 && vals.length <= 1 << 16 ? sepFit(vals, r.B, n, T, 6) : null;
     const res = pieces ? { pieces, cost: (pieces.length - 1) * (indCost(n) + 1) } : null; m.set(f, res); return res; };
+  const DEPTH_W = 8; // a level of depth, in products (it enlarges every ciphertext of the segment, and the upload)
+  const layoutDepth = (r, f) => { const n = r.digits.length; const sp = sepOf(r, f), e0 = estR0(r, f);
+    if (sp && sp.cost <= e0) return sp.pieces.length > 1 ? Math.ceil(Math.log2(Math.max(n, 1))) + 1 : 0;
+    if (e0 === 0) return 0; return n <= 3 && e0 >= tableCost(r) ? n - 1 : Math.ceil(Math.log2(Math.max(n, 1))) + 1; };
   const tableCost = (r) => { const n = r.digits.length; return n === 1 ? 0 : n === 2 ? 2 : n === 3 ? 2 * (Math.floor((r.hi - r.lo) / r.B ** 2) + 1) + 1 : Infinity; };
   const piecewiseOk = (r, f) => { const vals = []; for (let x = r.lo; x <= r.hi; x++) vals.push(num(f(x)));
     const pcs = []; let st = 0; while (st < vals.length) { let en = st; if (en + 1 < vals.length) { const sl = vals[en + 1] - vals[en]; en++; while (en + 1 < vals.length && vals[en + 1] - vals[en] === sl) en++; } pcs.push(st); st = en + 1; }
@@ -261,9 +269,11 @@ function makeRuntime({ wrap, maxLength, radix = 16, inputRadix = 4, uploadWeight
     // each uploaded ciphertext (k - 1 per digit) counts uploadWeight products (default 1: ~320 KB vs ~3 ms).
     if ((n > (b.sym.op === 'input' ? 4 : 32) || n > MAX_TABLE) && !b.sym.onehot) {
       const cands = [redigit(b)]; for (const B of [inputRadix, 10]) if (B >= 2 && B < radix) cands.push(redigit(b, b.lo, b.hi, B));
+      // bases from the program's literals (and their divisors' multiples are not tried: a literal is the period of what used it)
+      for (const B of lits) { if (B === radix || B === inputRadix || B === 10) continue; const nd = Math.ceil(Math.log(n) / Math.log(B) - 1e-9); if (nd >= 2 && nd * B <= 512) cands.push(redigit(b, b.lo, b.hi, B)); }
       const ups = (r) => r.digits.reduce((a, d) => a + d.extra.hi - d.extra.lo, 0);
-      let best = null, bc = Infinity; for (const r of cands) { const c = estR(r, v.f) + uploadWeight * ups(r); if (c < bc) { bc = c; best = r; } }
-      const lutCost = n > MAX_TABLE ? Infinity : 2 * Math.ceil(Math.sqrt(n));
+      let best = null, bc = Infinity; for (const r of cands) { const c = estR(r, v.f) + uploadWeight * ups(r) + DEPTH_W * layoutDepth(r, v.f); if (c < bc) { bc = c; best = r; } }
+      const lutCost = n > MAX_TABLE ? Infinity : 2 * Math.ceil(Math.sqrt(n)) + DEPTH_W * lutDepth(n);
       if (best && (b.sym.op === 'input' ? 0 : REFRESH) + bc < lutCost) return radixTable(best, v.f); }
     if (n > MAX_TABLE) throw new FheError(`a comparison or function of an encrypted value in [${b.lo}, ${b.hi}] needs a table of ${n} entries (at most ${MAX_TABLE}). Narrow its range (input ranges, or Math.min/Math.max to clamp first)`);
     const vals = []; for (let x = b.lo; x <= b.hi; x++) { const r = num(v.f(x)); if (!Number.isInteger(r)) throw new FheError(`a function of an encrypted value gave ${r} for input ${x}: only integers can be encrypted (use Math.floor/Math.round)`); vals.push(r); }
@@ -377,14 +387,14 @@ function compileJS(fn, opts = {}) {
 function compileJS1(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, scope = {}, radix = 16, inputRadix = 4, uploadWeight = 1 } = {}) {
   if (!Number.isInteger(radix) || radix < 2 || radix > 64) throw new FheError('radix: 2..64');
   const source = typeof fn === 'function' ? fn.toString() : String(fn);
-  const { code, params } = rewrite(source);
+  const { code, params, lits } = rewrite(source);
   const decl = params.map((p) => { const d = inputs[p]; if (d === undefined) throw new FheError(`input ${p}: declare its range, e.g. inputs: { ${p}: [0, 100] }`); return d; });
   const plainInputs = [], onehot = {};
   decl.forEach((d, i) => { if (d && d.digits) { const [lo, hi] = d.digits; if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo > hi) throw new FheError(`input ${params[i]}: { digits: [lo, hi] }`);
       if (hi - lo >= radix ** 3) throw new FheError(`input ${params[i]}: at most ${radix ** 3} values as digits (3 digits of base ${radix}); pass a larger radix`); return; }
     if (d && d.plain) { if (!Array.isArray(d.plain) || d.plain.length !== 2) throw new FheError(`input ${params[i]}: { plain: [lo, hi] }`); plainInputs.push(i); } else if (d && d.onehot) onehot[i] = d.onehot;
     else if (!Array.isArray(d) || d.length !== 2 || !d.every(Number.isSafeInteger) || d[0] > d[1]) throw new FheError(`input ${params[i]}: a range [lo, hi] of integers`); });
-  const rt = makeRuntime({ wrap, maxLength, radix, inputRadix, uploadWeight });
+  const rt = makeRuntime({ wrap, maxLength, radix, inputRadix, uploadWeight, lits });
   const names = Object.keys(scope).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k) && !['__fhe', 'Math', 'sum'].includes(k));
   const make = new Function('__fhe', 'Math', 'sum', ...names, `"use strict"; return (${code});`); // eslint-disable-line no-new-func
   const user = make(rt.h, rt.M, rt.sum, ...names.map((k) => scope[k]));
