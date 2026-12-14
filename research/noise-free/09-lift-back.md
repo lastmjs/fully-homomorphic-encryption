@@ -21,3 +21,7 @@ Theorem 11 says the XOR half of strong noise-free FHE is solved, and only by hid
 - **Risk:** all known such pairings need the factorization of Δ, which is the trapdoor, and are thus private, not public.
 
 **Next action.** Read up on Rédei symbols and the structure of the 2-part of class groups, to see whether any *public* (factorization-free) bilinear operation on Cl(Δ) exists. If the 4-rank pairing could be computed publicly on encodings, it would give exactly an AND on Goldwasser–Micali-type class-group ciphertexts.
+
+**Result (2026-12-14):** Rédei matrices, which give the 4-rank of Cl(Δ), have entries that are Legendre symbols among the **prime factors of Δ** (Rédei–Reichardt; e.g., arXiv 2608.00387, 1803.02056). So the 2-part pairings are **private** (trapdoor) data, not public operations. **The class-group lift-back is closed** as far as known theory goes.
+
+**Note:** an efficient discrete log *always* leaks a hidden order. A DL oracle on h = g⁻¹ returns x ≡ −1 (mod n), so n | x + 1, and a gcd of a few such values gives n. So "CDH easy, order hidden" needs CDH easy **without** DL easy. No known group has that, and for known order Maurer–Wolf says CDH ≈ DL. This is the precise mathematical gap.
