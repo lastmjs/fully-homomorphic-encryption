@@ -92,7 +92,7 @@ Per slot per useful level:
 
   cost(L) ≈ [ D_b·(D_b + L)² + L·(D_b + L)² ] · log N / L.
 
-The first term (amortized refresh) dominates. Minimizing D_b(D_b + L)²/L over L gives L = D_b/2... More simply, for any L ≥ 1, **cost ≳ D_b² · log N** (taking L ≈ D_b, the cost is ≈ 4·D_b²·log N + (2D_b)²·log N).
+The refresh term D_b(D_b + L)²/L is minimized at L = D_b, where it equals 4D_b². The compute term (D_b + L)² is then also 4D_b². So **cost ≥ 4D_b²·log N for every L**, up to constants. Larger L makes the compute term grow, and smaller L makes the refresh term grow.
 
 With D_b ≈ 12 and log N = 16: **≈ 10⁴ word operations per slot per level.** That matches the measured ≈ 10⁵ cycles above (constants, NTT overheads).
 
