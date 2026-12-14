@@ -21,3 +21,8 @@ Let G = ⟨g⟩ ⊂ E(Z_M) have squarefree order N with hidden factorization (BG
 - **New angle:** ψ need only exist *for a specially constructed curve with trapdoor*, and its evaluation algorithm may be published (obfuscated or structured). That gives "trapdoor pairing inversion": the keyholder knows the factors and builds ψ via CRT, and the published ψ must not leak them. **This is equivalent to the door-1 problem (Route B′) and inherits its iO-hardness status (YYHK).**
 
 **Status:** a reformulation, not a solution. It does link door 1 to an established cryptanalytic problem (pairing inversion), so any future pairing-inversion breakthrough feeds directly into noise-free FHE.
+
+## ψ cannot be algebraic (consistent with Thm 13)
+Take embedding degree 1, so N | p − 1 and G_T = μ_N ⊂ G_m(F_p) and G = E[N] ⊂ E(F_p) (and the same over Z_M via CRT). Any morphism of varieties G_m → E is constant: a rational curve maps to a genus-1 curve only constantly (Riemann–Hurwitz / Lüroth). So **ψ cannot be a rational map.** Restricted to the finite set μ_N, ψ is some function, interpolable by polynomials of degree up to N, which is exponential.
+
+So a Verheul map must be **algorithmic, not algebraic**. That matches Theorem 13 (algebraic encodings fall into the G_a / G_m / elliptic trichotomy) and constraint 1 of note 16. The same argument rules out any "nice formula" ψ. For higher embedding degree, ψ: μ_N ⊂ Res(G_m) → E is likewise constant on the torus component as a morphism (tori are rational), so the conclusion holds for any k.
