@@ -6,3 +6,4 @@ research/free-noise/bgv32/
 *.node
 runtime/bgv31/target/
 *.key
+node_modules/
