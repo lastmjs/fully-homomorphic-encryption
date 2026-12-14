@@ -35,7 +35,12 @@ int main() {
     double f2 = bench([&] { for (size_t c = 0; c < C; c++) { auto r = cc->EvalAdd(cc->EvalMult(X[c], p3), p7); } }, 2);
     double f3 = bench([&] { auto acc = cc->EvalMult(X[0], p3); for (size_t c = 1; c < C; c++) acc = cc->EvalAdd(acc, cc->EvalMult(X[c], p3)); auto s = cc->EvalSum(acc, S); }, 2);
     double f4 = bench([&] { for (size_t c = 0; c < C; c++) { auto r = cc->EvalMult(X[c], Y[c]); } }, 1);
+    double n5 = n3;
+    // W5: encrypted x encrypted dot product, lazy relinearization (tensor only, one relin at the end).
+    double f5 = bench([&] { auto acc = cc->EvalMultNoRelin(X[0], Y[0]); for (size_t c = 1; c < C; c++) acc = cc->EvalAdd(acc, cc->EvalMultNoRelin(X[c], Y[c])); acc = cc->Relinearize(acc); auto s = cc->EvalSum(acc, S); }, 1);
+    // W6: same with relinearization after every product.
+    double f6 = bench([&] { auto acc = cc->EvalMult(X[0], Y[0]); for (size_t c = 1; c < C; c++) acc = cc->EvalAdd(acc, cc->EvalMult(X[c], Y[c])); auto s = cc->EvalSum(acc, S); }, 1);
     auto row = [](const char* name, double f, double nat) { printf("%-28s fhe=%9.1f ms native=%8.3f ms slowdown=%9.0fx\n", name, f * 1e3, nat * 1e3, f / nat); };
-    row("W1 sum", f1, n1); row("W2 affine 3x+7", f2, n2); row("W3 dot with plain weights", f3, n3); row("W4 ct*ct elementwise", f4, n4);
+    row("W1 sum", f1, n1); row("W2 affine 3x+7", f2, n2); row("W3 dot with plain weights", f3, n3); row("W4 ct*ct elementwise", f4, n4); row("W5 ct.ct dot, lazy relin", f5, n5); row("W6 ct.ct dot, eager relin", f6, n5);
     return 0;
 }

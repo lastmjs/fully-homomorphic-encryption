@@ -135,3 +135,13 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - BGV multiplication is 1.8× faster than BFV here: **0.72 µs ≈ 2.2·10³ cycles per slot**, matching the bench-h1 primitive model (≈ 3·10³).
 - Linear operations are slower because OpenFHE picked a larger N for BGV's modulus-switching chain.
 - **Best of both today:** linear ≈ 5–8× vs Node (BFV), ct × ct ≈ 330× vs Node (BGV).
+
+### Lazy vs eager relinearization (encrypted · encrypted dot product, n = 2^20, 1 thread)
+| Scheme | Eager relin | Lazy relin (one at end) | Gain | Lazy vs Node dot (8.9 ms) |
+|---|---|---|---|---|
+| BFV | 1445 ms | 1112 ms | 1.3× | 125× |
+| BGV | 831 ms | **368 ms** | **2.3×** | **41×** |
+
+- BGV tensor-only costs ≈ 0.35 µs ≈ 10³ cycles per slot, against a primitive model of ≈ 10² (4ℓ pointwise mul-accs). The remaining ≈ 10× is library overhead (memory traffic, per-op allocation, scale management), which a purpose-built runtime would target.
+- BFV's tensor needs base extension (scale-invariant), so lazy relinearization helps it little.
+- **Encrypted · encrypted dot products: ≈ 40× vs Node today; ≈ 4–10× is plausible with a tuned BGV runtime** (primitive bound).
