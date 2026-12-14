@@ -5,7 +5,7 @@ Research toward general-purpose FHE that runs near native speed on a commodity C
 ## Layout
 - [research/noise-free/](research/noise-free/): the search for FHE without noise (barrier theorems, candidate schemes, attacks). The report is at [research/noise-free/report/noise-free-fhe-report.pdf](research/noise-free/report/noise-free-fhe-report.pdf).
 - [research/free-noise/](research/free-noise/): making noise management cheap. Refresh cost models, measurements on real hardware, and the runtime sketch.
-- [runtime/](runtime/): **a working encrypted-computation runtime for Node.js.** It has its own RNS-BGV backend in Rust (`bgv31`), an N-API addon, a Client/Server JS API, a tracing compiler and a keyless HTTP server. Measured on one core against warmed JS loops: encrypted sum 1.1×, dot 2.0×, add 5.7×, multiply 8.8–9.6× (two limbs, n = 2^22). See [runtime/README.md](runtime/README.md).
+- [runtime/](runtime/): **a working encrypted-computation runtime for Node.js.** It has its own RNS-BGV backend in Rust (`bgv31`), an N-API addon, a Client/Server JS API, a tracing compiler and a keyless HTTP server. Measured on one core against warmed JS loops: encrypted sum 1.0×, dot 1.9×, add 3.0×, multiply 5.3× (two limbs, n = 2^22). See [runtime/README.md](runtime/README.md).
 - [research/ROADMAP.md](research/ROADMAP.md): where things stand and what's next.
 - [research/door3/](research/door3/): oblivious memory (doubly-efficient PIR), with attacks on candidates.
 - [baseline/](baseline/): TFHE-rs timing baseline.

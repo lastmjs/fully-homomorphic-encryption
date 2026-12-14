@@ -1,13 +1,16 @@
 // Node.js N-API binding over the bgv31 Rust backend (secret-key RNS-BGV, N = 2^14, t = 65537,
 // three 31-bit primes). Same API shape as fhe.cc. sum/dot return a ciphertext whose slots sum to the
 // result; decryptTotal() finishes on the key holder's side (no relinearization or rotations needed).
-#define NAPI_VERSION 8
+// NAPI_EXPERIMENTAL: lets the ciphertext finalizer be a "basic" finalizer (no JS calls) that Node runs
+// synchronously during GC, instead of deferring it to the event loop; otherwise a synchronous loop of
+// operations never frees native memory. Falls back to the deferred kind when unavailable.
+#define NAPI_EXPERIMENTAL
 #include <node_api.h>
 #include <cstdint>
 #include <cstddef>
 extern "C" {
 struct Ctx; struct EVec;
-Ctx* bgv_new(); EVec* bgv_encrypt(Ctx*, const int32_t*, size_t); void bgv_free(EVec*); size_t bgv_len(const EVec*);
+Ctx* bgv_new(); EVec* bgv_encrypt(Ctx*, const int32_t*, size_t); void bgv_free(EVec*); size_t bgv_len(const EVec*); size_t bgv_bytes(const EVec*);
 EVec* bgv_add(const Ctx*, const EVec*, const EVec*); EVec* bgv_sum(const Ctx*, const EVec*); EVec* bgv_dot(const Ctx*, const EVec*, const EVec*);
 EVec* bgv_mul(const Ctx*, const EVec*, const EVec*); EVec* bgv_mul_plain(const Ctx*, const EVec*, const int32_t*, size_t); EVec* bgv_add_plain(const Ctx*, const EVec*, const int32_t*, size_t);
 EVec* bgv_mul_scalar(const Ctx*, const EVec*, int64_t); EVec* bgv_add_scalar(const Ctx*, const EVec*, int64_t);
@@ -22,10 +25,13 @@ bool bgv_decrypt(const Ctx*, const EVec*, int32_t*); int64_t bgv_decrypt_total(c
 static thread_local Ctx* G = nullptr;
 static const napi_type_tag EVEC_TAG = {0x6267763331657663ULL, 0x8f1d2c3b4a596877ULL};
 static napi_value err(napi_env env, const char* m) { napi_throw_error(env, nullptr, m); return nullptr; }
-static void fin(napi_env, void* d, void*) { bgv_free(static_cast<EVec*>(d)); }
+// Tell V8 how much native memory each ciphertext holds, so GC runs before memory balloons.
+static void fin(node_api_basic_env env, void* d, void* hint) { int64_t adj; napi_adjust_external_memory(env, -static_cast<int64_t>(reinterpret_cast<size_t>(hint)), &adj); bgv_free(static_cast<EVec*>(d)); }
 static napi_value wrap(napi_env env, EVec* v) {
     if (!v) return err(env, "operation rejected (mismatched lengths, unsupported degree, or not initialized)");
-    napi_value r; if (napi_create_external(env, v, fin, nullptr, &r) != napi_ok) { bgv_free(v); return err(env, "external"); }
+    size_t bytes = bgv_bytes(v); napi_value r;
+    if (napi_create_external(env, v, fin, reinterpret_cast<void*>(bytes), &r) != napi_ok) { bgv_free(v); return err(env, "external"); }
+    int64_t adj; napi_adjust_external_memory(env, static_cast<int64_t>(bytes), &adj);
     if (napi_type_tag_object(env, r, &EVEC_TAG) != napi_ok) return err(env, "tag"); return r; }
 // Only externals created by this addon are accepted (type tag), so foreign externals can't be cast to EVec*.
 static EVec* arg(napi_env env, napi_value x) {
@@ -62,7 +68,7 @@ static napi_value Affine(napi_env env, napi_callback_info info) {
     int64_t p, q; if (napi_get_value_int64(env, a[1], &p) != napi_ok || napi_get_value_int64(env, a[2], &q) != napi_ok) return err(env, "a and b must be numbers");
     return wrap(env, bgv_affine_scalar(G, x, p, q));
 }
-static void freeBytes(napi_env, void* d, void* hint) { bgv_free_bytes(static_cast<uint8_t*>(d), reinterpret_cast<size_t>(hint)); }
+static void freeBytes(node_api_basic_env, void* d, void* hint) { bgv_free_bytes(static_cast<uint8_t*>(d), reinterpret_cast<size_t>(hint)); }
 template <bool SEEDED> static napi_value SerializeT(napi_env env, napi_callback_info info) {
     napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "serialize(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "serialize expects an encrypted vector");
     size_t n = 0; uint8_t* p = SEEDED ? bgv_serialize_seeded(x, &n) : bgv_serialize(x, &n); if (!p) return err(env, "seeded form exists only for fresh encryptions"); napi_value buf;

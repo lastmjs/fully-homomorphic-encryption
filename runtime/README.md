@@ -29,13 +29,13 @@ Two Node.js N-API addons. They have the same API shape, except that `fhe31` retu
 **Two limbs (`BGV_FEATURES=ell2 ./build31.sh`, logQ ≈ 62), n = 2^22, end-to-end from JS, all verified correct:**
 | Workload | vs warmed Node loop |
 |---|---|
-| encrypted sum | **1.1×** (was 3.8×) |
-| encrypted · encrypted dot product | **2.0×** (was 2.5×) |
-| encrypted + encrypted | **5.7×** |
-| encrypted × encrypted (elementwise) | **8.8×** |
-| 3·x + 7 (fused) | **8.4×** |
-| 3·x + 7 (two scalar ops) | 13× |
-| a·x + b with plaintext arrays | 32× (plaintext re-encoded every call) |
+| encrypted sum | **1.0×** (was 3.8×) |
+| encrypted · encrypted dot product | **1.9×** (was 2.5×) |
+| encrypted + encrypted | **3.0×** (was 5.7×) |
+| encrypted × encrypted (elementwise) | **5.3×** (was 8.8×) |
+| 3·x + 7 (fused) | **5.7×** (was 8.4×) |
+| 3·x + 7 (two scalar ops) | 7.8× |
+| a·x + b with plaintext arrays | 21× (plaintext re-encoded every call) |
 
 All results are verified equal to plain JS (mod t). Tests: `cargo test --release --offline` in `bgv31/`.
 
@@ -45,6 +45,10 @@ All results are verified equal to plain JS (mod t). Tests: `cargo test --release
 - **Kernel fixes (2026-12-14):**
   - sum: part/limb-outer loop order so the accumulator stays in L2, and a division-free Montgomery finish. It now streams at ≈ 12 GB/s, near memory bandwidth.
   - dot: an AVX2 Montgomery inner loop (bit-identical to scalar, tested) and a division-free finish, which was ≈ half the time at 2^18.
+  - mul: an AVX2 Karatsuba tensor (bit-identical, tested).
+  - **Memory:** ciphertext externals report their size to V8 (`napi_adjust_external_memory`) and use *basic* finalizers that Node runs synchronously during GC (`NAPI_EXPERIMENTAL`).
+    - Before, a synchronous loop of ops never freed native memory: 200 discarded 72 MB results exceeded 6 GB. Now peak RSS is 239 MB.
+    - Freed blocks are also reused instead of faulting in fresh pages, which is most of the add/mul speedup.
 
 **Scope (honest).**
 - Linear aggregation and one multiplicative level, with results returned to the key holder.
@@ -117,7 +121,7 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
 - The server computes XᵀX and Xᵀy as encrypted dot products: one multiplicative level, exact to ≈ 2^60 via CRT. The client decrypts (d+1)(d+2)/2 + (d+1) numbers and solves the normal equations.
 - **Measured** at n = 2^18, d = 6 (+ intercept): 35 encrypted dots.
   - The statistics are bit-exact against BigInt, and the fitted weights match the true ones to 3 decimals.
-  - Server: **8.8×** a warmed plain-JS computation of the same statistics, after the dot kernel fixes (it was 15.9×).
+  - Server: **8.5×** a warmed plain-JS computation of the same statistics, after the dot kernel fixes (it was 15.9×).
   - Why: two CRT primes × ≈ 4–5× per ℓ = 3 dot, and each dot re-reads both columns from memory.
   - Levers: a batched Gram kernel reading each block once (cuts memory traffic ≈ D/2×), and a single prime when the totals fit in 30 bits.
 - This is the workload shape where FHE is closest to native: big data on the server, one multiplicative level, and small sufficient statistics returned to the key holder.

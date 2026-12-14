@@ -281,16 +281,8 @@ impl Ctx {
                 let (a0, a1, b0, b1) = (&a[0][l][..N], &a[1][l][..N], &b[0][l][..N], &b[1][l][..N]);
                 let (lo, rest) = o.split_at_mut(1); let (mid, hi) = rest.split_at_mut(1);
                 let (o0, o1, o2) = (&mut lo[0][l][..N], &mut mid[0][l][..N], &mut hi[0][l][..N]);
-                for i in 0..N {
-                    let (x0, x1, y0, y1) = (a0[i] as u64, a1[i] as u64, b0[i] as u64, b1[i] as u64);
-                    let sx = x0 + x1; let sx = if sx >= qq { sx - qq } else { sx }; let sy = y0 + y1; let sy = if sy >= qq { sy - qq } else { sy };
-                    let m0 = mont(x0 * y0, q, qn); let p0 = if m0 >= qq { m0 - qq } else { m0 };
-                    let m2 = mont(x1 * y1, q, qn); let p2 = if m2 >= qq { m2 - qq } else { m2 };
-                    let mk = mont(sx * sy, q, qn); let pk = if mk >= qq { mk - qq } else { mk };
-                    let t1 = pk + 2 * qq - p0 - p2; let t1 = if t1 >= qq { t1 - qq } else { t1 }; let p1 = if t1 >= qq { t1 - qq } else { t1 };
-                    let f0 = mont(p0 * r, q, qn); let f1 = mont(p1 * r, q, qn); let f2 = mont(p2 * r, q, qn);
-                    o0[i] = (if f0 >= qq { f0 - qq } else { f0 }) as u32; o1[i] = (if f1 >= qq { f1 - qq } else { f1 }) as u32; o2[i] = (if f2 >= qq { f2 - qq } else { f2 }) as u32;
-                }
+                let _ = (qq, mont as fn(u64, u32, u32) -> u64);
+                mul_row(a0, a1, b0, b1, o0, o1, o2, q, qn, r);
             }
             o }).collect();
         Some(EVec { len: x.len, cts, seeds: None })
@@ -451,6 +443,46 @@ unsafe fn dot_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut 
     }
     dot_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], &mut o0[i..], &mut o1[i..], &mut o2[i..], q, qn);
 }
+/// Degree-1 x degree-1 tensor, fully reduced: (o0, o1, o2) = (a0 b0, a0 b1 + a1 b0, a1 b1) mod q (r = R^2 mod q).
+fn mul_row_scalar(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32, r: u64) {
+    let qq = q as u64; let red = |m: u64| if m >= qq { m - qq } else { m };
+    for i in 0..a0.len() {
+        let (x0, x1, y0, y1) = (a0[i] as u64, a1[i] as u64, b0[i] as u64, b1[i] as u64);
+        let sx = red(x0 + x1); let sy = red(y0 + y1);
+        let p0 = red(mont_s(x0 * y0, q, qn)); let p2 = red(mont_s(x1 * y1, q, qn)); let pk = red(mont_s(sx * sy, q, qn));
+        let p1 = red(red(pk + 2 * qq - p0 - p2));
+        o0[i] = red(mont_s(p0 * r, q, qn)) as u32; o1[i] = red(mont_s(p1 * r, q, qn)) as u32; o2[i] = red(mont_s(p2 * r, q, qn)) as u32;
+    }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mul_row_avx2(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32, r: u64) {
+    use std::arch::x86_64::*;
+    let n = a0.len(); assert!(a1.len() == n && b0.len() == n && b1.len() == n && o0.len() == n && o1.len() == n && o2.len() == n);
+    let qv = _mm256_set1_epi64x(q as i64); let qnv = _mm256_set1_epi64x(qn as i64); let rv = _mm256_set1_epi64x(r as i64);
+    let q2 = _mm256_set1_epi64x(2 * q as i64);
+    macro_rules! ld { ($p:expr, $i:expr) => { _mm256_cvtepu32_epi64(_mm_loadu_si128($p.as_ptr().add($i) as *const __m128i)) } }
+    macro_rules! red { ($s:expr) => {{ let s = $s; _mm256_sub_epi64(s, _mm256_andnot_si256(_mm256_cmpgt_epi64(qv, s), qv)) }} }
+    macro_rules! mont { ($a:expr, $b:expr) => {{ let p = _mm256_mul_epu32($a, $b); let m = _mm256_mul_epu32(p, qnv); _mm256_srli_epi64(_mm256_add_epi64(p, _mm256_mul_epu32(m, qv)), 32) }} }
+    // pack the low 32 bits of four 64-bit lanes into 4 consecutive u32
+    let pick = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    macro_rules! st { ($o:expr, $i:expr, $v:expr) => {{ let w = _mm256_permutevar8x32_epi32($v, pick); _mm_storeu_si128($o.as_mut_ptr().add($i) as *mut __m128i, _mm256_castsi256_si128(w)) }} }
+    let mut i = 0;
+    while i + 4 <= n {
+        let (x0, x1, y0, y1) = (ld!(a0, i), ld!(a1, i), ld!(b0, i), ld!(b1, i));
+        let sx = red!(_mm256_add_epi64(x0, x1)); let sy = red!(_mm256_add_epi64(y0, y1));
+        let p0 = red!(mont!(x0, y0)); let p2 = red!(mont!(x1, y1)); let pk = red!(mont!(sx, sy));
+        let p1 = red!(red!(_mm256_sub_epi64(_mm256_add_epi64(pk, q2), _mm256_add_epi64(p0, p2))));
+        st!(o0, i, red!(mont!(p0, rv))); st!(o1, i, red!(mont!(p1, rv))); st!(o2, i, red!(mont!(p2, rv)));
+        i += 4;
+    }
+    mul_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], &mut o0[i..], &mut o1[i..], &mut o2[i..], q, qn, r);
+}
+fn mul_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u32], o1: &mut [u32], o2: &mut [u32], q: u32, qn: u32, r: u64) {
+    #[cfg(target_arch = "x86_64")]
+    { if std::is_x86_feature_detected!("avx2") { return unsafe { mul_row_avx2(a0, a1, b0, b1, o0, o1, o2, q, qn, r) } } }
+    mul_row_scalar(a0, a1, b0, b1, o0, o1, o2, q, qn, r)
+}
 fn dot_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: &mut [u64], o1: &mut [u64], o2: &mut [u64], q: u32, qn: u32) {
     #[cfg(target_arch = "x86_64")]
     { if std::is_x86_feature_detected!("avx2") { return unsafe { dot_row_avx2(a0, a1, b0, b1, o0, o1, o2, q, qn) } } }
@@ -466,7 +498,12 @@ mod dot_simd {
             let (mut s0, mut s1, mut s2) = (init.clone(), init.clone(), init.clone()); let (mut v0, mut v1, mut v2) = (init.clone(), init.clone(), init.clone());
             super::dot_row_scalar(&v[0], &v[1], &v[2], &v[3], &mut s0, &mut s1, &mut s2, q, qn);
             super::dot_row(&v[0], &v[1], &v[2], &v[3], &mut v0, &mut v1, &mut v2, q, qn);
-            assert_eq!((s0, s1, s2), (v0, v1, v2)); }
+            assert_eq!((s0, s1, s2), (v0, v1, v2));
+            let r = c.r2_mont[l]; let z = vec![0u32; n];
+            let (mut m0, mut m1, mut m2, mut w0, mut w1, mut w2) = (z.clone(), z.clone(), z.clone(), z.clone(), z.clone(), z.clone());
+            super::mul_row_scalar(&v[0], &v[1], &v[2], &v[3], &mut m0, &mut m1, &mut m2, q, qn, r);
+            super::mul_row(&v[0], &v[1], &v[2], &v[3], &mut w0, &mut w1, &mut w2, q, qn, r);
+            assert_eq!((m0, m1, m2), (w0, w1, w2)); }
     }
 }
 
@@ -547,6 +584,8 @@ fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.c
     if c.is_null() { return std::ptr::null_mut() } let m: Vec<i64> = sl(data, len).iter().map(|&x| x as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).encrypt(&m)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_free(v: *mut EVec) { if !v.is_null() { drop(Box::from_raw(v)) } }
 #[no_mangle] pub unsafe extern "C" fn bgv_len(v: *const EVec) -> usize { if v.is_null() { 0 } else { (*v).len } }
+/// Heap bytes held by a ciphertext vector (for the JS GC's external-memory accounting).
+#[no_mangle] pub unsafe extern "C" fn bgv_bytes(v: *const EVec) -> usize { if v.is_null() { 0 } else { (*v).cts.iter().map(|ct| ct.len() * ELL * N * 4).sum() } }
 #[no_mangle] pub unsafe extern "C" fn bgv_nblocks(v: *const EVec) -> usize { if v.is_null() { 0 } else { (*v).cts.len() } }
 #[no_mangle] pub unsafe extern "C" fn bgv_add(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
     if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).add(&*x, &*y)))) }

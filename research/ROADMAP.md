@@ -18,8 +18,8 @@
 
 ## Status snapshot (2026-12-14, end of day)
 - **Near-native today (single user, results to the key holder, one core, vs warmed Node loops, verified):**
-  - sum 1.1×, encrypted·encrypted dot 2.0×, add 5.7×, elementwise mul 8.8–9.6×, fused affine 8.4–9.0× (after kernel fixes, ℓ = 2, 2^22);
-  - encrypted linear regression via sufficient statistics (CRT, exact) 8.8×;
+  - sum 1.0×, encrypted·encrypted dot 1.9×, add 3.0×, elementwise mul 5.3×, fused affine 5.7× (after kernel and memory fixes, ℓ = 2, 2^22);
+  - encrypted linear regression via sufficient statistics (CRT, exact) 8.5×;
   - range/filter queries via encoding-side indicators ≈ 3×;
   - 2^60 totals via CRT;
   - HTTP client/server with seeded uploads.
