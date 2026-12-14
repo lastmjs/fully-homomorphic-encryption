@@ -1,0 +1,33 @@
+# Client-aided refresh: unbounded depth when the key holder is online
+
+*Research log, 2026-12-14. Measured with runtime/examples/refresh_demo.js.*
+
+**Idea (known: interactive / client-aided FHE, outsourcing protocols).** In the single-user model the key holder is the only party who ever decrypts. If it is reachable during the computation, it can reset any ciphertext to a fresh degree-1 encryption: decrypt, then re-encrypt. The server never sees plaintext, and a fresh encryption carries no information about the old one.
+
+**Runtime support.**
+- `Client.refresh(enc)`.
+- The tracer (`compile(fn, { maxDegree, refresh: true })`) inserts refresh points so no value exceeds the build's exact-decryption capacity.
+- `runAsync(server, refreshFn, ...inputs)` calls `refreshFn` at those points. In a deployment, `refreshFn` is an HTTP round trip to the client.
+
+**Measured (n = 2^16, default ℓ = 3 build, capacity degree 3, one core, refresh in-process):**
+
+| Program | Refreshes | Server + refresh | Refresh cost |
+|---|---|---|---|
+| x¹⁶ + 3x (4 squarings) | 3 | 0.91 µs/element (exact) | 265 ns/element each |
+
+| Way to reset noise | Cost per slot | Needs |
+|---|---|---|
+| CKKS functional bootstrapping, CPU (measured, note 04) | 198 µs | eval keys, deep parameters |
+| Relinearize + mod-switch every level (model, note 05) | ≈ 0.15 µs per level, but depth ≤ limbs | eval key (circular security) |
+| **Client-aided refresh** | **0.27 µs CPU + 36 B/element of network** | the key holder online |
+
+**Costs and limits.**
+- **Network:** each refresh moves the degree-d ciphertext down (≈ 12·(d+1) B per element at ℓ = 3) and a seeded fresh one up (12 B per element). At 1 Gbit/s that's ≈ 0.3–0.5 µs per element per refresh, comparable to the CPU cost. On a WAN, latency adds one round trip per refresh *level* (independent refresh points batch into one round trip).
+- **Security:** the client decrypts server-chosen ciphertexts. Its *responses* are fresh encryptions, which reveal nothing on their own. But if the server can ever observe a decryption failure, an abort, or anything derived from the plaintext, this becomes a decryption oracle, and the CCA reaction attacks (runtime README) apply. The client must refresh unconditionally and never signal failures.
+- **Not a scheme-level advance:** it trades interaction for bootstrapping. It solves depth for an online single user, but not for an offline client or a multi-party setting. Door 2 (non-interactive cheap refresh) stays open.
+
+**Effect on the goal (≤ 10× native).** Deep arithmetic now costs ≈ (server ops + refresh per level) ≈ 0.3–1 µs per element per level, against ≈ 1 ns natively: **≈ 300–900×**. One multiplicative level remains ≈ 3–9×. So the gap for deep programs is ≈ 30–90× above the target, dominated by decrypt + encrypt (NTTs). Levers:
+- refresh only the values that are reused;
+- a cheaper refresh encoding (the client sends back only c0 via seeds: done);
+- vectorized NTT;
+- batching independent refreshes into one round trip.

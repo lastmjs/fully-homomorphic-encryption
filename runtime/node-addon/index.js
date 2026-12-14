@@ -32,6 +32,8 @@ class Client {
     if (enc instanceof EncryptedScalar) return native.decryptTotal(enc.handle);
     const out = native.decrypt(enc.handle); return enc.length === undefined ? out : out.subarray(0, enc.length);
   }
+  /// Client-aided refresh: decrypt and re-encrypt (fresh, degree 1). Single-user model: the key holder is online.
+  refresh(enc) { return this.encrypt(this.decrypt(enc)); }
 }
 
 class Server {
