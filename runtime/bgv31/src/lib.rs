@@ -6,8 +6,11 @@ use tfhe_ntt::prime32::Plan;
 
 pub const LOGN: usize = 14;
 pub const N: usize = 1 << LOGN;
-#[cfg(not(feature = "tbig"))]
+#[cfg(not(any(feature = "tbig", feature = "tbig2")))]
 pub const T: u32 = 65537;
+/// Second 30-bit plaintext prime, for CRT with `tbig` (combined plaintext space ≈ 2^60).
+#[cfg(feature = "tbig2")]
+pub const T: u32 = 1073479681;
 /// 30-bit plaintext prime (≡ 1 mod 2N): totals up to ±2^29. Needs ell >= 2 for sums, ell >= 4 for products.
 #[cfg(feature = "tbig")]
 pub const T: u32 = 1073643521;
