@@ -104,3 +104,12 @@ Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't inc
 - The fix is an **encoding where a comparison is one refresh**: functional bootstrapping / LUT evaluation on small digits (TFHE-style, or CKKS functional bootstrapping as in the 2026 GPU paper). At ≈ 0.3 µs per slot per functional boot, compare+select costs ≈ 1–2 refreshes, **≈ 300–600× vs a native branch** and ≈ 10–20× vs a loop body.
 - **New door-2 subtarget:** functional bootstrapping of a small LUT at refresh cost, on CPU.
 - Branch-heavy code also loses to **predication**: both sides of every branch get evaluated, which multiplies cost by the branch fan-out. A compiler should prefer arithmetic selects and branch-free rewrites (like the PS rewrite for chains).
+
+## CPU floor for CKKS-style refresh per slot (operation count)
+- One FBT at N = 2^15 does ≈ 60 key switches (CtS + Chebyshev + StC) over ≈ 16 limbs, with dnum ≈ 3.
+- Each key switch is ≈ 2·(ℓ + α)·dnum ≈ 120 NTTs of size N. Per slot (N/2 = 16384 slots, ≈ 2N log N ≈ 30 word-ops per coefficient per NTT): **≈ 60 · 120 · 30 · 2 ≈ 4·10⁵ word-ops ≈ 45 µs at ≈ 10 G ops/s (AVX2 vectorized).**
+- **Measured: 195 µs.** That leaves ≈ 4× engineering headroom (hoisting, AVX-512 IFMA, fused key switch), so ≈ **50 µs per slot on one core is the realistic CPU target for this algorithm family.**
+- **The 1 µs goal is ≈ 50× below that.** It needs ≈ 50× fewer key switches × limbs per slot. Candidates:
+  - (a) Refresh with a tiny modulus: LWE-style batch refresh with ℓ = 1–2 limbs (note 02). Liu–Wang–style amortization is asymptotically Õ(1) per slot but has huge constants.
+  - (b) Cut the CtS/StC rotation count by keeping data in coefficient form between refreshes (slot-less programs).
+  - (c) Multi-core: ≈ 16 cores in parallel gives ≈ 3 µs per slot of wall-clock throughput. **On a 64-core AWS box, ≈ 1 µs per slot of throughput is within reach of engineering alone**, with no new idea (memory permitting).

@@ -216,3 +216,4 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - It is the same three-way profile as plain bootstrapping (CtS 40 / EvalMod 37 / StC 16).
 - **A Boolean LUT pays the full EvalMod machinery.** The polynomial phase is sized for precision the output doesn't need.
 - Key generation (EvalBootstrapKeyGen) is 56% of total process time. It is one-time, but at ≈ 10 s it matters for a server's cold start.
+- Level-budget sweep (Boolean FBT, N = 2^15, fully packed): {2,2} → 8.5 s, {3,3} → 6.4 s, {4,4} → 6.5 s, {1,1} → killed (rotation-key memory). **OpenFHE's default is already optimal here.**

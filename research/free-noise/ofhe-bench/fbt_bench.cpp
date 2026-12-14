@@ -137,7 +137,7 @@ void ArbitraryLUT(BigInteger QBFVInit, BigInteger PInput, BigInteger POutput, Bi
     uint32_t dnum = 3;
     SecretKeyDist secretKeyDist = SPARSE_ENCAPSULATED;
     ScalingTechnique scalTech = FLEXIBLEAUTO;
-    std::vector<uint32_t> lvlb = {3, 3};
+    std::vector<uint32_t> lvlb = {getenv("LVLB") ? (uint32_t)atoi(getenv("LVLB")) : 3u, getenv("LVLB") ? (uint32_t)atoi(getenv("LVLB")) : 3u};
 
     CCParams<CryptoContextCKKSRNS> parameters;
     parameters.SetSecretKeyDist(secretKeyDist);
@@ -201,10 +201,10 @@ void ArbitraryLUT(BigInteger QBFVInit, BigInteger PInput, BigInteger POutput, Bi
     Ciphertext<DCRTPoly> ctxtAfterFBT;
     if (binaryLUT)
         { double t0 = now_s(); ctxtAfterFBT = cc->EvalFBT(ctxt, coeffint, PInput.GetMSB() - 1, ep->GetModulus(), scaleTHI, 0, order);
-          double dt = now_s() - t0; std::cout << "FBT ringDim=" << cc->GetRingDimension() << " slots=" << numSlots << " sec=" << s_sec() << " time_s=" << dt << " per_slot_us=" << dt * 1e6 / numSlots << std::endl; }
+          double dt = now_s() - t0; std::cout << "FBT ringDim=" << cc->GetRingDimension() << " slots=" << numSlots << " sec=" << s_sec() << " lvlb=" << (getenv("LVLB")?getenv("LVLB"):"3") << " depth=" << cc->GetCryptoParameters()->GetElementParams()->GetParams().size() << " time_s=" << dt << " per_slot_us=" << dt * 1e6 / numSlots << std::endl; }
     else
         { double t0 = now_s(); ctxtAfterFBT = cc->EvalFBT(ctxt, coeffcomp, PInput.GetMSB() - 1, ep->GetModulus(), scaleTHI, 0, order);
-          double dt = now_s() - t0; std::cout << "FBT ringDim=" << cc->GetRingDimension() << " slots=" << numSlots << " sec=" << s_sec() << " time_s=" << dt << " per_slot_us=" << dt * 1e6 / numSlots << std::endl; }
+          double dt = now_s() - t0; std::cout << "FBT ringDim=" << cc->GetRingDimension() << " slots=" << numSlots << " sec=" << s_sec() << " lvlb=" << (getenv("LVLB")?getenv("LVLB"):"3") << " depth=" << cc->GetCryptoParameters()->GetElementParams()->GetParams().size() << " time_s=" << dt << " per_slot_us=" << dt * 1e6 / numSlots << std::endl; }
 
     /* 9. Convert the result back to RLWE.
      */
