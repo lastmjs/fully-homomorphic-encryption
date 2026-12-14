@@ -33,8 +33,22 @@ Moduli: L ciphertext limbs q₀ > … > q_{L−1} (31-bit, NTT-friendly) plus a 
 
 These are division-free Montgomery kernels, but not yet fused: about 80 memory passes per relinearization around ≈ L² + 3L + 2 NTTs. A fully fused, NTT-bound version would be about 2–3× faster.
 
+**After fusing and AVX2 kernels (same day).** Changes:
+- 1/N is folded into the evaluation key and the δ constants, which saves passes;
+- an AVX2 multiply-accumulate against the evaluation key (u64 accumulators);
+- AVX2 reduction of the accumulators;
+- an AVX2 Shoup kernel for the mod-down combination.
+
+| L | tensor | relin | mod switch | product + switch |
+|---|---|---|---|---|
+| 3 | 24 ns | **100 ns** | **26 ns** | **≈ 150 ns** (was 320) |
+| 6 | 49 ns | 264 ns | 49 ns | ≈ 360 ns |
+| 10 | 108 ns | 556 ns | 79 ns | ≈ 740 ns |
+
+x^8 by three switched squarings from L = 6 takes 763 ns per slot with relinearization, against 1134 relin-free.
+
 ## What this means for the goal
-- **Server-side nonlinear depth costs about 10² ns per slot per level:** roughly 600× a native multiply at L = 3, and worse at higher levels because relin is ≈ L². This is door-2 territory, the gap the roadmap names.
+- **Server-side nonlinear depth costs about 10² ns per slot per level:** roughly 300× a native multiply at L = 3 after the fused kernels (600× unfused), and worse at higher levels because relin is ≈ L². This is door-2 territory, the gap the roadmap names.
 - **Comparisons:**
   - OpenFHE's BGV multiply measured earlier at ≈ 1.1 µs per slot; this is ≈ 3.6× better at L = 3, unoptimized.
   - Client-aided refresh is 135 ns per element of client time per refresh, which covers two levels at default capacity. That makes it ≈ 2× cheaper per level than server-side relin + mod switch, but it needs the key holder online.

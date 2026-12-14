@@ -44,8 +44,6 @@ impl M {
     #[inline(always)] fn mul(&self, a: u32, b: u32) -> u32 { self.red(self.mont(self.red(self.mont(a as u64 * b as u64)) * self.r2)) as u32 }
     /// x mod q for x < q * 2^32 (lazy accumulators)
     #[inline(always)] fn reduce(&self, x: u64) -> u32 { self.red(self.mont(self.red(self.mont(x)) * self.r2)) as u32 }
-    /// v mod q for a signed value |v| < q * 2^31
-    #[inline(always)] fn from_i64(&self, v: i64) -> u32 { let q = self.q as i64; if v >= 0 && v < q { v as u32 } else if v < 0 && v > -q { (v + q) as u32 } else { v.rem_euclid(q) as u32 } }
 }
 #[inline(always)] fn ad(a: u32, b: u32, q: u32) -> u32 { let s = a + b; if s >= q { s - q } else { s } }
 #[inline(always)] fn sb(a: u32, b: u32, q: u32) -> u32 { if a >= b { a - b } else { a + q - b } }
@@ -93,7 +91,7 @@ impl LCtx {
             let e: Vec<i64> = (0..N).map(|_| T as i64 * self.rng.cbd()).collect();
             let (mut b, mut a) = (vec![], vec![]);
             for j in 0..=l { let q = self.modulus(j); let aj: Vec<u32> = (0..N).map(|_| self.rng.below(q)).collect(); let ej = self.ntt_of(&e, j);
-                let pm = (self.p as u64 % q as u64) as u32;
+                let pm = mm((self.p as u64 % q as u64) as u32, inv(N as u64, q as u64) as u32, q); // P N^-1: digits are N [c2]_{q_i}
                 let r = ((1u64 << 32) % q as u64) as u32; // store b, a times R so relin needs one Montgomery step
                 b.push((0..N).map(|k| { let mut v = sb(ej[k], mm(aj[k], self.s[j][k], q), q); if j == i { v = ad(v, mm(pm, self.s2[j][k], q), q) } mm(v, r, q) }).collect());
                 a.push(aj.iter().map(|&v| mm(v, r, q)).collect()); }
@@ -147,37 +145,45 @@ impl LCtx {
     }
     /// delta = t * [t^-1 x]_d (centered), for x in [0, d) coefficients: delta = x mod d, delta = 0 mod t.
     /// Returns r with delta = t * r, |r| <= d / 2.
+    /// x_raw = N * x (unnormalized inverse NTT output); N^-1 is folded into the constant.
     fn delta(&self, x: &[u32], dj: usize) -> Vec<i64> {
-        let (md, d) = (self.ms[dj], self.modulus(dj)); let ti = inv(T as u64, d as u64) as u32;
+        let (md, d) = (self.ms[dj], self.modulus(dj)); let ti = inv(T as u64 * N as u64 % d as u64, d as u64) as u32;
         x.iter().map(|&v| { let mut r = md.mul(v, ti) as i64; if r > d as i64 / 2 { r -= d as i64 } r }).collect()
     }
     /// (acc - delta) / d per limb j < l, where acc has limbs 0..l plus the divisor's limb at index `dj`.
-    fn div_round(&self, acc: &[Vec<u32>], l: usize, dj: usize) -> Vec<Vec<u32>> {
-        let d = self.modulus(dj); let r = self.delta(&self.intt(&acc[dj], dj), dj);
-        (0..l).map(|j| { let (m, q) = (self.ms[j], self.qs[j]); let tq = T % q; let dinv = inv(d as u64, q as u64) as u32;
-            let mut dl: Vec<u32> = r.iter().map(|&v| m.mul(m.from_i64(v), tq)).collect(); self.plans[j].fwd(&mut dl); // delta = t r mod q
-            (0..N).map(|i| m.mul(sb(acc[j][i], dl[i], q), dinv)).collect() }).collect()
+    fn div_round(&self, acc: &[Vec<u32>], l: usize, dj: usize) -> Vec<Vec<u32>> { self.div_round_add(acc, l, dj, None) }
+    /// (acc - t r) / d per limb (+ addend), with one lift + NTT of r per limb and two products per coefficient.
+    fn div_round_add(&self, acc: &[Vec<u32>], l: usize, dj: usize, add: Option<&[Vec<u32>]>) -> Vec<Vec<u32>> {
+        let d = self.modulus(dj); let mut raw = acc[dj].clone(); self.plans[dj].inv(&mut raw); let r = self.delta(&raw, dj);
+        (0..l).map(|j| { let (m, q) = (self.ms[j], self.qs[j]); let dinv = inv(d as u64, q as u64) as u32; let tdinv = mm(T % q, dinv, q);
+            let mut dl: Vec<u32> = r.iter().map(|&v| if v < 0 { (v + q as i64) as u32 } else { v as u32 }).collect(); // |r| <= d/2 < q
+            self.plans[j].fwd(&mut dl);
+            let _ = m; lincomb(add.map(|c| &c[j][..]), &acc[j], dinv, &dl, tdinv, q) }).collect()
     }
     /// Relinearize a 3-part ciphertext: c2 s^2 -> (c0', c1') via the evk (hybrid key switching through P).
     pub fn relin(&self, x: &LCt, k: &Evk) -> LCt {
         assert!(x.parts.len() == 3); let l = x.level(); let pj = self.levels(); // P's index
         let idx: Vec<usize> = (0..l).chain(std::iter::once(pj)).collect(); // moduli in use: q_0..q_{l-1}, P
         let mut acc0: Vec<Vec<u64>> = idx.iter().map(|_| vec![0u64; N]).collect(); let mut acc1 = acc0.clone(); // sums of < 2q terms
+        let mut scratch = vec![0u32; N];
         for i in 0..l {
-            let d = self.intt(&x.parts[2][i], i); // digit i: [c2]_{q_i} as coefficients in [0, q_i)
+            // digit i = N [c2]_{q_i} (unnormalized inverse NTT; the evk carries N^-1). Any representative works
+            // as long as the same integer is used in every limb.
+            let mut d = x.parts[2][i].clone(); self.plans[i].inv(&mut d);
             for (slot, &j) in idx.iter().enumerate() {
-                let q = self.modulus(j);
-                let m = self.ms[j];
-                let dn: Vec<u32> = if j == i { x.parts[2][i].clone() } else { let mut v: Vec<u32> = d.iter().map(|&z| if z >= q { z - q } else { z }).collect(); self.plans[j].fwd(&mut v); v }; // z < 2^31 < 2q
-                let (b, a, o0, o1) = (&k.b[i][j], &k.a[i][j], &mut acc0[slot], &mut acc1[slot]);
-                for t in 0..N { o0[t] += m.mont(dn[t] as u64 * b[t] as u64); o1[t] += m.mont(dn[t] as u64 * a[t] as u64); }
+                let (q, m) = (self.modulus(j), self.ms[j]);
+                let dn: &[u32] = if j == i {
+                    // NTT_i of d is N * c2 (mod q_i): scale the stored limb instead of transforming back
+                    let nq = (N as u64 % q as u64) as u32; for (o, &z) in scratch.iter_mut().zip(&x.parts[2][i]) { *o = m.mul(z, nq) } &scratch
+                } else {
+                    for (o, &z) in scratch.iter_mut().zip(&d) { *o = if z >= q { z - q } else { z } } // z < 2^32 ... see note: inv output < 2^31 < 2q
+                    self.plans[j].fwd(&mut scratch); &scratch };
+                mac2(&mut acc0[slot], &mut acc1[slot], dn, &k.b[i][j], &k.a[i][j], m);
             }
         }
         // acc has limbs [q_0..q_{l-1}, P]; div_round expects the divisor's limb at its modulus index
-        let full = |acc: Vec<Vec<u64>>| -> Vec<Vec<u32>> { let mut v = vec![vec![]; pj + 1]; for (slot, &j) in idx.iter().enumerate() { let m = self.ms[j]; v[j] = acc[slot].iter().map(|&z| m.reduce(z)).collect() } v };
-        let (o0, o1) = (self.div_round(&full(acc0), l, pj), self.div_round(&full(acc1), l, pj));
-        let parts = vec![(0..l).map(|j| { let q = self.qs[j]; (0..N).map(|i| ad(x.parts[0][j][i], o0[j][i], q)).collect() }).collect(),
-                         (0..l).map(|j| { let q = self.qs[j]; (0..N).map(|i| ad(x.parts[1][j][i], o1[j][i], q)).collect() }).collect()];
+        let full = |acc: Vec<Vec<u64>>| -> Vec<Vec<u32>> { let mut v = vec![vec![]; pj + 1]; for (slot, &j) in idx.iter().enumerate() { v[j] = reduce_u64(&acc[slot], self.ms[j]) } v };
+        let parts = vec![self.div_round_add(&full(acc0), l, pj, Some(&x.parts[0])), self.div_round_add(&full(acc1), l, pj, Some(&x.parts[1]))];
         LCt { parts, fac: x.fac }
     }
     /// Drop the last limb (divide by q_{l-1} with the BGV correction). Message factor *= q^-1 mod t.
@@ -202,10 +208,105 @@ impl LCtx {
     }
 }
 
+
+// ---------------- AVX2 kernels for the relinearization hot loops (scalar fallbacks are exact equivalents) ----------------
+/// o0 += mont(d * b), o1 += mont(d * a) (u64 accumulators; each term < 2q).
+fn mac2(o0: &mut [u64], o1: &mut [u64], d: &[u32], b: &[u32], a: &[u32], m: M) {
+    let n = d.len(); let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") { i = unsafe { mac2_avx2(o0, o1, d, b, a, m) } }
+    while i < n { o0[i] += m.mont(d[i] as u64 * b[i] as u64); o1[i] += m.mont(d[i] as u64 * a[i] as u64); i += 1 }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mac2_avx2(o0: &mut [u64], o1: &mut [u64], d: &[u32], b: &[u32], a: &[u32], m: M) -> usize {
+    use std::arch::x86_64::*;
+    let (qv, qnv) = (_mm256_set1_epi64x(m.q as i64), _mm256_set1_epi64x(m.qn as i64)); let n = d.len(); let mut i = 0;
+    macro_rules! ld32 { ($p:expr) => { _mm256_cvtepu32_epi64(_mm_loadu_si128($p.as_ptr().add(i) as *const __m128i)) } }
+    macro_rules! mont { ($x:expr, $y:expr) => {{ let p = _mm256_mul_epu32($x, $y); let k = _mm256_mul_epu32(p, qnv); _mm256_srli_epi64(_mm256_add_epi64(p, _mm256_mul_epu32(k, qv)), 32) }} }
+    while i + 4 <= n {
+        let (dv, bv, av) = (ld32!(d), ld32!(b), ld32!(a));
+        let p0 = o0.as_mut_ptr().add(i) as *mut __m256i; let p1 = o1.as_mut_ptr().add(i) as *mut __m256i;
+        _mm256_storeu_si256(p0, _mm256_add_epi64(_mm256_loadu_si256(p0), mont!(dv, bv)));
+        _mm256_storeu_si256(p1, _mm256_add_epi64(_mm256_loadu_si256(p1), mont!(dv, av)));
+        i += 4;
+    }
+    i
+}
+/// out = acc mod q for acc < q 2^32 (two Montgomery steps: mont(mont(z) R^2) = z).
+fn reduce_u64(acc: &[u64], m: M) -> Vec<u32> {
+    let n = acc.len(); let mut o: Vec<u32> = Vec::with_capacity(n); let p = o.as_mut_ptr(); let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") { i = unsafe { reduce_u64_avx2(acc, m, p) } }
+    unsafe { while i < n { p.add(i).write(m.reduce(acc[i])); i += 1 } o.set_len(n) } o
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn reduce_u64_avx2(acc: &[u64], m: M, out: *mut u32) -> usize {
+    use std::arch::x86_64::*;
+    let (qv, qnv, r2v) = (_mm256_set1_epi64x(m.q as i64), _mm256_set1_epi64x(m.qn as i64), _mm256_set1_epi64x(m.r2 as i64));
+    macro_rules! red { ($s:expr) => {{ let s = $s; _mm256_sub_epi64(s, _mm256_andnot_si256(_mm256_cmpgt_epi64(qv, s), qv)) }} }
+    // mont of a full 64-bit x: k = lo32(x) * qn; (x + k q) >> 32 (x < q 2^32 so no overflow: x + kq < 2^64)
+    macro_rules! mont64 { ($x:expr) => {{ let x = $x; let k = _mm256_mul_epu32(x, qnv); _mm256_srli_epi64(_mm256_add_epi64(x, _mm256_mul_epu32(k, qv)), 32) }} }
+    let pick = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    let n = acc.len(); let mut i = 0;
+    while i + 4 <= n {
+        let x = _mm256_loadu_si256(acc.as_ptr().add(i) as *const __m256i);
+        let y = red!(mont64!(x)); let z = red!(mont64!(_mm256_mul_epu32(y, r2v)));
+        _mm_storeu_si128(out.add(i) as *mut __m128i, _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(z, pick)));
+        i += 4;
+    }
+    i
+}
+/// out = (c + a w1 - e w2) mod q with Shoup constants (w < q, sh = floor(w 2^32 / q)); c optional.
+fn lincomb(c: Option<&[u32]>, a: &[u32], w1: u32, e: &[u32], w2: u32, q: u32) -> Vec<u32> {
+    let n = a.len(); let sh1 = (((w1 as u64) << 32) / q as u64) as u32; let sh2 = (((w2 as u64) << 32) / q as u64) as u32;
+    let mut o: Vec<u32> = Vec::with_capacity(n); let p = o.as_mut_ptr(); let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") { i = unsafe { lincomb_avx2(c, a, w1, sh1, e, w2, sh2, q, p) } }
+    let shoup = |x: u32, w: u32, sh: u32| { let x = x as u64; let r = x * w as u64 - ((x * sh as u64) >> 32) * q as u64; (if r >= q as u64 { r - q as u64 } else { r }) as u32 };
+    unsafe { while i < n { let v = sb(shoup(a[i], w1, sh1), shoup(e[i], w2, sh2), q); p.add(i).write(match c { Some(c) => ad(c[i], v, q), None => v }); i += 1 } o.set_len(n) } o
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lincomb_avx2(c: Option<&[u32]>, a: &[u32], w1: u32, sh1: u32, e: &[u32], w2: u32, sh2: u32, q: u32, out: *mut u32) -> usize {
+    use std::arch::x86_64::*;
+    let qv = _mm256_set1_epi32(q as i32);
+    macro_rules! red { ($x:expr) => {{ let x = $x; _mm256_min_epu32(x, _mm256_sub_epi32(x, qv)) }} }
+    macro_rules! shoup { ($x:expr, $w:expr, $sh:expr) => {{ let (x, w, sh) = ($x, $w, $sh);
+        let he = _mm256_srli_epi64(_mm256_mul_epu32(x, sh), 32); let ho = _mm256_mul_epu32(_mm256_srli_epi64(x, 32), sh);
+        let hi = _mm256_blend_epi32(he, ho, 0b1010_1010);
+        red!(_mm256_sub_epi32(_mm256_mullo_epi32(x, w), _mm256_mullo_epi32(hi, qv))) }} }
+    let (w1v, s1v, w2v, s2v) = (_mm256_set1_epi32(w1 as i32), _mm256_set1_epi32(sh1 as i32), _mm256_set1_epi32(w2 as i32), _mm256_set1_epi32(sh2 as i32));
+    let n = a.len(); let mut i = 0;
+    while i + 8 <= n {
+        let x = shoup!(_mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i), w1v, s1v);
+        let y = shoup!(_mm256_loadu_si256(e.as_ptr().add(i) as *const __m256i), w2v, s2v);
+        let d = _mm256_sub_epi32(x, y); let mut v = _mm256_min_epu32(d, _mm256_add_epi32(d, qv)); // (x - y) mod q
+        if let Some(c) = c { v = red!(_mm256_add_epi32(v, _mm256_loadu_si256(c.as_ptr().add(i) as *const __m256i))) }
+        _mm256_storeu_si256(out.add(i) as *mut __m256i, v); i += 8;
+    }
+    i
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn c(x: i128) -> i64 { let t = T as i128; let r = x.rem_euclid(t); (if r > t / 2 { r - t } else { r }) as i64 }
+    #[test] fn kernels_match_scalar() {
+        let k = LCtx::new(2); let mut rng = Rng::new();
+        for j in 0..2 { let m = k.ms[j]; let q = m.q;
+            for &n in &[3usize, 8, 13, 1000] {
+                let v = |rng: &mut Rng| -> Vec<u32> { (0..n).map(|_| rng.below(q)).collect() }; let (d, b, a, c, e) = (v(&mut rng), v(&mut rng), v(&mut rng), v(&mut rng), v(&mut rng));
+                let (mut o0, mut o1) = (vec![5u64; n], vec![7u64; n]); mac2(&mut o0, &mut o1, &d, &b, &a, m);
+                for i in 0..n { assert_eq!(o0[i], 5 + m.mont(d[i] as u64 * b[i] as u64)); assert_eq!(o1[i], 7 + m.mont(d[i] as u64 * a[i] as u64)); }
+                let acc: Vec<u64> = (0..n).map(|i| o0[i] * 3 + i as u64).collect(); let r = reduce_u64(&acc, m);
+                for i in 0..n { assert_eq!(r[i] as u64, acc[i] % q as u64) }
+                let (w1, w2) = (rng.below(q), rng.below(q));
+                for cc in [None, Some(&c[..])] { let r = lincomb(cc, &a, w1, &e, w2, q);
+                    for i in 0..n { let want = ((cc.map_or(0, |c| c[i] as u64) + a[i] as u64 * w1 as u64 % q as u64 + q as u64 - e[i] as u64 * w2 as u64 % q as u64) % q as u64) as u32; assert_eq!(r[i], want) } }
+            } }
+    }
     #[test] fn relin_and_mod_switch_exact() {
         if T > 1 << 20 { return } // needs a small t (see module docs)
         let mut k = LCtx::new(4); let ev = k.evk();
