@@ -23,8 +23,8 @@ class Sym {
 // With { refresh: true }, products that would exceed maxDegree are allowed: the planner inserts refresh points
 // (the key holder decrypts and re-encrypts the operand, resetting it to degree 1), and run() becomes async,
 // taking refresh(encryptedArray) -> Promise<EncryptedArray> (e.g. an HTTP round trip to the client).
-function compile(fn, { maxDegree = 2, refresh = false } = {}) {
-  const inputs = Array.from({ length: fn.length }, (_, i) => Object.assign(new Sym('input', [], 1), { index: i }));
+function compile(fn, { maxDegree = 2, refresh = false, arity } = {}) {
+  const inputs = Array.from({ length: arity ?? fn.length }, (_, i) => Object.assign(new Sym('input', [], 1), { index: i }));
   const out = fn(...inputs);
   if (!(out instanceof Sym)) throw new TypeError('function must return an encrypted value');
   // topological order + checks
@@ -55,6 +55,11 @@ function compile(fn, { maxDegree = 2, refresh = false } = {}) {
   // dot of two degree-1 inputs uses the fused kernel; higher degrees fall back to mul + sum
   return {
     degree, nodes: order.length, refreshes: refreshed.size,
+    /** Portable plan: data only (op names, operand indices, integer constants), safe to send to a server. */
+    toJSON() {
+      const idx = new Map(order.map((s, i) => [s, i]));
+      return { v: 1, inputs: inputs.length, nodes: order.map((s) => ({ op: s.op, args: s.args.map((a) => idx.get(a)), ...(s.op === 'input' ? { index: s.index } : {}), ...(s.extra !== undefined ? { k: s.extra } : {}) })) };
+    },
     run(server, ...enc) {
       if (refreshed.size) throw new Error('this plan needs refresh: use runAsync(server, refreshFn, ...inputs)');
       return this.runAsync(server, null, ...enc, SYNC);
@@ -88,4 +93,33 @@ function compile(fn, { maxDegree = 2, refresh = false } = {}) {
     },
   };
 }
-module.exports = { compile };
+// Rebuild a program from a plan (e.g. received over HTTP). Validates everything: known ops only, operands
+// strictly earlier, integer constants, bounded size. The result is re-planned (degree check / refresh points)
+// by compile() with the server's own maxDegree, so a client can't push a value past the decryptable degree.
+const OPS = { add: 2, mul: 2, dot: 2, scale: 1, shift: 1, affine: 1, sum: 1 };
+function fromJSON(plan, opts = {}) {
+  if (!plan || plan.v !== 1 || !Number.isInteger(plan.inputs) || plan.inputs < 1 || plan.inputs > 64 || !Array.isArray(plan.nodes) || plan.nodes.length < 1 || plan.nodes.length > 10000) throw new Error('bad plan');
+  const isInt = (k) => Number.isSafeInteger(k);
+  plan.nodes.forEach((n, i) => {
+    if (n.op === 'input') { if (!Number.isInteger(n.index) || n.index < 0 || n.index >= plan.inputs || (n.args && n.args.length)) throw new Error(`bad input node ${i}`); return; }
+    if (!(n.op in OPS) || !Array.isArray(n.args) || n.args.length !== OPS[n.op] || !n.args.every((a) => Number.isInteger(a) && a >= 0 && a < i)) throw new Error(`bad node ${i}`);
+    if (n.op === 'scale' || n.op === 'shift') { if (!isInt(n.k)) throw new Error(`bad constant at ${i}`); }
+    else if (n.op === 'affine') { if (!Array.isArray(n.k) || n.k.length !== 2 || !n.k.every(isInt)) throw new Error(`bad constants at ${i}`); }
+  });
+  const fn = (...ins) => {
+    const v = [];
+    for (const n of plan.nodes) {
+      const a = (j) => v[n.args[j]];
+      switch (n.op) {
+        case 'input': v.push(ins[n.index]); break;
+        case 'add': case 'mul': case 'dot': v.push(a(0)[n.op](a(1))); break;
+        case 'scale': case 'shift': v.push(a(0)[n.op](n.k)); break;
+        case 'affine': v.push(a(0).affine(n.k[0], n.k[1])); break;
+        case 'sum': v.push(a(0).sum()); break;
+      }
+    }
+    return v[v.length - 1];
+  };
+  return compile(fn, { ...opts, arity: plan.inputs });
+}
+module.exports = { compile, fromJSON };

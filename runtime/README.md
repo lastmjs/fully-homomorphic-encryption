@@ -99,3 +99,13 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
 - **No CCA security.** If a malicious server can observe *anything* about what the key holder does with decrypted results, adaptive "reaction" attacks can recover the key in about N queries. This is inherent to FHE schemes. Keys are per-process (`init` generates a fresh key), so rotate keys and never expose decryption outcomes or errors to the server.
 - **No circuit privacy** (server-side plaintexts can leak to the key holder). That's fine in the single-user model.
 - **Secrets aren't zeroized on drop.**
+
+## Deep programs over HTTP (`examples/server.js` `/run` + `/continue`, `examples/deep_client.js`)
+- The client writes an ordinary JS function over encrypted values. `trace.js` compiles it to a **plan**: JSON with only op names, operand indices and integer constants, no code.
+- The server validates the plan (`fromJSON`: whitelist, backward references, size limits) and re-plans it with its own `MAX_DEGREE`. It then runs the plan, pausing at each refresh point: it sends that ciphertext to the client and waits for a fresh encryption on `/continue/<128-bit id>`, with a timeout.
+- **Measured on loopback** (default build, capacity degree 3), (x·y)⁸ + 2x + 1, so degree 17:
+  - exact;
+  - 3 refresh round trips;
+  - 2.9 µs per element end to end at n = 2^16, counting input upload, HTTP and refreshes;
+  - refresh traffic 36 B per element down (degree 2) and 12 B per element up (seeded).
+- **Security reminder:** the client must refresh *unconditionally* and must not reveal failures (see the CCA note above).
