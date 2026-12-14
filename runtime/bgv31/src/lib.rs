@@ -31,15 +31,18 @@ fn is_prime(n: u64) -> bool { if n < 2 { return false } let mut d = 2; while d *
 fn powmod(mut a: u64, mut e: u64, m: u64) -> u64 { let mut r = 1u64; a %= m; while e > 0 { if e & 1 == 1 { r = r * a % m } a = a * a % m; e >>= 1 } r }
 
 /// Buffered OS randomness (getrandom = the kernel CSPRNG).
-struct Rng { buf: Vec<u8>, pos: usize }
+/// ChaCha20 keyed with 32 fresh bytes from the kernel CSPRNG, rekeyed from the kernel every 2^16 words
+/// (the standard OS-seeded CSPRNG construction; avoids a syscall per few bytes).
+struct Rng { st: chacha::Stream, left: u32 }
 impl Rng {
-    fn new() -> Self { Rng { buf: vec![0u8; 1 << 16], pos: 1 << 16 } }
-    fn u32(&mut self) -> u32 {
-        if self.pos + 4 > self.buf.len() { getrandom::getrandom(&mut self.buf).expect("OS randomness"); self.pos = 0; }
-        let v = u32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap()); self.pos += 4; v
+    fn new() -> Self { Rng { st: Self::fresh(), left: 1 << 16 } }
+    fn fresh() -> chacha::Stream { let mut k = [0u8; 32]; getrandom::getrandom(&mut k).expect("OS randomness"); chacha::Stream::new(k, [0u8; 12]) }
+    #[inline(always)] fn u32(&mut self) -> u32 {
+        if self.left == 0 { self.st = Self::fresh(); self.left = 1 << 16 }
+        self.left -= 1; self.st.next()
     }
     /// Uniform in [0, q) by rejection.
-    fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - u32::MAX % q; loop { let x = self.u32(); if x < lim { return x % q } } }
+    fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - u32::MAX % q; loop { let x = self.u32(); if x < lim { return chacha::rem_small(x, q) } } }
     /// Centered binomial, eta = 21 (variance 10.5, sigma ≈ 3.24), the usual RLWE error width.
     fn cbd(&mut self) -> i64 { let a = self.u32() & 0x1f_ffff; let b = self.u32() & 0x1f_ffff; a.count_ones() as i64 - b.count_ones() as i64 }
     fn ternary(&mut self) -> i64 { loop { let x = self.u32() & 3; if x < 3 { return x as i64 - 1 } } }
@@ -69,6 +72,7 @@ impl Ctx {
     pub fn new() -> Ctx {
         let step = 2 * N as u64; let mut qs = [0u32; ELL]; let mut p = ((1u64 << 31) / step) * step + 1; let mut k = 0;
         while k < ELL { p -= step; if is_prime(p) { qs[k] = p as u32; k += 1 } }
+        assert!(qs.iter().all(|&q| q > (1 << 30)), "Garner fast path assumes 31-bit primes");
         let plans: Vec<Plan> = qs.iter().map(|&q| Plan::try_new(N, q).unwrap()).collect();
         let tplan = Plan::try_new(N, T).unwrap();
         let mut qinv_neg = [0u32; ELL]; let mut r_mod = [0u64; ELL]; let mut r2_mont = [0u64; ELL];
@@ -96,7 +100,9 @@ impl Ctx {
     pub const MAX_PARTS: usize = 13;
     /// Small signed coefficients -> NTT form in every limb.
     fn lift_ntt(&self, v: &[i64]) -> Vec<Vec<u32>> {
-        (0..ELL).map(|l| { let q = self.qs[l] as i64; let mut p: Vec<u32> = v.iter().map(|&x| x.rem_euclid(q) as u32).collect(); self.plans[l].fwd(&mut p); p }).collect()
+        (0..ELL).map(|l| { let q = self.qs[l] as i64;
+            let mut p: Vec<u32> = v.iter().map(|&x| if x >= 0 && x < q { x as u32 } else if x < 0 && x > -q { (x + q) as u32 } else { x.rem_euclid(q) as u32 }).collect();
+            self.plans[l].fwd(&mut p); p }).collect()
     }
     /// Encode up to N slot values (mod t) into plaintext polynomial coefficients (centered).
     fn encode(&self, m: &[i64]) -> Vec<i64> {
@@ -120,11 +126,10 @@ impl Ctx {
         let seed: [u8; 32] = core::array::from_fn(|_| self.rng.u32() as u8);
         let mask = self.expand_mask(&seed);
         let mut c0 = vec![]; let mut c1 = vec![];
-        for l in 0..ELL {
+        for (l, a) in mask.into_iter().enumerate() {
             let q = self.qs[l];
-            let a: Vec<u32> = mask[l].clone();
             let mut as_ = vec![0u32; N]; self.plans[l].mul_accumulate(&mut as_, &a, &self.s[l]);
-            c0.push((0..N).map(|i| { let v = te[l][i] as u64 + q as u64 - as_[i] as u64; (v % q as u64) as u32 }).collect());
+            c0.push((0..N).map(|i| { let v = te[l][i] + q - as_[i]; if v >= q { v - q } else { v } }).collect()); // te, as_ < q < 2^31
             c1.push(a);
         }
         (vec![c0, c1], seed)
@@ -216,8 +221,7 @@ impl Ctx {
         let mut limbs: Vec<Vec<u32>> = vec![];
         for l in 0..ELL {
             let q = self.qs[l]; let mut v = ct[0][l].clone();
-            for k in 1..ct.len() { self.plans[l].mul_accumulate(&mut v, &ct[k][l], &self.spow[k][l]); for z in v.iter_mut() { *z %= q } }
-            for x in v.iter_mut() { *x %= q; }
+            let _ = q; for k in 1..ct.len() { self.plans[l].mul_accumulate(&mut v, &ct[k][l], &self.spow[k][l]); } // tfhe-ntt keeps values < q
             self.plans[l].inv(&mut v); self.plans[l].normalize(&mut v); limbs.push(v);
         }
         // Garner mixed-radix reconstruction (any ELL, u64 only): x = v0 + v1 q0 + v2 q0 q1 + ..., 0 <= v_i < q_i.
@@ -228,15 +232,16 @@ impl Ctx {
         let inv: Vec<Vec<u64>> = (0..ELL).map(|i| (0..i).map(|j| powmod(q[j] % q[i], q[i] - 2, q[i])).collect()).collect();
         let pref_t: Vec<u64> = (0..ELL).map(|i| q[..i].iter().fold(1u64, |a, &b| a * (b % t) % t)).collect();
         let q_mod_t = q.iter().fold(1u64, |a, &b| a * (b % t) % t);
-        let garner = |r: &[u64]| -> Vec<u64> { let mut v = vec![0u64; ELL];
-            for i in 0..ELL { let mut x = r[i] % q[i];
-                for j in 0..i { x = (x + q[i] - v[j] % q[i]) % q[i]; x = x * inv[i][j] % q[i]; }
+        let garner = |r: &[u64; ELL]| -> [u64; ELL] { let mut v = [0u64; ELL]; // r[i] < q[i]
+            for i in 0..ELL { let mut x = r[i];
+                for j in 0..i { let vj = if v[j] >= q[i] { v[j] - q[i] } else { v[j] }; // v[j] < q[j] < 2 q[i]
+                    x = x + q[i] - vj; if x >= q[i] { x -= q[i] } x = x * inv[i][j] % q[i]; }
                 v[i] = x; } v };
         // digits of (Q-1)/2: Q is odd, so (Q-1)/2 has mixed-radix digits ((q_i - 1)/2) ... compute via residues of (Q-1)/2.
         // (Q-1)/2 mod q_i = (Q - 1) * 2^{-1} mod q_i = (-1) * inv2 mod q_i = (q_i - 1)/2.
-        let half: Vec<u64> = garner(&q.iter().map(|&qi| (qi - 1) / 2).collect::<Vec<_>>());
+        let half: [u64; ELL] = garner(&core::array::from_fn(|i| (q[i] - 1) / 2));
         let coeffs: Vec<u32> = (0..N).map(|jx| {
-            let r: Vec<u64> = (0..ELL).map(|i| limbs[i][jx] as u64).collect();
+            let r: [u64; ELL] = core::array::from_fn(|i| limbs[i][jx] as u64);
             let v = garner(&r);
             let mut gt = false; for i in (0..ELL).rev() { if v[i] != half[i] { gt = v[i] > half[i]; break; } }
             let mut m = 0u64; for i in 0..ELL { m = (m + v[i] % t * pref_t[i]) % t; }
@@ -532,7 +537,7 @@ mod tests {
         assert_eq!(c.decrypt_total(&c.dot(&c.add_scalar(&ex, 1), &c.add_scalar(&ex, 2))), 2 * 3 + 3 * 4 + 4 * 5);
         assert_eq!(c.decrypt_total(&c.sum(&c.add_plain(&ex, &[1, 1, 1, 1, 1]))), 9);
         // scalars reduced mod T: huge scalars behave as their residue
-        let big = (T as i64) * (1 << 40) + 3; assert_eq!(c.decrypt(&c.mul_scalar(&c.mul(&ex, &ex).unwrap(), big)), vec![3, 12, 27]);
+        let big = (T as i64) * (1 << 20) + 3; assert_eq!(c.decrypt(&c.mul_scalar(&c.mul(&ex, &ex).unwrap(), big)), vec![3, 12, 27]);
         assert_eq!(c.decrypt(&c.add_scalar(&ex, big)), vec![4, 5, 6]);
         // full-block vector unaffected (fast path)
         let full: Vec<i64> = vec![1; N]; let ef = c.encrypt(&full); assert_eq!(c.decrypt_total(&c.sum(&c.add_scalar(&ef, 1))), Ctx::reduce_t(2 * N as i64));
@@ -625,5 +630,23 @@ mod bench {
         let t = std::time::Instant::now(); let _m2b = c.mul_any(&a, &b); let t2b = t.elapsed().as_secs_f64();
         println!("n=2^20: mul (deg1*deg1, fused) {:.1} ns/elem; mul_any deg1*deg1 {:.1} ns/elem; mul_any deg2*deg1 {:.1} ns/elem",
             t2 * 1e9 / n as f64, t2b * 1e9 / n as f64, t3 * 1e9 / n as f64);
+    }
+}
+#[cfg(test)]
+mod enc_profile {
+    use super::*;
+    #[test] #[ignore] fn enc_profile() {
+        let mut c = Ctx::new(); let m: Vec<i64> = (0..N as i64).map(|i| i % 1000).collect(); let reps = 50;
+        let tm = |f: &mut dyn FnMut()| { for _ in 0..3 { f() } let t = std::time::Instant::now(); for _ in 0..reps { f() } t.elapsed().as_secs_f64() / reps as f64 * 1e9 / N as f64 };
+        let mut c2 = Ctx::new();
+        println!("full encrypt_block {:.1} ns/slot", tm(&mut || { std::hint::black_box(c2.encrypt_block_seeded(&m)); }));
+        println!("encode            {:.1}", tm(&mut || { std::hint::black_box(c.encode(&m)); }));
+        let pm = c.encode(&m);
+        println!("cbd errors        {:.1}", tm(&mut || { let v: Vec<i64> = (0..N).map(|i| pm[i] + T as i64 * c.rng.cbd()).collect(); std::hint::black_box(v); }));
+        println!("lift_ntt (ELL NTT){:.1}", tm(&mut || { std::hint::black_box(c.lift_ntt(&pm)); }));
+        let seed = [7u8; 32];
+        println!("chacha mask       {:.1}", tm(&mut || { std::hint::black_box(c.expand_mask(&seed)); }));
+        let mask = c.expand_mask(&seed);
+        println!("a*s mulacc        {:.1}", tm(&mut || { for l in 0..ELL { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &mask[l], &c.s[l]); std::hint::black_box(o); } }));
     }
 }

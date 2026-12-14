@@ -14,12 +14,13 @@
 | Program | Refreshes | Server + refresh | Refresh cost |
 |---|---|---|---|
 | x¹⁶ + 3x (4 squarings) | 3 | 0.91 µs/element (exact) | 265 ns/element each |
+| same, after client-path optimizations (below) | 3 | **0.53 µs/element** (exact) | **135 ns/element** each |
 
 | Way to reset noise | Cost per slot | Needs |
 |---|---|---|
 | CKKS functional bootstrapping, CPU (measured, note 04) | 198 µs | eval keys, deep parameters |
 | Relinearize + mod-switch every level (model, note 05) | ≈ 0.15 µs per level, but depth ≤ limbs | eval key (circular security) |
-| **Client-aided refresh** | **0.27 µs CPU + 36 B/element of network** | the key holder online |
+| **Client-aided refresh** | **0.135 µs CPU + 36 B/element of network** | the key holder online |
 
 **Costs and limits.**
 - **Network:** each refresh moves the degree-d ciphertext down (≈ 12·(d+1) B per element at ℓ = 3) and a seeded fresh one up (12 B per element). At 1 Gbit/s that's ≈ 0.3–0.5 µs per element per refresh, comparable to the CPU cost. On a WAN, latency adds one round trip per refresh *level* (independent refresh points batch into one round trip).
@@ -31,3 +32,13 @@
 - a cheaper refresh encoding (the client sends back only c0 via seeds: done);
 - vectorized NTT;
 - batching independent refreshes into one round trip.
+
+## Client-path optimizations (same day)
+Profiling `encrypt_block` (ns per slot, ℓ = 3) went from 119 to 70:
+- `lift_ntt` had a division per coefficient: 35 → 20.
+- Error sampling was syscall-bound (`getrandom` per 64 KiB): 21 → 8. It now uses ChaCha20 keyed with 32 fresh kernel bytes, rekeyed every 2^16 words.
+- Mask expansion ran scalar ChaCha with `%`: 26 → 10. It now runs 8 lanes in parallel, with a division-free reduction that is bit-identical to `%`, so the seeded format is unchanged. Tests check the RFC 8439 vector, the 8-lane output against the scalar keystream, and `rem_small` against `%`.
+
+Decryption: Garner reconstruction used heap vectors and divisions per coefficient: 138 → 57 ns per element.
+
+Net effect: refresh (decrypt + re-encrypt) went from 265 to **135 ns per element**.

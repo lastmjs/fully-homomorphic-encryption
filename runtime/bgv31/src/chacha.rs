@@ -18,13 +18,41 @@ pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
     for i in 0..16 { w[i] = w[i].wrapping_add(st[i]) }
     w
 }
-/// Stream of u32 words from (key, nonce), counter from 0.
-pub struct Stream { key: [u8; 32], nonce: [u8; 12], ctr: u32, buf: [u32; 16], pos: usize }
+/// 8 consecutive blocks (counters ctr..ctr+8) computed lane-parallel (auto-vectorizes to AVX2 with
+/// target-cpu=native). Output is identical to calling `block` eight times.
+fn block8(key: &[u8; 32], ctr: u32, nonce: &[u8; 12], out: &mut [u32; 128]) {
+    let mut init = [[0u32; 8]; 16];
+    let k: [u32; 8] = core::array::from_fn(|i| u32::from_le_bytes(key[4 * i..4 * i + 4].try_into().unwrap()));
+    let nn: [u32; 3] = core::array::from_fn(|i| u32::from_le_bytes(nonce[4 * i..4 * i + 4].try_into().unwrap()));
+    let c = [0x61707865u32, 0x3320646e, 0x79622d32, 0x6b206574];
+    for lane in 0..8 { for i in 0..4 { init[i][lane] = c[i] } for i in 0..8 { init[4 + i][lane] = k[i] }
+        init[12][lane] = ctr.wrapping_add(lane as u32); for i in 0..3 { init[13 + i][lane] = nn[i] } }
+    let mut w = init;
+    #[inline(always)] fn qr8(s: &mut [[u32; 8]; 16], a: usize, b: usize, c: usize, d: usize) {
+        for l in 0..8 { s[a][l] = s[a][l].wrapping_add(s[b][l]); s[d][l] = (s[d][l] ^ s[a][l]).rotate_left(16); }
+        for l in 0..8 { s[c][l] = s[c][l].wrapping_add(s[d][l]); s[b][l] = (s[b][l] ^ s[c][l]).rotate_left(12); }
+        for l in 0..8 { s[a][l] = s[a][l].wrapping_add(s[b][l]); s[d][l] = (s[d][l] ^ s[a][l]).rotate_left(8); }
+        for l in 0..8 { s[c][l] = s[c][l].wrapping_add(s[d][l]); s[b][l] = (s[b][l] ^ s[c][l]).rotate_left(7); }
+    }
+    for _ in 0..10 { qr8(&mut w, 0, 4, 8, 12); qr8(&mut w, 1, 5, 9, 13); qr8(&mut w, 2, 6, 10, 14); qr8(&mut w, 3, 7, 11, 15);
+                     qr8(&mut w, 0, 5, 10, 15); qr8(&mut w, 1, 6, 11, 12); qr8(&mut w, 2, 7, 8, 13); qr8(&mut w, 3, 4, 9, 14); }
+    for lane in 0..8 { for i in 0..16 { out[lane * 16 + i] = w[i][lane].wrapping_add(init[i][lane]) } }
+}
+/// Stream of u32 words from (key, nonce), counter from 0 (RFC 8439 keystream order).
+pub struct Stream { key: [u8; 32], nonce: [u8; 12], ctr: u32, buf: [u32; 128], pos: usize }
 impl Stream {
-    pub fn new(key: [u8; 32], nonce: [u8; 12]) -> Self { Stream { key, nonce, ctr: 0, buf: [0; 16], pos: 16 } }
-    pub fn next(&mut self) -> u32 { if self.pos == 16 { self.buf = block(&self.key, self.ctr, &self.nonce); self.ctr = self.ctr.checked_add(1).expect("stream exhausted"); self.pos = 0 } let v = self.buf[self.pos]; self.pos += 1; v }
-    /// Uniform in [0, q) by rejection (same rule as the OS-randomness path).
-    pub fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - u32::MAX % q; loop { let x = self.next(); if x < lim { return x % q } } }
+    pub fn new(key: [u8; 32], nonce: [u8; 12]) -> Self { Stream { key, nonce, ctr: 0, buf: [0; 128], pos: 128 } }
+    #[inline(always)] pub fn next(&mut self) -> u32 {
+        if self.pos == 128 { assert!(self.ctr <= u32::MAX - 8, "stream exhausted"); block8(&self.key, self.ctr, &self.nonce, &mut self.buf); self.ctr += 8; self.pos = 0 }
+        let v = self.buf[self.pos]; self.pos += 1; v }
+    /// Uniform in [0, q) by rejection (same rule as the OS-randomness path). For q > 2^30, x % q is at most
+    /// three conditional subtractions (x < 2^32 < 4q), so no division.
+    #[inline(always)] pub fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - u32::MAX % q; loop { let x = self.next(); if x < lim { return rem_small(x, q) } } }
+}
+/// x mod q without division when q > 2^30 (else falls back to %). Bit-identical to x % q.
+#[inline(always)] pub fn rem_small(mut x: u32, q: u32) -> u32 {
+    if q <= (1 << 30) { return x % q }
+    if x >= q { x -= q } if x >= q { x -= q } if x >= q { x -= q } x
 }
 #[cfg(test)]
 mod t {
@@ -35,5 +63,10 @@ mod t {
         let want = [0xe4e7f110u32, 0x15593bd1, 0x1fdd0f50, 0xc47120a3, 0xc7f4d1c7, 0x0368c033, 0x9aaa2204, 0x4e6cd4c3,
                     0x466482d2, 0x09aa9f07, 0x05d7c214, 0xa2028bd9, 0xd19c12b5, 0xb94e16de, 0xe883d0cb, 0x4e3c50a2];
         assert_eq!(out, want);
+        // 8-lane path produces the same keystream as the scalar block function
+        let mut b8 = [0u32; 128]; super::block8(&key, 1, &nonce, &mut b8); assert_eq!(b8[..16], want);
+        for j in 0..8 { assert_eq!(b8[16 * j..16 * j + 16], super::block(&key, 1 + j as u32, &nonce)) }
+        let mut st = super::Stream::new(key, nonce); for c in 0..20u32 { let b = super::block(&key, c, &nonce); for i in 0..16 { assert_eq!(st.next(), b[i]) } }
+        for x in [0u32, 5, (1 << 31) - 1, 1 << 31, u32::MAX, 3_000_000_000] { for q in [1_073_643_521u32, 2_147_352_577] { assert_eq!(super::rem_small(x, q), x % q) } }
     }
 }
