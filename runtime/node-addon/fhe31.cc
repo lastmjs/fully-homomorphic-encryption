@@ -8,6 +8,9 @@ extern "C" {
 struct Ctx; struct EVec;
 Ctx* bgv_new(); EVec* bgv_encrypt(Ctx*, const int32_t*, size_t); void bgv_free(EVec*); size_t bgv_len(const EVec*);
 EVec* bgv_add(const Ctx*, const EVec*, const EVec*); EVec* bgv_sum(const Ctx*, const EVec*); EVec* bgv_dot(const Ctx*, const EVec*, const EVec*);
+EVec* bgv_mul(const Ctx*, const EVec*, const EVec*); EVec* bgv_mul_plain(const Ctx*, const EVec*, const int32_t*, size_t); EVec* bgv_add_plain(const Ctx*, const EVec*, const int32_t*, size_t);
+EVec* bgv_mul_scalar(const Ctx*, const EVec*, int64_t); EVec* bgv_add_scalar(const Ctx*, const EVec*, int64_t);
+EVec* bgv_affine_scalar(const Ctx*, const EVec*, int64_t, int64_t);
 void bgv_decrypt(const Ctx*, const EVec*, int32_t*); int64_t bgv_decrypt_total(const Ctx*, const EVec*);
 }
 static Ctx* G = nullptr;
@@ -26,6 +29,26 @@ static napi_value Encrypt(napi_env env, napi_callback_info info) {
 }
 static napi_value Add(napi_env env, napi_callback_info info) { napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "add(x, y)"); EVec *x = arg(env, a[0]), *y = arg(env, a[1]); if (!x || !y) return err(env, "add expects encrypted vectors"); return wrap(env, bgv_add(G, x, y)); }
 static napi_value Dot(napi_env env, napi_callback_info info) { napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "dot(x, y)"); EVec *x = arg(env, a[0]), *y = arg(env, a[1]); if (!x || !y) return err(env, "dot expects encrypted vectors"); return wrap(env, bgv_dot(G, x, y)); }
+static napi_value Mul(napi_env env, napi_callback_info info) { napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "mul(x, y)"); EVec *x = arg(env, a[0]), *y = arg(env, a[1]); if (!x || !y) return err(env, "mul expects encrypted vectors"); return wrap(env, bgv_mul(G, x, y)); }
+template <class F> static napi_value PlainOp(napi_env env, napi_callback_info info, F f) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "expects (encrypted, Int32Array)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "first argument must be encrypted");
+    napi_typedarray_type t; size_t len; void* data; napi_value ab; size_t off;
+    if (napi_get_typedarray_info(env, a[1], &t, &len, &data, &ab, &off) != napi_ok || t != napi_int32_array) return err(env, "second argument must be an Int32Array");
+    return wrap(env, f(x, static_cast<int32_t*>(data), len));
+}
+static napi_value MulPlain(napi_env env, napi_callback_info info) { return PlainOp(env, info, [](EVec* x, int32_t* p, size_t n) { return bgv_mul_plain(G, x, p, n); }); }
+static napi_value AddPlain(napi_env env, napi_callback_info info) { return PlainOp(env, info, [](EVec* x, int32_t* p, size_t n) { return bgv_add_plain(G, x, p, n); }); }
+template <class F> static napi_value ScalarOp(napi_env env, napi_callback_info info, F f) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "expects (encrypted, number)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "first argument must be encrypted");
+    int64_t k; if (napi_get_value_int64(env, a[1], &k) != napi_ok) return err(env, "second argument must be a number"); return wrap(env, f(x, k));
+}
+static napi_value MulScalar(napi_env env, napi_callback_info info) { return ScalarOp(env, info, [](EVec* x, int64_t k) { return bgv_mul_scalar(G, x, k); }); }
+static napi_value AddScalar(napi_env env, napi_callback_info info) { return ScalarOp(env, info, [](EVec* x, int64_t k) { return bgv_add_scalar(G, x, k); }); }
+static napi_value Affine(napi_env env, napi_callback_info info) {
+    napi_value a[3]; if (args(env, info, a, 3) < 3) return err(env, "affine(x, a, b)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "first argument must be encrypted");
+    int64_t p, q; if (napi_get_value_int64(env, a[1], &p) != napi_ok || napi_get_value_int64(env, a[2], &q) != napi_ok) return err(env, "a and b must be numbers");
+    return wrap(env, bgv_affine_scalar(G, x, p, q));
+}
 static napi_value Sum(napi_env env, napi_callback_info info) { napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "sum(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "sum expects an encrypted vector"); return wrap(env, bgv_sum(G, x)); }
 static napi_value Decrypt(napi_env env, napi_callback_info info) {
     napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "decrypt(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "decrypt expects an encrypted vector");
@@ -40,7 +63,9 @@ static napi_value Module(napi_env env, napi_value exports) {
     napi_property_descriptor d[] = {
         {"init", 0, Init, 0, 0, 0, napi_default, 0}, {"encrypt", 0, Encrypt, 0, 0, 0, napi_default, 0}, {"add", 0, Add, 0, 0, 0, napi_default, 0},
         {"dot", 0, Dot, 0, 0, 0, napi_default, 0}, {"sum", 0, Sum, 0, 0, 0, napi_default, 0}, {"decrypt", 0, Decrypt, 0, 0, 0, napi_default, 0},
-        {"decryptTotal", 0, DecryptTotal, 0, 0, 0, napi_default, 0}};
+        {"decryptTotal", 0, DecryptTotal, 0, 0, 0, napi_default, 0}, {"mul", 0, Mul, 0, 0, 0, napi_default, 0},
+        {"mulPlain", 0, MulPlain, 0, 0, 0, napi_default, 0}, {"addPlain", 0, AddPlain, 0, 0, 0, napi_default, 0},
+        {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;
 }
 NAPI_MODULE(fhe31, Module)

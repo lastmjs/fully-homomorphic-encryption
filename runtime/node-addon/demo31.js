@@ -16,6 +16,22 @@ const rows = [];
   const [, tp] = time(() => { for (let i = 0; i < n; i++) out[i] = x[i] + y[i]; return out; }, 200);
   const [c, tc] = time(() => fhe.add(X, Y), 10); const d = fhe.decrypt(c); let ok = true; for (let i = 0; i < n; i++) if (d[i] !== mod(x[i] + y[i])) { ok = false; break; }
   rows.push(['add (elementwise)', tc, tp, ok]); }
+{ const out = new Int32Array(n);
+  const [, tp] = time(() => { for (let i = 0; i < n; i++) out[i] = x[i] * y[i]; return out; }, 200);
+  const [c, tc] = time(() => fhe.mul(X, Y), 5); const d = fhe.decrypt(c); let ok = true; for (let i = 0; i < n; i++) if (d[i] !== mod(x[i] * y[i])) { ok = false; break; }
+  rows.push(['mul (elementwise)', tc, tp, ok]); }
+{ const out = new Int32Array(n); const a = new Int32Array(n).fill(3), b = new Int32Array(n).fill(7);
+  const [, tp] = time(() => { for (let i = 0; i < n; i++) out[i] = a[i] * x[i] + b[i]; return out; }, 200);
+  const [c, tc] = time(() => fhe.addPlain(fhe.mulPlain(X, a), b), 3); const d = fhe.decrypt(c); let ok = true; for (let i = 0; i < n; i++) if (d[i] !== mod(3 * x[i] + 7)) { ok = false; break; }
+  rows.push(['affine a*x+b (plain a,b)', tc, tp, ok]); }
+{ const out = new Int32Array(n);
+  const [, tp] = time(() => { for (let i = 0; i < n; i++) out[i] = 3 * x[i] + 7; return out; }, 200);
+  const [c, tc] = time(() => fhe.addScalar(fhe.mulScalar(X, 3), 7), 5); const d = fhe.decrypt(c); let ok = true; for (let i = 0; i < n; i++) if (d[i] !== mod(3 * x[i] + 7)) { ok = false; break; }
+  rows.push(['affine 3*x+7 (scalars)', tc, tp, ok]); }
+{ const out = new Int32Array(n);
+  const [, tp] = time(() => { for (let i = 0; i < n; i++) out[i] = 3 * x[i] + 7; return out; }, 200);
+  const [c, tc] = time(() => fhe.affine(X, 3, 7), 5); const d = fhe.decrypt(c); let ok = true; for (let i = 0; i < n; i++) if (d[i] !== mod(3 * x[i] + 7)) { ok = false; break; }
+  rows.push(['affine 3*x+7 (fused)', tc, tp, ok]); }
 console.log(`n = ${n}; encrypt ${tenc.toFixed(0)} ms per vector (client side)`);
 for (const [name, tc, tp, ok] of rows)
   console.log(`${name.padEnd(20)} encrypted ${tc.toFixed(2).padStart(8)} ms   plain JS ${tp.toFixed(3).padStart(7)} ms   ${(tc / tp).toFixed(1).padStart(6)}x   correct=${ok}`);

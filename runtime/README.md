@@ -15,14 +15,22 @@ Two Node.js N-API addons. They have the same API shape, except that `fhe31` retu
 - `sum` and `dot` return a ciphertext whose slots sum to the answer: degree 2 for `dot`, with no relinearization. The key holder finishes the job with `decryptTotal` (decrypt using s and s², then add the slots). This is exact and needs no evaluation keys at all.
 - Tests: `cargo test --release --offline` in `bgv31/` (round trip, add, sum, dot over multiple blocks with a partial last block).
 
-## Measured (one core, this machine; JS baselines are warmed for-loops, `demo31.js`)
-| Workload | n = 2^20 | n = 2^22 |
+## Measured (one core, this machine; JS baselines are warmed for-loops, `demo31.js`, n = 2^20)
+| Workload | vs Node | Note |
 |---|---|---|
-| encrypted sum | **5.9×** Node | **5.5×** |
-| encrypted · encrypted dot product | **5.4×** | **4.1×** |
-| encrypted + encrypted (elementwise) | **8.8×** | **8.4×** |
+| encrypted sum | **6.4×** | result finished by key holder |
+| encrypted · encrypted dot product | **5.5×** (4.1× at 2^22) | degree-2 result, no relin |
+| encrypted + encrypted (elementwise) | **9.0×** | memory-bandwidth bound |
+| encrypted × encrypted (elementwise) | **13×** | degree-2 output |
+| a·x + b, scalar a, b (fused) | **13×** | memory-bandwidth bound |
+| a·x + b, scalars as two ops | 23× | two passes, two allocations |
+| a·x + b, plaintext arrays a, b | 42× | re-encodes the plaintexts each call |
 
-All results are verified equal to the plain-JS results (mod t).
+All results are verified equal to plain JS (mod t). Tests: `cargo test --release --offline` in `bgv31/`.
+
+**Why elementwise ops sit at ≈ 9–13×.** A ciphertext slot occupies 2 parts × 3 limbs × 4 B = 24 B, against 4 B for an Int32. `add` moves ≈ 144 B per element (two inputs, one output) in 12.9 ms at 2^20, which is ≈ 11.6 GB/s: memory bandwidth. **For streaming elementwise ops the floor is the ciphertext expansion, 2·logQ / log t ≈ 11.6× here,** not the arithmetic.
+- Levers: fewer limbs for linear-only data (ℓ = 2: ≈ 1.5×); larger t per slot to pack more bits; fusing operations so intermediates stay in cache (a compiler pass); writing in place.
+- Reductions (sum, dot) only read, so they come out lower (≈ 5–6×).
 
 **Scope (honest).**
 - Linear aggregation and one multiplicative level, with results returned to the key holder.
