@@ -354,6 +354,10 @@ function packLayout(plan) { const plain = new Set(plan.plainInputs), cols = [];
   for (let i = 0; i < plan.arity; i++) { if (plain.has(i)) continue; const d = plan.onehot[i];
     if (d) { const k = d[1] - d[0] + 1; for (let p = 0; p < (k >= 2 ? k - 1 : 1); p++) cols.push({ input: i, part: p }); } else cols.push({ input: i, part: 0 }); }
   const W = cols.length ? 2 ** Math.floor(Math.log2(S / 2 / cols.length)) : 0; return { cols, W }; }
+// baby-step/giant-step: part c = i b + j is the giant rotation by i b W followed by the baby rotation by j W
+const bsgs = (C) => { const b = Math.max(1, Math.ceil(Math.sqrt(C))); return { b, G: Math.ceil(C / b) }; };
+const packElements = (C, W) => { const { b, G } = bsgs(C); const gs = [];
+  for (let j = 1; j < Math.min(b, C); j++) gs.push(rotEl(j * W)); for (let i = 1; i < G; i++) gs.push(rotEl(i * b * W)); return Uint32Array.from(gs); };
 const rotEl = (k) => { let g = 1; for (let i = 0; i < k % (S / 2); i++) g = (g * 3) % (2 * S); return g; };
 let ORBIT = null; const orbit = (ctx) => (ORBIT ??= n.lSlotOrbit(ctx));
 
@@ -365,7 +369,7 @@ class LClient {
     if ((this.masked || this.packed) && plan.levels + 1 > MAX_LEVELS) throw new Error(`masked and packed uploads need one spare level: this plan uses ${plan.levels} of ${MAX_LEVELS} (the 128-bit security budget at N = 2^14)`); this.ctx = n.lContext(plan.levels + (this.masked || this.packed ? 1 : 0), false, plan.t ?? 65537); }
   keys() { const k = { levels: this.plan.levels, masked: this.masked, evk: n.lEvk(this.ctx), galois: this.plan.usesSum ? n.lGaloisKeys(this.ctx) : null };
     if (this.packed) { const { cols, W } = packLayout(this.plan); this.packW = W; k.packW = W;
-      if (cols.length > 1) k.galois = n.lGaloisKeysFor(this.ctx, Uint32Array.from({ length: cols.length - 1 }, (_, j) => rotEl((j + 1) * W))); }
+      if (cols.length > 1) k.galois = n.lGaloisKeysFor(this.ctx, packElements(cols.length, W)); }
     return k; }
   /** Rows per packed run (0: packing off). */
   packRows() { return this.packed ? packLayout(this.plan).W : 0; }
@@ -488,11 +492,15 @@ class LServer {
     if (!Number.isSafeInteger(b.length) || b.length < 1 || b.length > W || !Array.isArray(b.blocks) || b.blocks.length !== 1) throw new Error('bad packed bundle');
     if (args.length !== 1 + plan.plainInputs.length) throw new Error(`expected a bundle and ${plan.plainInputs.length} plaintext inputs`);
     const [x] = yield [['lDeserialize', c, b.blocks[0]]]; if (n.lInfo(x).level !== plan.levels + 1) throw new Error('inputs must be fresh encryptions for this plan');
-    // hoisted rotations (one decomposition per chunk; one chunk per pool thread), each switched down one level:
-    // the key switch's noise goes with the spare level
-    const gs = Uint32Array.from({ length: cols.length - 1 }, (_, j) => rotEl((j + 1) * W)), J = Math.max(1, Math.min(gs.length, +(process.env.UV_THREADPOOL_SIZE || 4))), per = Math.ceil(gs.length / J);
-    const chunks = gs.length ? yield Array.from({ length: Math.ceil(gs.length / per) }, (_, z) => ['lRotateHoisted', c, x, this.gk, gs.slice(z * per, (z + 1) * per), true]) : [];
-    const parts = [n.lModSwitch(c, x), ...chunks.flat()];
+    // baby-step/giant-step with hoisting: giant rotations of x (no switch), then hoisted baby rotations of each, switched
+    // down one level (the key switches' noise goes with the spare level). Work is split into chunks for the pool.
+    const C = cols.length, { b: bb, G } = bsgs(C);
+    const giants = G > 1 ? [x, ...(yield [['lRotateHoisted', c, x, this.gk, Uint32Array.from({ length: G - 1 }, (_, i) => rotEl((i + 1) * bb * W)), false]])[0]] : [x];
+    const jobs = []; giants.forEach((X, i) => { const js = []; for (let j = 1; j < bb && i * bb + j < C; j++) js.push(j);
+      const per = Math.max(1, Math.ceil(js.length / Math.max(1, Math.floor(+(process.env.UV_THREADPOOL_SIZE || 4) / G) || 1)));
+      for (let z = 0; z < js.length; z += per) jobs.push({ i, js: js.slice(z, z + per), op: ['lRotateHoisted', c, X, this.gk, Uint32Array.from(js.slice(z, z + per), (j) => rotEl(j * W)), true] }); });
+    const res = jobs.length ? yield jobs.map((q) => q.op) : []; const parts = new Array(C);
+    giants.forEach((X, i) => { parts[i * bb] = n.lModSwitch(c, X); }); jobs.forEach((q, z) => q.js.forEach((j, u) => { parts[q.i * bb + j] = res[z][u]; }));
     const out = new Array(plan.arity), o = orbit(c); plan.plainInputs.forEach((i, z) => { const p = Int32Array.from(args[1 + z]); if (p.length !== b.length) throw new Error('all inputs must have the same length');
       const q = new Int32Array(S); for (let r = 0; r < p.length; r++) q[o[r]] = p[r]; out[i] = { length: b.length, packedPlain: q }; });
     cols.forEach(({ input, part }, j) => { const d = plan.onehot[input];

@@ -281,4 +281,4 @@ Premium app, one row:
 | server | ~50 ms | ~120 ms (151 before hoisting) |
 | one-time key upload | | 79 MB (43 rotation keys at L7) |
 
-Fewer keys are possible (baby-step/giant-step: ~2√C keys, two rotations per part); not done.
+**Fewer keys:** baby-step/giant-step needs ~2√C keys: baby j·W for j < b = ⌈√C⌉, giant i·b·W. A part takes the giant rotation (hoisted from x, no switch), then a hoisted baby rotation with the merged switch. Premium: 12 keys instead of 43, 79 → 24 MB, with server time unchanged within noise (~125 ms).
