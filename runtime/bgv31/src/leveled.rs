@@ -116,6 +116,20 @@ impl LCtx {
     }
     /// Fresh encryption at the top level: c1 = a, c0 = -a s + t e + m.
     pub fn encrypt(&mut self, m: &[i64]) -> LCt { let mut rng = std::mem::replace(&mut self.rng, Rng::new()); let c = self.encrypt_with(m, &mut rng); self.rng = rng; c }
+    /// Mask limbs expanded from a 32-byte seed (ChaCha20, nonce = limb index): fresh ciphertexts travel as seed + c0.
+    fn expand_mask(&self, seed: &[u8; 32], lv: usize) -> Vec<Vec<u32>> {
+        (0..lv).map(|j| { let mut nonce = [0u8; 12]; nonce[0] = j as u8; let mut st = crate::chacha::Stream::new(*seed, nonce); let q = self.qs[j];
+            (0..N).map(|_| st.below(q)).collect() }).collect() }
+    /// Fresh encryption serialized compactly (BGS1: the mask as its seed, half the bytes). Reads the context only.
+    pub fn encrypt_seeded_bytes(&self, m: &[i64], rng: &mut Rng) -> Vec<u8> {
+        let seed: [u8; 32] = core::array::from_fn(|_| rng.u32() as u8);
+        let pm = self.encode(m); let te: Vec<i64> = (0..N).map(|i| pm[i] + T as i64 * rng.cbd()).collect();
+        let l = self.levels(); let mask = self.expand_mask(&seed, l);
+        let mut o = Vec::with_capacity(56 + l * N * 4); o.extend_from_slice(b"BGS1");
+        for v in [N as u32, T, l as u32, 2, 1] { o.extend_from_slice(&v.to_le_bytes()) } o.extend_from_slice(&seed);
+        for (j, a) in mask.iter().enumerate() { let q = self.qs[j]; let m = self.ms[j]; let e = self.ntt_of(&te, j); let sr = &self.s_r[j];
+            for i in 0..N { o.extend_from_slice(&sb(e[i], m.red(m.mont(a[i] as u64 * sr[i] as u64)) as u32, q).to_le_bytes()) } }
+        o }
     /// Encryption that only reads the context (its own randomness): safe to run on several threads at once.
     pub fn encrypt_with(&self, m: &[i64], rng: &mut Rng) -> LCt {
         let pm = self.encode(m); let te: Vec<i64> = (0..N).map(|i| pm[i] + T as i64 * rng.cbd()).collect();
@@ -878,6 +892,13 @@ impl LCt {
     }
     pub fn from_bytes(b: &[u8], ctx: &LCtx) -> Option<LCt> {
         let rd = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
+        if b.get(0..4)? == b"BGS1" { // seed-compressed fresh ciphertext: header, seed, c0
+            if rd(4)? as usize != N || rd(8)? != T || rd(16)? != 2 || rd(20)? != 1 { return None }
+            let lv = rd(12)? as usize; if lv < 1 || lv > ctx.levels() || b.len() != 56 + lv * N * 4 { return None }
+            let seed: [u8; 32] = b[24..56].try_into().ok()?; let mut c0 = vec![];
+            for j in 0..lv { let q = ctx.qs[j]; let v: Vec<u32> = b[56 + 4 * N * j..56 + 4 * N * (j + 1)].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                if v.iter().fold(0u32, |m, &z| m.max(z)) >= q { return None } c0.push(v) }
+            return Some(LCt { parts: vec![c0, ctx.expand_mask(&seed, lv)], fac: 1 }); }
         if b.get(0..4)? != b"BGL1" || rd(4)? as usize != N || rd(8)? != T { return None }
         let (lv, np, fac) = (rd(12)? as usize, rd(16)? as usize, rd(20)?);
         if lv < 1 || lv > ctx.levels() || np < 2 || np > MAXP || fac == 0 || fac >= T || b.len() != 24 + np * lv * N * 4 { return None }
@@ -948,7 +969,7 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
 /// Encrypt and serialize without mutating the context (fresh OS-seeded randomness per call): for worker threads.
 #[no_mangle] pub unsafe extern "C" fn lbgv_encrypt_bytes(c: *const LCtx, d: *const i32, n: usize, len: *mut usize) -> *mut u8 {
     if c.is_null() || len.is_null() || (*c).keyless || n > N { return std::ptr::null_mut() } let m: Vec<i64> = lsl(d, n).iter().map(|&x| x as i64).collect();
-    lguard(std::ptr::null_mut(), || { let mut rng = Rng::new(); out_bytes((*c).encrypt_with(&m, &mut rng).to_bytes(), len) }) }
+    lguard(std::ptr::null_mut(), || { let mut rng = Rng::new(); out_bytes((*c).encrypt_seeded_bytes(&m, &mut rng), len) }) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_decrypt(c: *const LCtx, x: *const LCt, out: *mut i32, n: usize) -> bool {
     if c.is_null() || x.is_null() || out.is_null() || (*c).keyless || n > N { return false }
     match lguard(None, || Some((*c).decrypt(&*x))) { Some(v) => { let o = std::slice::from_raw_parts_mut(out, n); for i in 0..n { o[i] = v[i] as i32 } true } None => false } }
@@ -1100,6 +1121,19 @@ mod merge_noise {
             let a = c.mod_switch(&c.relin(&raw, &ev)); let b = c.relin_sw(&raw, &ev);
             assert_eq!(c.decrypt(&a)[..8], c.decrypt(&b)[..8]);
             eprintln!("L={lv}: separate log2|phase| {:.1}, merged {:.1}, raw (3-part, switched) {:.1}", phase_bits(&c, &a).log2(), phase_bits(&c, &b).log2(), phase_bits(&c, &c.mod_switch(&raw)).log2()); }
+    }
+}
+#[cfg(test)]
+mod seeded {
+    use super::*;
+    #[test] fn seeded_roundtrip() {
+        let c = LCtx::new(4); let srv = LCtx::public(4); let mut rng = Rng::new();
+        let m: Vec<i64> = (0..N as i64).map(|i| (i * 7919) % 1000 - 500).collect();
+        let b = c.encrypt_seeded_bytes(&m, &mut rng); assert_eq!(b.len(), 56 + 4 * N * 4);
+        let x = LCt::from_bytes(&b, &srv).unwrap(); let y = LCt::from_bytes(&x.to_bytes(), &c).unwrap();
+        let d = c.decrypt(&y); for i in 0..N { assert_eq!(d[i], m[i]) }
+        let mut bad = b.clone(); bad[30] ^= 1; let z = LCt::from_bytes(&bad, &c).unwrap(); assert_ne!(c.decrypt(&z)[..16], m[..16]); // a different mask
+        assert!(LCt::from_bytes(&b[..b.len() - 1], &c).is_none());
     }
 }
 #[cfg(test)]
