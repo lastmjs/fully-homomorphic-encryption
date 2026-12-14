@@ -28,7 +28,17 @@ class EncryptedScalar { constructor(handle) { this.handle = handle; } toBytes() 
 const toInt32 = (v) => (v instanceof Int32Array ? v : Int32Array.from(v));
 
 class Client {
-  constructor() { init(); }
+  /** new Client() uses a fresh key (or this thread's existing one); new Client({ key }) loads an exported key
+   *  (Buffer, or a path to a file written by saveKey). */
+  constructor({ key } = {}) {
+    if (key === undefined) { init(); return; }
+    const bytes = typeof key === 'string' ? require('fs').readFileSync(key) : key;
+    native.init(bytes); inited = true;
+  }
+  /** The secret key. Anyone holding it can decrypt everything encrypted under it. */
+  exportKey() { return native.exportKey(); }
+  /** Write the key to a new file readable only by its owner (mode 0600); refuses to overwrite. */
+  saveKey(path) { require('fs').writeFileSync(path, native.exportKey(), { mode: 0o600, flag: 'wx' }); }
   encrypt(values) { const a = toInt32(values); return new EncryptedArray(native.encrypt(a), a.length, true); }
   decrypt(enc) {
     if (enc instanceof EncryptedScalar) return native.decryptTotal(enc.handle);

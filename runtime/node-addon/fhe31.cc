@@ -10,7 +10,7 @@
 #include <cstddef>
 extern "C" {
 struct Ctx; struct EVec;
-Ctx* bgv_new(); EVec* bgv_encrypt(Ctx*, const int32_t*, size_t); void bgv_free(EVec*); size_t bgv_len(const EVec*); size_t bgv_bytes(const EVec*);
+Ctx* bgv_new(); Ctx* bgv_new_from_key(const uint8_t*, size_t); uint8_t* bgv_export_key(const Ctx*, size_t*); void bgv_free_ctx(Ctx*); EVec* bgv_encrypt(Ctx*, const int32_t*, size_t); void bgv_free(EVec*); size_t bgv_len(const EVec*); size_t bgv_bytes(const EVec*);
 EVec* bgv_add(const Ctx*, const EVec*, const EVec*); EVec* bgv_sum(const Ctx*, const EVec*); EVec* bgv_dot(const Ctx*, const EVec*, const EVec*);
 EVec* bgv_mul(const Ctx*, const EVec*, const EVec*); EVec* bgv_mul_plain(const Ctx*, const EVec*, const int32_t*, size_t); EVec* bgv_add_plain(const Ctx*, const EVec*, const int32_t*, size_t);
 EVec* bgv_mul_scalar(const Ctx*, const EVec*, int64_t); EVec* bgv_add_scalar(const Ctx*, const EVec*, int64_t);
@@ -42,7 +42,22 @@ static EVec* arg(napi_env env, napi_value x) {
     void* d = nullptr; if (napi_get_value_external(env, x, &d) != napi_ok) return nullptr; return static_cast<EVec*>(d); }
 static size_t args(napi_env env, napi_callback_info info, napi_value* a, size_t n) { size_t argc = n; napi_get_cb_info(env, info, &argc, a, nullptr, nullptr); return argc; }
 
-static napi_value Init(napi_env env, napi_callback_info) { if (!G) G = bgv_new(); napi_value o, v; napi_create_object(env, &o); napi_create_uint32(env, 16384, &v); napi_set_named_property(env, o, "slots", v); return o; }
+// init() creates a fresh random key (once per thread); init(keyBytes) loads an exported key, replacing the current one.
+static napi_value Init(napi_env env, napi_callback_info info) {
+    napi_value a[1]; size_t argc = args(env, info, a, 1); napi_valuetype ty = napi_undefined; if (argc >= 1) napi_typeof(env, a[0], &ty);
+    if (argc >= 1 && ty != napi_undefined && ty != napi_null) {
+        void* d; size_t n; bool isbuf = false; napi_is_buffer(env, a[0], &isbuf);
+        if (isbuf) { if (napi_get_buffer_info(env, a[0], &d, &n) != napi_ok) return err(env, "bad key buffer"); }
+        else { napi_typedarray_type t; napi_value ab; size_t off; if (napi_get_typedarray_info(env, a[0], &t, &n, &d, &ab, &off) != napi_ok || t != napi_uint8_array) return err(env, "init(key) expects a Buffer or Uint8Array"); }
+        Ctx* c = bgv_new_from_key(static_cast<uint8_t*>(d), n); if (!c) return err(env, "invalid key (or a key for different parameters)");
+        if (G) bgv_free_ctx(G); G = c;
+    } else if (!G) G = bgv_new(); napi_value o, v; napi_create_object(env, &o); napi_create_uint32(env, 16384, &v); napi_set_named_property(env, o, "slots", v); return o; }
+static napi_value ExportKey(napi_env env, napi_callback_info) {
+    if (!G) return err(env, "call init first"); size_t n = 0; uint8_t* p = bgv_export_key(G, &n); if (!p) return err(env, "export failed");
+    napi_value buf; void* d; napi_status st = napi_create_buffer_copy(env, n, p, &d, &buf);
+    for (size_t i = 0; i < n; i++) reinterpret_cast<volatile uint8_t*>(p)[i] = 0; bgv_free_bytes(p, n);
+    if (st != napi_ok) return err(env, "buffer"); return buf;
+}
 static napi_value Encrypt(napi_env env, napi_callback_info info) {
     if (!G) return err(env, "call init first"); napi_value a[1];
     napi_typedarray_type t; size_t len; void* data; napi_value ab; size_t off;
@@ -123,7 +138,7 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"dot", 0, Dot, 0, 0, 0, napi_default, 0}, {"sum", 0, Sum, 0, 0, 0, napi_default, 0}, {"decrypt", 0, Decrypt, 0, 0, 0, napi_default, 0},
         {"decryptTotal", 0, DecryptTotal, 0, 0, 0, napi_default, 0}, {"mul", 0, Mul, 0, 0, 0, napi_default, 0},
         {"mulPlain", 0, MulPlain, 0, 0, 0, napi_default, 0}, {"addPlain", 0, AddPlain, 0, 0, 0, napi_default, 0},
-        {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0}, {"mulAny", 0, MulAny, 0, 0, 0, napi_default, 0}, {"encodePlain", 0, EncodePlain, 0, 0, 0, napi_default, 0},
+        {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0}, {"mulAny", 0, MulAny, 0, 0, 0, napi_default, 0}, {"encodePlain", 0, EncodePlain, 0, 0, 0, napi_default, 0}, {"exportKey", 0, ExportKey, 0, 0, 0, napi_default, 0},
         {"serialize", 0, SerializeT<false>, 0, 0, 0, napi_default, 0}, {"deserialize", 0, DeserializeT<false>, 0, 0, 0, napi_default, 0},
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;

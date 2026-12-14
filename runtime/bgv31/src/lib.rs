@@ -59,6 +59,7 @@ pub struct Ctx {
     s2: Vec<Vec<u32>>,      // s^2, NTT form per limb
     spow: Vec<Vec<Vec<u32>>>,
     shared: Vec<Vec<Vec<u32>>>, // SK independent secrets for the shared-mask format, NTT form
+    sk_coeffs: Vec<Vec<i8>>,    // secret and shared-mask secrets in coefficient form (for export_key)
  // s^k for k = 0..=12, NTT form per limb (spow[1] = s)
     rng: Rng,
 }
@@ -71,7 +72,28 @@ pub struct EVec { pub len: usize, pub cts: Vec<Vec<Vec<Vec<u32>>>>,
     pub seeds: Option<Vec<[u8; 32]>> }
 
 impl Ctx {
+    /// Fresh random key.
     pub fn new() -> Ctx {
+        let mut rng = Rng::new();
+        let secrets: Vec<Vec<i8>> = (0..=SK).map(|_| (0..N).map(|_| rng.ternary() as i8).collect()).collect();
+        Self::from_secrets(secrets, rng)
+    }
+    /// Key export: "BGK1", T, ELL, N (u32 LE), then (1 + SK) * N ternary coefficients as i8. KEEP SECRET.
+    pub fn export_key(&self) -> Vec<u8> {
+        let mut o = Vec::with_capacity(16 + (1 + SK) * N); o.extend_from_slice(b"BGK1");
+        for v in [T, ELL as u32, N as u32] { o.extend_from_slice(&v.to_le_bytes()) }
+        for sv in &self.sk_coeffs { o.extend(sv.iter().map(|&x| x as u8)) } o
+    }
+    /// Key import (validated: parameters must match this build; coefficients must be ternary).
+    pub fn import_key(b: &[u8]) -> Option<Ctx> {
+        if b.len() != 16 + (1 + SK) * N || &b[0..4] != b"BGK1" { return None }
+        let rd = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        if rd(4) != T || rd(8) as usize != ELL || rd(12) as usize != N { return None }
+        let secrets: Vec<Vec<i8>> = b[16..].chunks(N).map(|c| c.iter().map(|&x| x as i8).collect()).collect();
+        if secrets.iter().flatten().any(|&x| !(-1..=1).contains(&x)) { return None }
+        Some(Self::from_secrets(secrets, Rng::new()))
+    }
+    fn from_secrets(secrets: Vec<Vec<i8>>, rng: Rng) -> Ctx {
         let step = 2 * N as u64; let mut qs = [0u32; ELL]; let mut p = ((1u64 << 31) / step) * step + 1; let mut k = 0;
         while k < ELL { p -= step; if is_prime(p) { qs[k] = p as u32; k += 1 } }
         assert!(qs.iter().all(|&q| q > (1 << 30)), "Garner fast path assumes 31-bit primes");
@@ -79,15 +101,15 @@ impl Ctx {
         let tplan = Plan::try_new(N, T).unwrap();
         let mut qinv_neg = [0u32; ELL]; let mut r_mod = [0u64; ELL]; let mut r2_mont = [0u64; ELL];
         for i in 0..ELL { let q = qs[i]; let mut x: u32 = 1; for _ in 0..5 { x = x.wrapping_mul(2u32.wrapping_sub(q.wrapping_mul(x))) } qinv_neg[i] = x.wrapping_neg(); r_mod[i] = (1u64 << 32) % q as u64; r2_mont[i] = ((1u128 << 64) % q as u128) as u64; }
-        let mut rng = Rng::new();
-        let sc: Vec<i64> = (0..N).map(|_| rng.ternary()).collect();
-        let mut c = Ctx { qs, plans, tplan, qinv_neg, r_mod, r2_mont, s: vec![], s2: vec![], spow: vec![], shared: vec![], rng };
+        let sc: Vec<i64> = secrets[0].iter().map(|&x| x as i64).collect();
+        let mut c = Ctx { qs, plans, tplan, qinv_neg, r_mod, r2_mont, s: vec![], s2: vec![], spow: vec![], shared: vec![], rng, sk_coeffs: vec![] };
         c.s = c.lift_ntt(&sc);
         c.s2 = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &c.s[l], &c.s[l]); o }).collect();
         let mut spow = vec![c.lift_ntt(&{ let mut one = vec![0i64; N]; one[0] = 1; one })];
         for k in 1..=12 { let prev: &Vec<Vec<u32>> = &spow[k - 1]; let nx = (0..ELL).map(|l| { let mut o = vec![0u32; N]; c.plans[l].mul_accumulate(&mut o, &prev[l], &c.s[l]); for z in o.iter_mut() { *z %= c.qs[l] } o }).collect(); spow.push(nx); }
         c.spow = spow;
-        c.shared = (0..SK).map(|_| { let v: Vec<i64> = (0..N).map(|_| c.rng.ternary()).collect(); c.lift_ntt(&v) }).collect();
+        c.shared = secrets[1..].iter().map(|sv| { let v: Vec<i64> = sv.iter().map(|&x| x as i64).collect(); c.lift_ntt(&v) }).collect();
+        c.sk_coeffs = secrets;
         c
     }
     /// Center a scalar mod T: same plaintext effect, smallest noise growth.
@@ -199,7 +221,7 @@ impl Ctx {
             let sk = &self.shared[i];
             let s2: Vec<Vec<u32>> = (0..ELL).map(|l| { let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &sk[l], &sk[l]); for z in o.iter_mut() { *z %= self.qs[l] } o }).collect();
             let tmp = Ctx { qs: self.qs, plans: self.plans.clone(), tplan: self.tplan.clone(), qinv_neg: self.qinv_neg, r_mod: self.r_mod, r2_mont: self.r2_mont,
-                s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone(), s2], shared: vec![], rng: Rng::new() };
+                s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone(), s2], shared: vec![], rng: Rng::new(), sk_coeffs: vec![] };
             tot += tmp.decrypt_block(&blk).iter().sum::<i64>();
         }
         let r = tot.rem_euclid(T as i64); if r > T as i64 / 2 { r - T as i64 } else { r }
@@ -214,7 +236,7 @@ impl Ctx {
     }
     fn decrypt_block_with(&self, ct: &Vec<Vec<Vec<u32>>>, sk: &Vec<Vec<u32>>) -> Vec<i64> {
         let tmp = Ctx { qs: self.qs, plans: self.plans.clone(), tplan: self.tplan.clone(), qinv_neg: self.qinv_neg, r_mod: self.r_mod, r2_mont: self.r2_mont,
-            s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone()], shared: vec![], rng: Rng::new() };
+            s: sk.clone(), s2: vec![], spow: vec![vec![], sk.clone()], shared: vec![], rng: Rng::new(), sk_coeffs: vec![] };
         tmp.decrypt_block(ct)
     }
     /// Decrypt one ciphertext to slot values.
@@ -600,6 +622,12 @@ fn parts(v: &EVec) -> usize { v.cts.iter().map(|c| c.len()).max().unwrap_or(0) }
 /// Two operands of an elementwise op must have the same length (padding stays zero) and block count.
 fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.cts.len() }
 #[no_mangle] pub extern "C" fn bgv_new() -> *mut Ctx { Box::into_raw(Box::new(Ctx::new())) }
+/// Import a key exported by bgv_export_key; null if invalid or for different parameters.
+#[no_mangle] pub unsafe extern "C" fn bgv_new_from_key(p: *const u8, len: usize) -> *mut Ctx {
+    let b = sl(p, len); guard(std::ptr::null_mut(), || match Ctx::import_key(b) { Some(c) => Box::into_raw(Box::new(c)), None => std::ptr::null_mut() }) }
+/// Export the secret key (free with bgv_free_bytes). KEEP SECRET.
+#[no_mangle] pub unsafe extern "C" fn bgv_export_key(c: *const Ctx, out_len: *mut usize) -> *mut u8 {
+    if c.is_null() || out_len.is_null() { return std::ptr::null_mut() } let b = (*c).export_key().into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 }
 #[no_mangle] pub unsafe extern "C" fn bgv_free_ctx(c: *mut Ctx) { if !c.is_null() { drop(Box::from_raw(c)) } }
 #[no_mangle] pub unsafe extern "C" fn bgv_encrypt(c: *mut Ctx, data: *const i32, len: usize) -> *mut EVec {
     if c.is_null() { return std::ptr::null_mut() } let m: Vec<i64> = sl(data, len).iter().map(|&x| x as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).encrypt(&m)))) }
@@ -684,6 +712,14 @@ mod tests {
             assert!(bgv_deserialize(cp, std::ptr::null(), 0).is_null());
             let e0 = bgv_encrypt(&mut c, std::ptr::null(), 0); assert!(!e0.is_null()); assert!(bgv_decrypt(cp, e0, std::ptr::null_mut())); bgv_free(e0);
         }
+    }
+    #[test] fn key_roundtrip() {
+        let mut a = Ctx::new(); let x: Vec<i64> = (0..300).map(|i| i % 50 - 25).collect(); let ex = a.encrypt(&x);
+        let bytes = ex.to_bytes_seeded().unwrap(); let key = a.export_key();
+        let b = Ctx::import_key(&key).unwrap(); assert_eq!(b.decrypt(&EVec::from_bytes_seeded(&bytes, &b).unwrap()), x);
+        assert_eq!(b.decrypt_shared(&a.encrypt_shared(&x)), x);
+        let mut bad = key.clone(); bad[20] = 2; assert!(Ctx::import_key(&bad).is_none()); assert!(Ctx::import_key(&key[..100]).is_none());
+        assert_ne!(Ctx::new().export_key(), key);
     }
     #[test] fn encoded_plain() {
         let mut c = Ctx::new(); let n = N + 77; let x: Vec<i64> = (0..n as i64).map(|i| i % 300 - 150).collect(); let p: Vec<i64> = (0..n as i64).map(|i| (i * 7) % 90 - 45).collect();

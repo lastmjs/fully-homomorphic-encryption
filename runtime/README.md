@@ -127,3 +127,9 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
 - This is the workload shape where FHE is closest to native: big data on the server, one multiplicative level, and small sufficient statistics returned to the key holder.
 
 **Plaintext inputs in the tracer:** `compile(fn, { plainInputs: [i] })` marks input i as a server-known plaintext (degree 0). `add`, `mul` and `dot` with it lower to `addPlain` / `mulPlain` (no degree growth), and plaintext-only arithmetic is rejected (do that in ordinary JS). Plans carry `plainInputs`. Over HTTP, plaintext inputs are sent as raw Int32 LE and encoded once on the server. Tested: w·x⁴ + x with public w, exact with one refresh round trip.
+
+## Keys and stored data
+- **Key persistence:** `client.saveKey(path)` writes the secret key (mode 0600; it refuses to overwrite). `new Client({ key: path | Buffer })` loads it in a later process. Format "BGK1": parameters plus ternary coefficients, validated on load. **Anyone with the key file can decrypt everything encrypted under it.**
+- **Encrypted column store** (`server.js`, `examples/store_client.js`): `PUT /col/<name>` stores a validated seeded ciphertext in `DATA_DIR`, and plans reference stored columns with `columns: { "<input index>": "<name>" }`. The client uploads once and keeps only its key.
+  - Measured on loopback, n = 2^16: 2 columns uploaded in 78 ms; 3 queries on stored data in 40 ms; all exact.
+  - The store has **no authentication**; put it behind TLS and auth before exposing it.

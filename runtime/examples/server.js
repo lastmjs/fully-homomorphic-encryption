@@ -10,6 +10,13 @@ const { fromJSON } = require('../node-addon/trace.js');
 const srv = new Server();
 const MAX_DEGREE = +(process.env.MAX_DEGREE || 3); // exact-decryption capacity of this build (default build: 3)
 const SESSION_MS = +(process.env.SESSION_MS || 60000);
+const fs = require('fs'), path = require('path');
+// Encrypted column store: PUT /col/<name> (seeded ciphertext bytes, validated) -> DATA_DIR/<name>.bgs
+// Plans may reference stored columns: plan.columns = { "<input index>": "<name>" } (those inputs are not in the body).
+const DATA_DIR = process.env.DATA_DIR || path.join(require('os').tmpdir(), 'fhe-columns');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const NAME = /^[a-z0-9_-]{1,64}$/;
+const colPath = (name) => { if (!NAME.test(name)) throw new Error('bad column name'); return path.join(DATA_DIR, name + '.bgs'); };
 const sessions = new Map(); // id -> { resolve, reply, timer }
 // Deep programs: POST /run  body = [u32 jsonLen][plan JSON][u32 len][seeded input]...  -> reply frame
 //                POST /continue/<id> body = seeded fresh encryption of the requested refresh -> reply frame
@@ -20,9 +27,13 @@ async function runProgram(body, reply) {
   const jl = rd(); if (o + jl > body.length) throw new Error('bad length'); const plan = JSON.parse(body.subarray(o, o + jl).toString()); o += jl;
   const prog = fromJSON(plan, { maxDegree: MAX_DEGREE, refresh: true });
   const plainSet = new Set(plan.plainInputs ?? []);
-  const ins = []; while (o < body.length) { const l = rd(); if (o + l > body.length) throw new Error('bad length'); const bytes = body.subarray(o, o + l); o += l;
+  const cols = plan.columns ?? {}; if (typeof cols !== 'object' || Array.isArray(cols)) throw new Error('bad columns');
+  const ins = [];
+  const fillStored = () => { while (String(ins.length) in cols) ins.push(EncryptedArray.fromBytes(fs.readFileSync(colPath(cols[String(ins.length)])), true)); };
+  fillStored();
+  while (o < body.length) { const l = rd(); if (o + l > body.length) throw new Error('bad length'); const bytes = body.subarray(o, o + l); o += l;
     if (plainSet.has(ins.length)) { if (l % 4) throw new Error('plaintext input must be Int32 LE'); const a = new Int32Array(l / 4); for (let i = 0; i < a.length; i++) a[i] = bytes.readInt32LE(4 * i); ins.push(srv.encodePlain(a)); }
-    else ins.push(EncryptedArray.fromBytes(bytes, true)); }
+    else ins.push(EncryptedArray.fromBytes(bytes, true)); fillStored(); }
   if (ins.length !== plan.inputs) throw new Error(`expected ${plan.inputs} inputs`);
   let current = reply; // each HTTP request gets exactly one reply
   const refresh = (enc) => new Promise((resolve, reject) => {
@@ -46,6 +57,13 @@ http.createServer(async (req, res) => {
   if (req.method === 'POST' && req.url === '/run') {
     try { const body = await readBody(req); await runProgram(body, (c, b) => reply(c, b)); }
     catch (e) { if (!res.headersSent) res.writeHead(400).end(String(e.message)); }
+    return;
+  }
+  const cm = /^\/col\/([a-z0-9_-]{1,64})$/.exec(req.url || '');
+  if (req.method === 'PUT' && cm) {
+    try { const body = await readBody(req); EncryptedArray.fromBytes(body, true); /* validate before storing */
+      fs.writeFileSync(colPath(cm[1]) + '.tmp', body); fs.renameSync(colPath(cm[1]) + '.tmp', colPath(cm[1])); res.writeHead(204).end(); }
+    catch (e) { res.writeHead(400).end(String(e.message)); }
     return;
   }
   const m = /^\/continue\/([0-9a-f]{32})$/.exec(req.url || '');
