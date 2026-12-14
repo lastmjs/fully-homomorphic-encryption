@@ -1,0 +1,49 @@
+// Times CKKS bootstrapping at 128-bit security (OpenFHE defaults), full packing, and the
+// per-slot cost of mult+relin and add at the bottom of the chain. Run with OMP_NUM_THREADS=1 and =12.
+#include "openfhe.h"
+#include <chrono>
+using namespace lbcrypto;
+static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+int main(int argc, char** argv) {
+    uint32_t after = argc > 1 ? std::stoi(argv[1]) : 10;      // levels available after bootstrap
+    uint32_t lb = argc > 2 ? std::stoi(argv[2]) : 4;          // level budget per linear transform
+    CCParams<CryptoContextCKKSRNS> p;
+    p.SetSecretKeyDist(UNIFORM_TERNARY);
+    p.SetSecurityLevel(HEStd_128_classic);
+    p.SetScalingModSize(59); p.SetFirstModSize(60);
+    p.SetScalingTechnique(FLEXIBLEAUTO);
+    std::vector<uint32_t> levelBudget = {lb, lb};
+    uint32_t depth = after + FHECKKSRNS::GetBootstrapDepth(levelBudget, UNIFORM_TERNARY);
+    p.SetMultiplicativeDepth(depth);
+    auto cc = GenCryptoContext(p);
+    for (auto f : {PKE, KEYSWITCH, LEVELEDSHE, ADVANCEDSHE, FHE}) cc->Enable(f);
+    uint32_t N = cc->GetRingDimension(), slots = N / 2;
+    std::cout << "N=" << N << " slots=" << slots << " depth=" << depth << " levelsAfter=" << after
+              << " logQ=" << cc->GetModulus().GetMSB() << std::endl;
+    double t0 = now();
+    cc->EvalBootstrapSetup(levelBudget);
+    auto kp = cc->KeyGen();
+    cc->EvalMultKeyGen(kp.secretKey);
+    cc->EvalBootstrapKeyGen(kp.secretKey, slots);
+    std::cout << "keygen_s=" << now() - t0 << std::endl;
+    std::vector<double> x(slots); for (uint32_t i = 0; i < slots; i++) x[i] = 0.25 + 0.5 * std::sin(i);
+    auto pt = cc->MakeCKKSPackedPlaintext(x, 1, depth - 1);
+    auto ct = cc->Encrypt(kp.publicKey, pt);
+    auto r = cc->EvalBootstrap(ct); // warm-up
+    int reps = 2; t0 = now();
+    for (int i = 0; i < reps; i++) r = cc->EvalBootstrap(ct);
+    double tb = (now() - t0) / reps;
+    Plaintext out; cc->Decrypt(kp.secretKey, r, &out); out->SetLength(8);
+    std::cout << "levels_after_boot=" << depth - r->GetLevel() << " precision_bits=" << out->GetLogPrecision() << std::endl;
+    std::cout << "bootstrap_s=" << tb << " per_slot_us=" << tb * 1e6 / slots << std::endl;
+    // Ops on the freshly bootstrapped ciphertext.
+    reps = 20; t0 = now(); Ciphertext<DCRTPoly> m;
+    for (int i = 0; i < reps; i++) m = cc->EvalMult(r, r);
+    double tm = (now() - t0) / reps;
+    t0 = now(); for (int i = 0; i < reps; i++) m = cc->EvalAdd(r, r);
+    double ta = (now() - t0) / reps;
+    std::cout << "mult_relin_rescale_ms=" << tm * 1e3 << " per_slot_ns=" << tm * 1e9 / slots
+              << "  add_ms=" << ta * 1e3 << " per_slot_ns=" << ta * 1e9 / slots << std::endl;
+    return 0;
+}
