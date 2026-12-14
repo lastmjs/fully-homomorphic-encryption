@@ -77,3 +77,12 @@ Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't inc
 - The overhead **falls with degree**, with degree. Modeled with tree-combined giant steps: **48× (d = 32), 33× (128), 18× (512), 8.6× (2048).** The tree form is no better than linear PS at d = 128, but it keeps depth logarithmic, so it is the one to use at large d. The cost is dominated by the d plaintext mul-adds plus O(√d) relin+refresh.
 - So "polynomial approximation of non-polynomial functions" (activations, exp, division by Newton iteration) is **not** stuck at the ≈ 100× chain rate. A compiler that rewrites sequential chains into PS / tree form recovers ≈ 2–4×.
 - **This is the second compiler pass the runtime needs**, after lazy relinearization.
+
+## Refresh sensitivity (cost model, L = 3 levels per refresh)
+| Refresh cost per slot | matvec k=64 | PS-tree d=128 | PS-tree d=2048 | Horner d=32 (enc coeffs) |
+|---|---|---|---|---|
+| 0.75 µs (client-aided) | 5× | 33× | 9× | 90× |
+| 29 µs (100× cheaper than measured) | 5× | 1,017× | 238× | 2,347× |
+| **2.9 ms (measured CKKS boot, 4096 slots)** | 5× | **≈ 10⁵×** | **≈ 2·10⁴×** | **≈ 2·10⁵×** |
+
+**The quantitative door-2 target.** For multiplicative code within ≈ 10× of Node without an online client, refresh must cost **≲ 1 µs per slot per refresh**, which is **≈ 3,000× below the measured bootstrap.** Full packing (8× more slots, memory-limited here) and better parameters give maybe 10–30×. The remaining ≈ 100× has to come from a new idea. Linear code (matvec) doesn't care about refresh.
