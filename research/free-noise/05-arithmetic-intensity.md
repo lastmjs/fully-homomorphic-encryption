@@ -33,3 +33,10 @@ where c_arith ≈ 30–90 cycles for add, scalar ops and lazy tensor products, a
 
 ## The SIMT observation (compiler lever)
 A single user's program is one input, but branches can be evaluated on *both* sides at once ("oblivious execution"), which fills slots with alternative paths. Loops over data structures also fill slots. Converting control flow into data parallelism is what lifts I. This lies outside cryptography and is a compiler problem, consistent with note 14.
+
+## A refresh-free regime that already exists: input-controlled branching
+In GSW-style external products (CMux: b ⊡ (c₁ − c₀) + c₀), noise grows **additively** along a chain when the selector b is a fresh GSW encryption, as in TFHE vertical packing and Brakerski–Vaikuntanathan 2014.
+- **Programs whose control flow depends only on input bits** (decision trees, LUTs and finite automata over the inputs) run at length L with noise ≈ L·B. The modulus needs only log L extra bits, so a small ℓ suffices and **no refresh is needed.**
+- Selectors computed from intermediate data must first be converted to GSW (circuit bootstrapping), and that is where refresh comes back.
+
+**So the refresh is needed exactly at data-dependent control.** The open problem narrows to cheap conversion of a computed bit into a GSW selector: a "circuit bootstrap" that costs about as much as a CMux. Today it costs ≈ a PBS or more (≈ 10–30 ms scalar).
