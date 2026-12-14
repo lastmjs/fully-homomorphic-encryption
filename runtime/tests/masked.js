@@ -32,5 +32,12 @@ let fails = 0; const check = (ok, what) => { console.log(`${ok ? 'ok' : 'FAIL'} 
   check(r.every((v, i) => v === premium(cols[0][i], cols[1][i], cols[2][i])) && up < 20000, `premium app masked: exact, online upload ${up} bytes for ${n} rows`);
   const r2 = await sc.run(cols, async (k, enc) => ss[k].runAsync(...enc)); // masks used up: falls back to ordinary uploads
   check(r2.every((v, i) => v === r[i]), 'second run without masks falls back to ordinary uploads');
+  { // regression: shifted one-hot inputs, a plaintext product and a ciphertext product meet in one sum at a low level
+    // (inputs used to arrive with factor 1/q, and aligning the sum's terms overflowed the noise)
+    const plan = L.compileLeveled((a, x, y, w) => L.table(x, y, (p, q) => (p > q ? p * 3 : q - 1)).add(a.mul(a)).add(w.mul(a)), { onehot: { 1: [0, 5], 2: [-2, 3] }, plainInputs: [3] });
+    const c = new L.LClient(plan, { masked: true }), s = new L.LServer(plan, c.keys()), N = 300;
+    const A = Int32Array.from({ length: N }, (_, i) => (i % 181) - 90), X = Int32Array.from({ length: N }, (_, i) => i % 6), Y = Int32Array.from({ length: N }, (_, i) => ((i * 5) % 6) - 2), P = Int32Array.from({ length: N }, (_, i) => (i % 7) - 3);
+    const ins = []; for (const [v, o] of [[A, null], [X, [0, 5]], [Y, [-2, 3]]]) { const m = await c.mask(N, o ? { onehot: o } : {}); s.storeMask(m.offline); ins.push(c.maskedInput(v, m.secret)); }
+    const out = c.decrypt(await s.runAsync(...ins, P)); check(out.every((v, i) => v === (X[i] > Y[i] ? X[i] * 3 : Y[i] - 1) + A[i] * A[i] + P[i] * A[i]), 'masked: table + plaintext product + product at 2 levels exact'); }
   process.exit(fails ? 1 : 0);
 })();

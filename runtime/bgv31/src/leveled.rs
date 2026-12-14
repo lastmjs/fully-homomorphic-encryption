@@ -607,6 +607,9 @@ impl LCtx {
     /// (P q_last in one step): the outputs are at level - 1 with the factor times q_last^-1.
     pub fn rotate_hoisted(&self, x: &LCt, rots: &[(usize, &Evk)], switch: bool) -> Vec<LCt> {
         assert!(x.parts.len() == 2 && (!switch || x.level() >= 2));
+        // with the switch, x is first scaled by the dropped prime mod t, so the outputs keep x's factor (the switch
+        // divides the scaled noise away)
+        let xs; let x = if switch { xs = self.mul_const(x, ctr((self.qs[x.level() - 1] as u64 % self.t as u64) as u32, self.t)); &xs } else { x };
         let d = &x.parts[1]; let (l, lv, al) = (d.len(), self.levels(), self.pp.len());
         let idx: Vec<usize> = (0..l).chain(lv..lv + al).collect();
         // dn[g][slot]: digit g of d in NTT form at modulus idx[slot]
@@ -621,7 +624,7 @@ impl LCtx {
                 for (t, &i) in grp.iter().enumerate() { let qh = grp.iter().filter(|&&i2| i2 != i).fold(1u32, |a, &i2| mm(a, self.qs[i2] % p, p));
                     let cr = mm(qh, ((1u64 << 32) % p as u64) as u32, p) as u64; mac_c(&mut a64, &ys[t], cr, m) }
                 let mut r = reduce_u64(&a64, m); self.plans[j].fwd(&mut r); r }) }).collect();
-        let fac = if switch { mm(x.fac, tinv(self.qs[l - 1] as u64, self.t), self.t) } else { x.fac };
+        let fac = x.fac;
         rots.iter().map(|&(g, k)| {
             let perms: Vec<std::sync::Arc<Vec<u32>>> = idx.iter().map(|&j| self.aut_perm(g, j)).collect();
             let acc: Vec<(Vec<u64>, Vec<u64>)> = pmap(idx.len(), |slot| { let j = idx[slot]; let m = self.ms[j]; let pm = &perms[slot];
@@ -1152,8 +1155,16 @@ impl LCtx {
     pub fn shift_onehot(&self, parts: &[&LCt], s: &[i32]) -> Option<Vec<LCt>> {
         let b = parts.len(); if b == 0 || b > 256 || s.len() > N || s.iter().any(|&v| v < 0 || v as usize >= b) { return None }
         if parts.iter().any(|x| x.parts.len() != 2 || x.level() < 2 || x.level() != parts[0].level()) { return None }
-        let masks: Vec<LPlain> = pmap(b, |v| self.encode_plain(&(0..N).map(|i| (i < s.len() && s[i] as usize == v) as i64).collect::<Vec<_>>()));
-        Some(pmap(b, |j| { let ps: Vec<&LPlain> = (0..b).map(|k| &masks[(j + b - k) % b]).collect(); self.dot_plain(parts, &ps) }))
+        // the 0/1 plaintexts are scaled by the prime the product drops (mod t): the outputs keep the parts' factor
+        // (noise is unchanged: slot values are uniform mod t in coefficient form either way)
+        let c = (self.qs[parts[0].level() - 1] as u64 % self.t as u64) as i64;
+        // only shift values that occur contribute (a mask of zeros adds nothing): b x (distinct values) products, so a
+        // one-row run costs b products, not b^2
+        let used: Vec<usize> = (0..b).filter(|&v| s.contains(&(v as i32))).collect();
+        if used.is_empty() { return None }
+        let masks: Vec<LPlain> = pmap(used.len(), |u| self.encode_plain(&(0..N).map(|i| if i < s.len() && s[i] as usize == used[u] { c } else { 0 }).collect::<Vec<_>>()));
+        Some(pmap(b, |j| { let xs: Vec<&LCt> = used.iter().map(|&v| parts[(j + b - v) % b]).collect(); let ps: Vec<&LPlain> = masks.iter().collect();
+            let mut y = self.dot_plain(&xs, &ps); y.fac = parts[0].fac; y }))
     }
 }
 impl LCtx {
@@ -1275,6 +1286,13 @@ unsafe fn dot_small_tile_avx2(acc: &mut [u64; 64], ys: &[&[u32]], row: &[(usize,
         let r = c.mul_raw(&down(x), &down(y)); Box::into_raw(Box::new(if lo >= 3 { c.mod_switch(&r) } else { r })) }) } // 3 parts never go to level 1
 #[no_mangle] pub unsafe extern "C" fn lbgv_mod_switch(c: *const LCtx, x: *const LCt) -> *mut LCt {
     if c.is_null() || x.is_null() || (*x).level() < 2 { return std::ptr::null_mut() } lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).mod_switch(&*x)))) }
+/// x switched down to `level` with a chosen message factor (scaled mod t before the switches, which divide that noise
+/// away), so inputs that reach one level by different paths share one factor. The factor is x's own, or with `once`
+/// the one x would have after a single plain switch from level + 1 (x.fac / q_level): what fresh inputs carry.
+#[no_mangle] pub unsafe extern "C" fn lbgv_mod_switch_keep(c: *const LCtx, x: *const LCt, level: usize, once: bool) -> *mut LCt {
+    if c.is_null() || x.is_null() || level < 1 || level > (*x).level() || (once && level >= (*c).qs.len()) { return std::ptr::null_mut() }
+    let c = &*c; let f = if once { mm((*x).fac, tinv(c.qs[level] as u64, c.t), c.t) } else { (*x).fac };
+    lguard(std::ptr::null_mut(), || c.to_level_fac(&*x, level, f).map_or(std::ptr::null_mut(), |y| Box::into_raw(Box::new(y.into_owned())))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_serialize(x: *const LCt, len: *mut usize) -> *mut u8 { if x.is_null() || len.is_null() { return std::ptr::null_mut() } out_bytes((*x).to_bytes(), len) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_deserialize(c: *const LCtx, p: *const u8, n: usize) -> *mut LCt { if c.is_null() { return std::ptr::null_mut() } let b = lsl(p, n); lguard(std::ptr::null_mut(), || LCt::from_bytes(b, &*c).map_or(std::ptr::null_mut(), |x| Box::into_raw(Box::new(x)))) }
 #[cfg(test)]

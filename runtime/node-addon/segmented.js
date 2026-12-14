@@ -99,11 +99,13 @@ class SegClient {
   /** packed: runs of at most packRows(k) rows go up as one ciphertext per segment (see LClient.encryptPacked). */
   constructor(prog, { masked = false, packed = false } = {}) { this.prog = prog; this.masked = !!masked; this.packed = !!packed;
     this.clients = prog.segments.map((s) => new LClient(s.plan, { masked, packed: packed && !s.plan.usesSum }));
-    this.pool = prog.segments.map((s) => s.ins.map(() => [])); }
+    this.pool = prog.segments.map((s) => s.ins.map(() => [])); this.packPool = prog.segments.map(() => []); }
   /** Offline: masks for one later run over `length` rows (every encrypted input of every segment). Returns
    *  [{ segment, offline }] for the server (LServer.storeMask); the secrets stay here and are used up by run. */
   async prepare(length) { if (!this.masked) throw new Error('prepare: make the client with { masked: true }'); const out = [];
     for (let k = 0; k < this.prog.segments.length; k++) { const sg = this.prog.segments[k], cl = this.clients[k];
+      // with { packed: true } a small run's segment takes one packed mask (one ciphertext) instead of one per input
+      if (cl.packed && length <= cl.packRows()) { const m = await cl.maskPacked(length); this.packPool[k].push(m.secret); out.push({ segment: k, offline: m.offline }); continue; }
       for (let j = 0; j < sg.ins.length; j++) { const v = sg.ins[j]; if (v.op === 'plain') continue;
         const oh = v.op === 'digits' ? [v.extra.lo, v.extra.hi] : v.onehot ? [v.extra.lo, v.extra.hi] : null;
         const m = await cl.mask(length, oh ? { onehot: oh } : {}); this.pool[k][j].push(m.secret); out.push({ segment: k, offline: m.offline }); } }
@@ -132,7 +134,8 @@ class SegClient {
         if (v.onehot) { if (v.op !== 'ohinput') stats.refreshed++; return [x, { onehot: [v.extra.lo, v.extra.hi] }]; }
         stats.refreshed++; return [x, {}]; });
       const len = vals.length ? vals[0][0].length : 0;
-      const enc = cl.packed && len <= cl.packRows() ? await cl.encryptPacked(...vals.map(([x]) => x))
+      const pq = this.packPool[k]; while (pq.length && (pq[0].used || pq[0].length !== len)) pq.shift();
+      const enc = cl.packed && len <= cl.packRows() ? (pq.length ? cl.maskedPackedInput(vals.map(([x]) => x), pq.shift()) : await cl.encryptPacked(...vals.map(([x]) => x)))
         : await Promise.all(vals.map(([x, o], j) => (o === null ? x : this.#enc(k, j, x, o))));
       const t0 = Date.now(); let res = await server(k, enc); stats.ms += Date.now() - t0;
       if (!sg.plan.multi) res = [res];

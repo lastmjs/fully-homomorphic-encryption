@@ -30,6 +30,7 @@ Environment variables:
 | `UV_THREADPOOL_SIZE` | 4 | worker threads for FHE operations; about the vCPU count |
 | `MAX_LKEYS` | 8 | key sets held (oldest evicted); each is tens of MB, more with packed rotation keys |
 | `MAX_MASKS` | 48 | unused masked-upload masks held per key set |
+| `MAX_PREPARED` | 4 | packed masks prepared ahead per key set (~50 MB each) |
 | `MAX_SESSIONS` | 16 | concurrent runs |
 | `DATA_DIR` | `~/.fhe-columns` | encrypted column store (0700) |
 
@@ -43,6 +44,7 @@ const results = await remote.run([ages, incomes, claims]);
 
 - `{ packed: true }`: one ciphertext per small request (≤ `packRows()` rows); best for one record at a time.
 - `{ masked: true }` plus `remote.prepare(rows)` ahead of time: bulk batches with a few bits per value online.
+- Both, with `prepare(1)` after each request: ~110 bytes and ~35 ms of server time per one-record request.
 
 ## On AWS (not done here: needs your account and your go-ahead)
 

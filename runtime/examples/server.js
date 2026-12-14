@@ -17,6 +17,8 @@ const leveled = require('../node-addon/leveled.js');
 const MAX_LKEYS = +(process.env.MAX_LKEYS || 8); const lkeys = new Map();
 // Unused masked-upload masks held per key set (POST /leveled/mask/<id>); one one-hot mask block is a few MB in memory.
 const MAX_MASKS = +(process.env.MAX_MASKS || 48);
+// packed masks the server prepares ahead (rotated apart, ~50 ciphertexts each); later ones are prepared when used
+const MAX_PREPARED = +(process.env.MAX_PREPARED || 4);
 const srv = new Server();
 const MAX_DEGREE = Number(process.env.MAX_DEGREE || 12); // optional extra degree cap; the noise budget is always enforced
 if (!Number.isInteger(MAX_DEGREE) || MAX_DEGREE < 1 || MAX_DEGREE > 12) throw new Error('MAX_DEGREE must be an integer in [1, 12]');
@@ -98,7 +100,7 @@ http.createServer(async (req, res) => {
     return;
   }
   if (req.method === 'POST' && req.url === '/leveled/keys') {
-    try { const { plan, keys } = leveled.decodeKeys(await readBody(req), { maxNodes: MAX_NODES }); const server = new leveled.LServer(plan, keys); server.maxMasks = MAX_MASKS;
+    try { const { plan, keys } = leveled.decodeKeys(await readBody(req), { maxNodes: MAX_NODES }); const server = new leveled.LServer(plan, keys); server.maxMasks = MAX_MASKS; server.maxPrepared = MAX_PREPARED;
       const id = crypto.randomBytes(16).toString('hex'); lkeys.set(id, server); while (lkeys.size > MAX_LKEYS) lkeys.delete(lkeys.keys().next().value);
       res.writeHead(200, { 'content-type': 'text/plain' }).end(id); }
     catch (e) { res.writeHead(400).end(publicError(e)); }
@@ -107,7 +109,7 @@ http.createServer(async (req, res) => {
   const lm = /^\/leveled\/(run|keys|mask)\/([0-9a-f]{32})$/.exec(req.url || '');
   // offline half of a masked input (LClient.mask): stored, deserialized, used by exactly one later run
   if (lm && req.method === 'POST' && lm[1] === 'mask') { const server = lkeys.get(lm[2]); if (!server) { res.writeHead(404).end('unknown key id'); return; }
-    try { server.storeMask(leveled.decodeMask(await readBody(req))); res.writeHead(204).end(); } catch (e) { if (!res.headersSent) res.writeHead(400).end(publicError(e)); }
+    try { await server.storeMaskAsync(leveled.decodeMask(await readBody(req))); res.writeHead(204).end(); } catch (e) { if (!res.headersSent) res.writeHead(400).end(publicError(e)); }
     return; }
   if (lm && req.method === 'DELETE' && lm[1] === 'keys') { res.writeHead(lkeys.delete(lm[2]) ? 204 : 404).end(); return; }
   if (lm && req.method === 'POST' && lm[1] === 'run') {

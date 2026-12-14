@@ -282,3 +282,32 @@ Premium app, one row:
 | one-time key upload | | 79 MB (43 rotation keys at L7) |
 
 **Fewer keys:** baby-step/giant-step needs ~2√C keys: baby j·W for j < b = ⌈√C⌉, giant i·b·W. A part takes the giant rotation (hoisted from x, no switch), then a hoisted baby rotation with the merged switch. Premium: 12 keys instead of 43, 79 → 24 MB, with server time unchanged within noise (~125 ms).
+
+## Masked and packed together: a request in a hundred bytes
+
+Combining the two: one offline mask ciphertext holds random values for every packed part, and the online request is just the blinded values (log2 k bits per one-hot value, log2 t per plain value).
+- The client's `maskPacked(n)` and `maskedPackedInput(args, secret)`; wire kind 7.
+- The server's `storeMaskAsync` does the mask's rotations offline, as soon as the mask arrives (at most `maxPrepared`, default 4, held prepared: ~50 ciphertexts each).
+- The run then only shifts. Each one-hot input costs b × (distinct shift values) plaintext products, not b², because masks of zeros are skipped.
+- One row means one value per input: the shift is a relabeling, [x = j] = [r = j − s]. The prepared parts are already switched down to the plan's level, so the run does no arithmetic before the plan.
+- Two spare levels (rotation, shift).
+
+Premium app, one row, server on 4 threads:
+
+| | upload per request | server, online |
+|---|---|---|
+| ordinary | 16.9 MB | ~50 ms |
+| packed | 459 KB | ~130 ms |
+| **masked + packed** | **110 B** (+ 524 KB mask ahead of time) | **~35 ms** |
+
+Over localhost HTTP: ~51–56 ms end to end per request.
+
+### A bug this found: input factors
+
+BGV ciphertexts carry a message factor (mod switches multiply it by q⁻¹ mod t).
+- **Before:** inputs arrived with factor 1 in ordinary mode, but with q⁻¹ in the spare-level modes (masked, packed). A plaintext product (factor F) and a ciphertext product (factor F²) then disagreed at the final add. Aligning them at the same level multiplies one term's noise by up to t/2.
+- **Symptom:** masked uploads already failed on `table(x, y) + a·a + w·a` (w a plaintext input) at 2 levels. That code was committed. The new regression test is in tests/masked.js.
+- **Fix:** every input now reaches the plan's level with factor 1, whatever path it took.
+  - `lModSwitchKeep` scales by the dropped prime mod t before switching, so the switch divides that noise away.
+  - The hoisted rotation's merged switch does the same.
+  - `shift_onehot` scales its 0/1 plaintexts by the dropped prime. That costs no noise, because slot values are uniform in coefficient form either way.
