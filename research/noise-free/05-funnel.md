@@ -68,3 +68,19 @@ Every known compact algorithmic structure with hidden order (class groups, RSA g
 - **(i) Is there a barrier?** Try to prove that any hidden-characteristic ring encoding implies something believed impossible, or derive it from iO without growth. If HCRE ⟸ iO with compact auxiliary data is impossible, that is itself a result.
 - **(ii) Ideal-class *monoids*/rings:** the set of ideals of an order is a *semiring* under + (ideal sum) and × (ideal product), with reduction. Ideal sum is gcd-like and idempotent, not a group, so useless as written. But look for other algorithmic structures carrying two operations: Burnside rings, representation rings, Grothendieck rings of categories whose objects have hidden invariants.
 - **(iii) Change the shape:** drop unique encodings (ciphertexts = equivalence classes, no public equality). Black-box group and ring algorithms then lose their equality oracle. Danger: hidden equivalence is what "noise" is, in the general sense. Check whether "non-unique but non-growing" is possible: the encoding set stays bounded because every operation includes a canonical *re-randomization*, not a reduction.
+
+## 7. More attempts at the missing × (all dead)
+
+### C8. Chebyshev / Lucas encodings
+- **Construction:** encode a as T_a(x₀) mod N. Addition comes from T_{a+b} + T_{a−b} = 2T_aT_b (needs T_{a−b}, i.e., a "differential addition chain", workable with bookkeeping). Multiplication comes from T_{ab} = T_a ∘ T_b.
+- **Dead:** computing T_{ab}(x₀) from T_a(x₀) and T_b(x₀) is exactly CDH for the Chebyshev action, which is as hard as DLP in the associated torus. The composition law needs a *known* index. **Every "exponent" structure has this shape: × in the ring = CDH in the group.**
+
+### C9. Module encodings α ↦ α·P (O-module structure of E(Z/N), with O = End E)
+- **Construction:** addition is point addition. Multiplication α·β·P = α(β·P) needs α as an endomorphism, which means recovering α from α·P: a discrete log over the module.
+- **Dead:** same CDH obstruction as C8.
+
+### C10. Plaintext in F_p, p a hidden factor of a public N; ciphertext c ∈ Z_N with c ≡ m (mod p)
+- **Construction:** ring operations in Z_N are exact and noise-free. This is the classic Rivest–Adleman–Dertouzos family, revived many times.
+- **Dead:** any two ciphertexts of equal plaintext give c − c′ ≡ 0 (mod p), so gcd(c − c′, N) = p. Wrapping Z_N in a polynomial ring Z_N[x]/(f) with a hidden root-evaluation map fails through resultants (gcd(Res(c, f), N) = p), or through polynomial gcd if N is prime (B2).
+
+**Pattern:** any *public* ring that surjects onto the plaintext ring exposes the kernel through norms, resultants or gcds. HCRE must have **no public ambient ring** at all.
