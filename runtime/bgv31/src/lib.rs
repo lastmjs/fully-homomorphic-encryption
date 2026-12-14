@@ -54,6 +54,12 @@ impl Rng {
     /// Uniform in [0, q) by rejection.
     fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - chacha::rem_small(u32::MAX, q); loop { let x = self.u32(); if x < lim { return chacha::rem_small(x, q) } } }
     /// Centered binomial, eta = 21 (variance 10.5, sigma ≈ 3.24), the usual RLWE error width.
+    /// n centered-binomial samples (same distribution as cbd), from the stream in bulk.
+    pub(crate) fn cbd_vec(&mut self, n: usize) -> Vec<i64> {
+        if (self.left as usize) < 2 * n + 16 { self.st = Self::fresh(); self.left = 1 << 16 }
+        assert!(2 * n < (1 << 16), "cbd_vec: at most 2^15 samples per call");
+        let mut w = vec![0u32; 2 * n]; self.st.fill_raw(&mut w); self.left -= 2 * n as u32;
+        w.chunks_exact(2).map(|p| (p[0] & 0x1f_ffff).count_ones() as i64 - (p[1] & 0x1f_ffff).count_ones() as i64).collect() }
     fn cbd(&mut self) -> i64 { let a = self.u32() & 0x1f_ffff; let b = self.u32() & 0x1f_ffff; a.count_ones() as i64 - b.count_ones() as i64 }
     fn ternary(&mut self) -> i64 { loop { let x = self.u32() & 3; if x < 3 { return x as i64 - 1 } } }
 }

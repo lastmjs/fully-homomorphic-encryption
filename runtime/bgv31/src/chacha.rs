@@ -84,6 +84,11 @@ impl Stream {
         loop { let x = self.next(); if x < lim { return rem_small(x, q) } } }
 }
 impl Stream {
+    /// The next out.len() keystream words (the same words `next` would give), copied 8 blocks at a time.
+    pub fn fill_raw(&mut self, out: &mut [u32]) { let mut k = 0;
+        while k < out.len() {
+            if self.pos == 128 { assert!(self.ctr <= u32::MAX - 8, "stream exhausted"); block8(&self.key, self.ctr, &self.nonce, &mut self.buf); self.ctr += 8; self.pos = 0 }
+            let take = (128 - self.pos).min(out.len() - k); out[k..k + take].copy_from_slice(&self.buf[self.pos..self.pos + take]); self.pos += take; k += take; } }
     /// out[i] uniform in [0, q), the same values as calling `below(q)` out.len() times (same keystream, same
     /// rejections), generated 8 blocks at a time.
     /// Keystream words consumed so far.

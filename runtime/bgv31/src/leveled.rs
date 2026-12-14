@@ -136,7 +136,7 @@ impl LCtx {
     /// Fresh encryption serialized compactly (BGS1: the mask as its seed, half the bytes). Reads the context only.
     pub(crate) fn encrypt_seeded_bytes(&self, m: &[i64], rng: &mut Rng) -> Vec<u8> {
         let seed: [u8; 32] = core::array::from_fn(|_| rng.u32() as u8);
-        let pm = self.encode(m); let te: Vec<i64> = (0..N).map(|i| pm[i] + self.t as i64 * rng.cbd()).collect();
+        let pm = self.encode(m); let er = rng.cbd_vec(N); let te: Vec<i64> = (0..N).map(|i| pm[i] + self.t as i64 * er[i]).collect();
         let l = self.levels(); let mask = self.expand_mask(&seed, l);
         let mut o = Vec::with_capacity(56 + l * N * 4); o.extend_from_slice(b"BGS1");
         for v in [N as u32, self.t, l as u32, 2, 1] { o.extend_from_slice(&v.to_le_bytes()) } o.extend_from_slice(&seed);
@@ -145,7 +145,7 @@ impl LCtx {
         o }
     /// Encryption that only reads the context (its own randomness): safe to run on several threads at once.
     pub(crate) fn encrypt_with(&self, m: &[i64], rng: &mut Rng) -> LCt {
-        let pm = self.encode(m); let te: Vec<i64> = (0..N).map(|i| pm[i] + self.t as i64 * rng.cbd()).collect();
+        let pm = self.encode(m); let er = rng.cbd_vec(N); let te: Vec<i64> = (0..N).map(|i| pm[i] + self.t as i64 * er[i]).collect();
         let l = self.levels(); let (mut c0, mut c1) = (vec![], vec![]);
         for j in 0..l { let q = self.qs[j]; let m = self.ms[j]; let mut a = vec![0u32; N]; rng.fill_below(q, &mut a); let e = self.ntt_of(&te, j);
             let sr = &self.s_r[j]; c0.push((0..N).map(|i| sb(e[i], m.red(m.mont(a[i] as u64 * sr[i] as u64)) as u32, q)).collect()); c1.push(a); }
@@ -160,7 +160,7 @@ impl LCtx {
     fn ksk(&mut self, tgt: &[Vec<u32>]) -> Evk {
         let (l, al) = (self.levels(), self.pp.len()); let (mut bs, mut as_) = (vec![], vec![]);
         for g in 0..self.digits() {
-            let e: Vec<i64> = (0..N).map(|_| self.t as i64 * self.rng.cbd()).collect();
+            let e: Vec<i64> = self.rng.cbd_vec(N).into_iter().map(|v| self.t as i64 * v).collect();
             let (mut b, mut a) = (vec![], vec![]);
             for j in 0..self.nmod() { let q = self.modulus(j); let aj: Vec<u32> = (0..N).map(|_| self.rng.below(q)).collect(); let ej = self.ntt_of(&e, j);
                 let ing = j < l && j / al == g;
