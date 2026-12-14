@@ -18,8 +18,8 @@
 
 ## Status snapshot (2026-12-14, end of day)
 - **Near-native today (single user, results to the key holder, one core, vs warmed Node loops, verified):**
-  - sum 1.0×, encrypted·encrypted dot 1.9×, add 3.0×, elementwise mul 5.3×, fused affine 5.7× (after kernel and memory fixes, ℓ = 2, 2^22);
-  - **vs optimized C (-O3, AVX2)** rather than JS: sum 5.5×, dot 7.8×, add 8.0×, mul 20×. The floor is the ciphertext expansion, ≈ 4–6×;
+  - sum 0.9×, encrypted·encrypted dot 1.9×, add 2.0×, elementwise mul 1.7×, fused affine 1.6–1.9× (ℓ = 2, 2^22; later 2026-12-14);
+  - **vs optimized C (-O3, AVX2), every basic op is under 10×:** sum 4.9×, dot 7.7×, add 5.4×, mul 6.7×, fused affine 6.2–7.2×. The floor is the ciphertext expansion, ≈ 4–6×. The biggest single lever was memory, not arithmetic: page faults on fresh output buffers, fixed by a huge-page pool allocator (`bgv31/src/pool.rs`);
   - encrypted linear regression via sufficient statistics (CRT, exact) 8.5×;
   - range/filter queries via encoding-side indicators ≈ 3×;
   - 2^60 totals via CRT;
@@ -30,7 +30,7 @@
 - **Theory:** door 1 (noise-free ×) is equivalent to an efficient Verheul / FAPI map at composite order with hidden factors. 20 candidate families are dead; it remains open.
 
 ## Ranked next steps
-1. **Engineering track (reachable):** a purpose-built BGV runtime from the measured kernels (lazy relinearization, 31-bit RNS, hoisting) plus a compiler that schedules relinearization and vectorizes loops. Target: arithmetic workloads at ≤ 10–20× vs Node.
+1. **Engineering track (reachable; the basic-op target was met 2026-12-14, so the next step is server-side depth: relinearization and modulus switching, design note 13):** a purpose-built BGV runtime from the measured kernels (lazy relinearization, 31-bit RNS, hoisting) plus a compiler that schedules relinearization and vectorizes loops. Target: arithmetic workloads at ≤ 10–20× vs Node.
 2. **Door 2 research:** a refresh or selector conversion ≥ 100× cheaper than today's CKKS bootstrapping (12 s per 4096 slots measured). Candidates: batched LWE refresh with small q (note 02), StC-first and small-ℓ variants (measured 2×), and new ideas.
 3. **Door 1 research (noise-free ×):** equivalent to a self-bilinear map or a Verheul isomorphism at composite order (notes 03, 16, 19). Open even under iO. 19 candidate families checked; none survives.
 4. **Door 3 research:** sublinear oblivious access. The fixed-T HPN candidate is broken (door3/01); random-subset permuted puzzles are open. Interactive ORAM is no better than a scan at 2^20.
