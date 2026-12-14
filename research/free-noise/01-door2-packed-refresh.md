@@ -79,3 +79,32 @@ where:
 - **GPU (arXiv 2611.31335):** ≈ 0.3 µs per bit amortized.
 
 **Gap for gate-level near-native:** a native bit operation is ≈ 1/64 of a cycle in word-parallel form, so even 7 µs per gate is about 10⁶× slower *per bit operation*. Word-level packed arithmetic (BGV/CKKS slots holding integers) is the better path: ≈ 10³–10⁴ per word-op today (above).
+
+## A structural floor for RLWE with polynomial bootstrapping (heuristic model)
+Model:
+- the bootstrap consumes D_b levels (CoeffToSlot, EvalMod, SlotToCoeff), with D_b ≈ 10–15;
+- after it, L levels are available for computation;
+- the modulus has ℓ ≈ D_b + L limbs;
+- a multiplication or rotation costs ≈ ℓ²·log N word operations per slot (key switching);
+- the bootstrap costs ≈ D_b of those.
+
+Per slot per useful level:
+
+  cost(L) ≈ [ D_b·(D_b + L)² + L·(D_b + L)² ] · log N / L.
+
+The first term (amortized refresh) dominates. Minimizing D_b(D_b + L)²/L over L gives L = D_b/2... More simply, for any L ≥ 1, **cost ≳ D_b² · log N** (taking L ≈ D_b, the cost is ≈ 4·D_b²·log N + (2D_b)²·log N).
+
+With D_b ≈ 12 and log N = 16: **≈ 10⁴ word operations per slot per level.** That matches the measured ≈ 10⁵ cycles above (constants, NTT overheads).
+
+**The floor is set by D_b**, the depth of homomorphic decryption:
+- **EvalMod** approximates x ↦ x mod q (a sine-type function) to precision 2^{-p} over an input range K. That needs a polynomial of degree ≈ K·p, hence depth ≈ log₂(K·p) ≈ 8–10, plus the linear transforms. So **D_b ≳ 10 is inherent to polynomial-approximation bootstrapping.**
+- **Near-native (≈ 10 operations per slot-level) would need D_b = O(1) and ℓ = O(1)**, that is, a refresh of *constant multiplicative depth*. That is impossible by polynomial approximation, and the non-polynomial alternative (TFHE blind rotation per slot) costs Θ(n) external products per slot.
+
+**Conclusion.** Inside the RLWE-plus-polynomial-bootstrapping paradigm, the per-slot floor is ≈ D_b²·log N ≈ 10³–10⁴ operations. Near-native needs one of:
+- (a) a constant-depth refresh, a new idea;
+- (b) noise that doesn't accumulate at all (P-pack, note above);
+- (c) a different hardness paradigm.
+
+Door 2 can buy perhaps 10–100× through engineering (constants, NTT, hardware). The last 10²–10³ needs new mathematics, the same conclusion the noise-free track reached from the other side.
+
+**Research question D2-Q1 (constant-depth refresh):** is there a homomorphic evaluation of "x mod q, rounded" whose multiplicative depth doesn't grow with precision? Lookup-table style evaluation via ring automorphisms (as in blind rotation) has depth 1 per secret coordinate but n coordinates sequentially. Could the coordinates be **batched across slots**, so that one automorphism-based step processes coordinate i for all slots at once? Then the cost per slot is n·(one rotation)/S ≈ n·ℓ²·log N/S. For n ≈ 1000 and S ≈ 3·10⁴, that is **≈ ℓ²·log N/30**, potentially far below D_b²·log N. *This is worth checking against the literature (batched blind rotation; Micciancio–Sorrell amortized FHEW; Guimarães et al.; De Micheli et al.).*
