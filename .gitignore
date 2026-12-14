@@ -2,3 +2,4 @@ external/
 target/
 Cargo.lock
 build/
+research/free-noise/bgv32/
