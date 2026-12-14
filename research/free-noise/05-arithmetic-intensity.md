@@ -86,3 +86,9 @@ Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't inc
 | **2.9 ms (measured CKKS boot, 4096 slots)** | 5× | **≈ 10⁵×** | **≈ 2·10⁴×** | **≈ 2·10⁵×** |
 
 **The quantitative door-2 target.** For multiplicative code within ≈ 10× of Node without an online client, refresh must cost **≲ 1 µs per slot per refresh**, which is **≈ 3,000× below the measured bootstrap.** Full packing (8× more slots, memory-limited here) and better parameters give maybe 10–30×. The remaining ≈ 100× has to come from a new idea. Linear code (matvec) doesn't care about refresh.
+
+### Calibration against the literature (search 2026-12-14; figures from abstracts/snippets, not re-measured)
+- **GPU:** a reported CKKS bootstrap (continuous-CKKS functional bootstrapping of the identity) takes **4.82 ms for 16,384 slots** on an RTX PRO 6000. That is **≈ 0.29 µs per slot, already below the ≲ 1 µs target.**
+- **CPU:** a reported single-ciphertext CKKS bootstrap takes 8.2 ms (4.6 ms amortized in batches of 64; small/complex-slot setting, platform unstated; ePrint 2026/2119). Mixed-radix rings report ≈ 3× amortized speedups.
+- **Implication for the goal.** On an AWS **GPU** instance (g6/g6e/p5 class), multiplicative code under the cost model gets refresh at ≈ 0.3 µs per slot, which puts PS-tree polynomials and chains at **≈ 10–50× vs Node with no online client.** That is roughly the client-aided row of the table above. On a commodity **CPU**, the gap to target is ≈ 30–3,000×, depending on how far full packing and these optimizations go.
+- **Revised door-2 statement:** the target is already met on GPU hardware. Door 2 remains open for CPU-only deployments, and for data-dependent branches (selector conversion), which this cost model does not cover.
