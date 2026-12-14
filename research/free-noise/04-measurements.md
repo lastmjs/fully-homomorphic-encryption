@@ -243,3 +243,18 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 | mul (elementwise) | 782 ms | 1.5 ms | 520× |
 
 - This is library speed (OpenFHE). The tuned kernels are 3–8× faster per operation; wiring them into the addon is the next engineering step.
+
+## Fused kernels (`lazy-dot/`, N = 2^14, ℓ = 3, 31-bit, n = 2^20, 1 core, `-C target-cpu=native`)
+| Kernel | ns/elem | Warmed Node for-loop | **vs Node** |
+|---|---|---|---|
+| enc·enc dot, schoolbook tensor (tfhe-ntt mul_accumulate) | 14.7–16.8 | 1.5 | 10–11× |
+| enc·enc dot, Karatsuba on the fly | 13.0–13.5 | 1.5 | ≈ 9× |
+| **enc·enc dot, fused Karatsuba + Montgomery + lazy u64 accumulators** | **5.3–6.0** | 1.5 | **≈ 3.5–4×** |
+| elementwise add (new ciphertext vector) | 10.6 | 1.5 | ≈ 7× |
+| sum (lazy u64 accumulators) | 6.1 | 1.1 | ≈ 5.5× |
+
+- **The fused dot kernel is exact:** 0 mismatches in 147,456 accumulator coefficients against the tfhe-ntt reference (Montgomery factor R⁻¹ removed at the end). It does one pass per coefficient: it reads a₀, a₁, b₀, b₁ once, computes three products, and reduces accumulators only at the end.
+- **Single-user shortcut (exact, no security change):** when a result goes back to the key holder, the server can skip relinearization and slot-summing. The client decrypts the degree-2 ciphertext using s² and sums the slots itself. Server cost is then just the streaming rate.
+- **In that model, an encrypted·encrypted dot product, sum or add over 2^20 elements runs within ≈ 4–7× of a warmed Node for-loop on one core: the first honest ≤ 10× result.**
+- If the result must feed further server computation, add relin + slot-sum: ≈ 15 key switches, ≈ 20 ms with tuned kernels (est. from 1.33 ms per key switch). That gives ≈ 17× at 2^20 and ≈ 4–5× at 2^24 as it amortizes.
+- **Still missing:** these are kernels on correctly-shaped but random ciphertext data. The end-to-end secure scheme (CSPRNG, encoding, encryption) exists only in OpenFHE and the 64-bit toy. The next engineering step is a real 31-bit BGV backend for the Node addon.
