@@ -24,13 +24,18 @@
   - range/filter queries via encoding-side indicators ≈ 3×;
   - 2^60 totals via CRT;
   - HTTP client/server with seeded uploads.
+- **Server-side depth, client offline (new 2026-12-14, leveled BGV in the addon: `lContext`/`lMul`/`lDot`/`lDotPlain`; note 13):**
+  - a 2-layer encrypted network runs over 16384 inputs at about 4× plain JS, exact (`examples/leveled_mlp.js`);
+  - a lazy-relin dot costs about 13 ns per encrypted product at L = 3, and a plaintext-weight dot about 5 ns per term;
+  - a lone relinearized product costs 150–740 ns/slot (L = 3–10);
+  - the NTT is already near AVX2 peak, so the remaining levers are grouped digits (about 1.5×) and fewer relins.
 - **Deep programs, single online user:** client-aided refresh with planner support and an HTTP protocol. Refresh costs 135 ns per element; worth it only when refreshed state ≪ data (note 11).
 - **Moderate:** relin-free polynomial degree ≤ 6 (ℓ = 5): ≈ 40× with the generic kernel, ≈ 12× modeled with fused kernels.
 - **Far:** server-side state reuse beyond degree 6 (relin + refresh); data-dependent branches (comparison ≈ 10⁴× a native branch); random memory access.
 - **Theory:** door 1 (noise-free ×) is equivalent to an efficient Verheul / FAPI map at composite order with hidden factors. 20 candidate families are dead; it remains open.
 
 ## Ranked next steps
-1. **Engineering track (reachable; the basic-op target was met 2026-12-14, so the next step is server-side depth: relinearization and modulus switching, design note 13):** a purpose-built BGV runtime from the measured kernels (lazy relinearization, 31-bit RNS, hoisting) plus a compiler that schedules relinearization and vectorizes loops. Target: arithmetic workloads at ≤ 10–20× vs Node.
+1. **Engineering track (reachable; basic ops met the target and server-side depth landed 2026-12-14; next: rotations for in-ciphertext reductions, grouped key-switching digits, and a planner that picks leveled vs refresh per segment; note 13):** a purpose-built BGV runtime from the measured kernels (lazy relinearization, 31-bit RNS, hoisting) plus a compiler that schedules relinearization and vectorizes loops. Target: arithmetic workloads at ≤ 10–20× vs Node.
 2. **Door 2 research:** a refresh or selector conversion ≥ 100× cheaper than today's CKKS bootstrapping (12 s per 4096 slots measured). Candidates: batched LWE refresh with small q (note 02), StC-first and small-ℓ variants (measured 2×), and new ideas.
 3. **Door 1 research (noise-free ×):** equivalent to a self-bilinear map or a Verheul isomorphism at composite order (notes 03, 16, 19). Open even under iO. 19 candidate families checked; none survives.
 4. **Door 3 research:** sublinear oblivious access. The fixed-T HPN candidate is broken (door3/01); random-subset permuted puzzles are open. Interactive ORAM is no better than a scan at 2^20.
