@@ -65,3 +65,30 @@ So **V₁ must contain no large affine subspaces**. Equivalently, D must have no
 ## 6. Next
 1. Search for a central gate F satisfying (Q-MV), starting with small n by exhaustive or SAT search. I need a solver. pip installation from the internet was blocked by the auto-mode classifier, so I'll write a small solver or reason structurally.
 2. Formalize the security target: given P, decide D(c). Map it to known hard multivariate problems: MQ, MinRank, isomorphism of polynomials.
+
+## 7. Prop. 9: the composition-form obstruction (C11 with bilinear core is dead)
+Write the AND part of the gate as D(P(x, y)) = D(x)·D(y), with NOT handled separately. Let D_d be the top-degree form of D (deg D = d) and P⁽²⁾ the top (quadratic) part of P. Comparing degree-2d parts:
+
+  D_d(P⁽²⁾(x, y)) = D_d(x)·D_d(y).
+
+- **Bilinear P⁽²⁾ (only x–y cross terms).** This says exactly that **D_d is a form permitting composition** for the product x·y := P⁽²⁾(x, y).
+  - **Schafer** (char 0 or > d) and **McCrimmon** (Pacific J. Math. 1965; restrictions relaxed): a nondegenerate form of degree d > 2 permitting composition exists iff the algebra is **separable alternative**, and the form is a product of powers of the generic norms of its simple summands. Sources: arXiv 0705.2522 (Pumplün) and math/0701139 (Fitzgerald–Pumplün), confirmed via abstracts.
+  - **So D is an algebra norm, and B2 applies:** decompose the separable alternative algebra (simple pieces are matrix algebras or Cayley algebras, and both have decomposition algorithms), then read off the norms.
+  - **Caveat:** over F₂, ANF reduction x_i² = x_i can lower degrees, so the comparison is heuristic there. Over a large field F_q, with plaintext {0,1} ⊂ F_q and D taking values in F_q, the argument is exact for degree < q.
+- **Non-bilinear P⁽²⁾ (has x–x or y–y terms).** Set y = 0: D_d(P⁽²⁾(x, 0)) = 0, so P⁽²⁾(·, 0) maps into the null cone of D_d. This is possible only if D_d has a large null cone. That fits poorly with requirement R1 (high nonlinearity, no large flats; Attack A1). **Not yet a proof; open subcase.**
+
+**Status of strong noise-free shapes after notes 02–07:**
+
+| Shape | Status |
+|---|---|
+| Groups with unique encodings | classical security at most; needs a hidden-characteristic ring (funnel) |
+| Rings | hidden-characteristic ring = YYHK object, open at iO level; quantum-broken by period finding anyway |
+| Deterministic low-degree algebraic gates | at most n keys (Thm 7); bilinear cores are algebra norms (Prop 9 + Schafer–McCrimmon), so B2 |
+| Deterministic gates of high degree or algorithmic gates | **open; no known attack paradigm. This is "obfuscation of a gate".** |
+| Randomized gates (CPRG) | gate bootstrapping exists (TFHE); open problem: make it cheap |
+
+**Where the remaining opening is:** deterministic gates that are *not* low-degree algebraic maps. Candidates:
+- compositions of a few quadratic rounds with secret affine layers, i.e., **cipher-like gates** with degree 2^r after r rounds, chosen so that the "top-degree" composition identity can't be used;
+- maps whose homomorphism property holds only on a **reachable subset** (the closure of the encryptions), not on all of F₂^n, so the polynomial identity in §7 doesn't hold, and the attacker can't use it without knowing that subset.
+
+The second escape is significant: Prop. 9 needs D(P(x, y)) = D(x)D(y) for **all** x, y. If correctness is only required on the reachable set E ⊂ F₂^n, which is exponentially large but sparse, the top-degree argument fails. This is exactly how lattice schemes work: correctness holds only for small noise.
