@@ -4,7 +4,7 @@
 // via lookup tables on d = a - b in [-7, 7]. Checked exactly against plain JS.
 const path = require('path');
 const n = require(path.join(__dirname, '../node-addon/fhe31.node'));
-const S = 16384, L = 8;
+const S = 16384, L = 7; // sub (0) + 14-degree table (5) + select product (1) + 1 to decrypt
 const rnd = (seed => () => (seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32)(7);
 const A = Int32Array.from({length: S}, () => Math.floor(rnd() * 8)), B = Int32Array.from({length: S}, () => Math.floor(rnd() * 8));
 const cli = n.lContext(L), evkBytes = n.lEvk(cli), ca = n.lSerialize(n.lEncrypt(cli, A)), cb = n.lSerialize(n.lEncrypt(cli, B));

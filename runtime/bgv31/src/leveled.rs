@@ -243,23 +243,55 @@ impl LCtx {
         let down = |v: &LCt| { let mut v = v.clone_ct(); while v.level() > lo { v = self.mod_switch(&v) } v };
         let (a, b) = (down(x), down(y)); self.mod_switch(&self.mul(&a, &b, k))
     }
-    /// sum_i c_i x^i over Z_t (coefficients mod t). Powers by a balanced product tree (depth ceil(log2 d)),
-    /// then one scalar combination and a switch: depth ceil(log2 d) + 1 levels. Each term's factor correction
-    /// folds into its scalar, so it costs nothing extra.
+    /// Powers x^1..x^k by a balanced product tree (index i holds x^i; index 0 unused).
+    fn powers(&self, x: &LCt, k: usize, ev: &Evk) -> Vec<LCt> {
+        let mut pw: Vec<LCt> = vec![x.clone_ct(), x.clone_ct()];
+        for i in 2..=k { let r = self.mul_sw(&pw[i / 2], &pw[i - i / 2], ev); pw.push(r) } pw
+    }
+    /// c0 + sum_i ks[i] * xs[i] with result factor 1 and one switch (when any term is present). Each operand is
+    /// switched down to the lowest level first; its factor correction folds into its scalar.
+    fn lin_comb(&self, xs: &[&LCt], ks: &[i64], c0: i64, fallback: &LCt) -> LCt {
+        let used: Vec<usize> = (0..xs.len()).filter(|&i| ks[i].rem_euclid(T as i64) != 0).collect();
+        let lo = used.iter().map(|&i| xs[i].level()).min().unwrap_or(fallback.level());
+        let mut acc: Option<LCt> = None;
+        for &i in &used { let mut v = xs[i].clone_ct(); while v.level() > lo { v = self.mod_switch(&v) }
+            let kk = mm(ks[i].rem_euclid(T as i64) as u32, tinv(v.fac as u64), T); // target factor 1
+            let mut t = self.mul_const(&v, ctr(kk)); t.fac = 1; acc = Some(match acc { None => t, Some(a) => self.add(&a, &t) }); }
+        let r = match acc { Some(a) if a.level() >= 2 => self.mod_switch(&a), Some(a) => a, // the scalars grew the noise by up to log2(t/2 * terms) bits
+            None => { let mut z = fallback.clone_ct(); while z.level() > lo { z = self.mod_switch(&z) } let mut z = self.mul_const(&z, 0); z.fac = 1; z } };
+        self.add_plain(&r, &vec![c0; N])
+    }
+    /// Paterson-Stockmeyer split for degree d: baby step k (powers x..x^k) and m = ceil((d + 1) / k) blocks,
+    /// minimizing relinearizations (k - 1) + (m - 2) + 1.
+    fn ps_split(d: usize) -> (usize, usize) {
+        (1..=d.max(1)).map(|k| (k, (d + 1).div_ceil(k))).min_by_key(|&(k, m)| (k - 1 + m.saturating_sub(2) + (m > 1) as usize, k)).unwrap()
+    }
+    /// Levels consumed by poly() for degree d (the result keeps at least one level for decryption).
+    pub fn poly_depth(d: usize) -> usize {
+        let lg = |v: usize| if v <= 1 { 0 } else { (usize::BITS - (v - 1).leading_zeros()) as usize };
+        if d == 0 { return 0 } let (k, m) = Self::ps_split(d); let b = lg(k);
+        if m == 1 { b + 1 } else { (b + 1).max(b + lg(m - 1)) + 1 }
+    }
+    /// sum_i c_i x^i over Z_t (coefficients mod t): Paterson-Stockmeyer with lazy relinearization.
+    /// p = sum_j q_j(x) y^j with y = x^k and deg q_j < k: baby powers (k - 1 products), giant powers
+    /// (m - 2 products), scalar combinations q_j (no products), and sum_j q_j y^j as ONE lazy-relin dot.
     pub fn poly(&self, x: &LCt, coeffs: &[i64], k: &Evk) -> LCt {
         let d = coeffs.iter().rposition(|&c| c.rem_euclid(T as i64) != 0).unwrap_or(0);
-        let mut pw: Vec<Option<LCt>> = (0..=d).map(|_| None).collect(); if d >= 1 { pw[1] = Some(x.clone_ct()) }
-        for i in 2..=d { let (a, b) = (i / 2, i - i / 2); let r = self.mul_sw(pw[a].as_ref().unwrap(), pw[b].as_ref().unwrap(), k); pw[i] = Some(r) }
-        let used: Vec<usize> = (1..=d).filter(|&i| coeffs[i].rem_euclid(T as i64) != 0).collect();
-        let lo = used.iter().map(|&i| pw[i].as_ref().unwrap().level()).min().unwrap_or(x.level());
-        let fac = 1u32; // target factor of the result
-        let mut acc: Option<LCt> = None;
-        for &i in &used { let mut v = pw[i].as_ref().unwrap().clone_ct(); while v.level() > lo { v = self.mod_switch(&v) }
-            let kk = mm(mm(coeffs[i].rem_euclid(T as i64) as u32, fac, T), tinv(v.fac as u64), T); let kk = if kk > T / 2 { kk as i64 - T as i64 } else { kk as i64 };
-            let mut t = self.mul_const(&v, kk); t.fac = fac; acc = Some(match acc { None => t, Some(a) => self.add(&a, &t) }); }
-        let mut r = match acc { Some(a) => a, None => { let mut z = x.clone_ct(); while z.level() > lo { z = self.mod_switch(&z) } let mut z = self.mul_const(&z, 0); z.fac = fac; z } };
-        if !used.is_empty() && r.level() >= 2 { r = self.mod_switch(&r) } // the scalars grew the noise by up to log2(t / 2 * d) bits
-        self.add_plain(&r, &vec![coeffs[0]; N])
+        if d == 0 { let mut z = self.mul_const(x, 0); z.fac = 1; return self.add_plain(&z, &vec![coeffs[0]; N]) }
+        let (bk, m) = Self::ps_split(d);
+        let pw = self.powers(x, bk, k);
+        let coef = |i: usize| coeffs.get(i).copied().unwrap_or(0);
+        // q_j = sum_{i < bk} c_{j bk + i} x^i (for j = m - 1 this may include x^bk itself when bk * m > d ... it can't: i < bk)
+        let q: Vec<LCt> = (0..m).map(|j| { let xs: Vec<&LCt> = (1..bk).map(|i| &pw[i]).chain(if m == 1 { Some(&pw[bk]) } else { None }).collect();
+            let ks: Vec<i64> = (1..bk).map(|i| coef(j * bk + i)).chain(if m == 1 { Some(coef(bk)) } else { None }).collect();
+            self.lin_comb(&xs, &ks, coef(j * bk), x) }).collect();
+        if m == 1 { return q.into_iter().next().unwrap() }
+        // giant powers y^1..y^{m-1}, y = x^bk
+        let gy = self.powers(&pw[bk], m - 1, k);
+        let terms: Vec<usize> = (1..m).filter(|&j| (0..bk).any(|i| coef(j * bk + i).rem_euclid(T as i64) != 0)).collect();
+        let xs: Vec<&LCt> = terms.iter().map(|&j| &q[j]).collect(); let ys: Vec<&LCt> = terms.iter().map(|&j| &gy[j]).collect();
+        let hi = self.dot(&xs, &ys, k);
+        let (a, b) = self.align(&hi, &q[0]); self.add(&a, &b)
     }
     /// Coefficients (mod t, centered) of the polynomial of degree < len(values) with f(lo + i) = values[i].
     pub fn interpolate(lo: i64, values: &[i64]) -> Vec<i64> {
@@ -281,7 +313,7 @@ impl LCtx {
         if x.level() < lvl { return None }
         if x.level() == lvl { return if x.fac == fac { Some(x.clone_ct()) } else { None } }
         let mut f = x.fac; for j in lvl..x.level() { f = mm(f, tinv(self.qs[j] as u64), T) }
-        let k = mm(fac, tinv(f as u64), T); let mut h = self.mul_const(x, ctr(k)); h.fac = mm(x.fac, k, T);
+        let k = mm(fac, tinv(f as u64), T); let mut h = if k == 1 { x.clone_ct() } else { self.mul_const(x, ctr(k)) }; h.fac = mm(x.fac, k, T);
         while h.level() > lvl { h = self.mod_switch(&h) } Some(h)
     }
     /// sum_i x_i y_i with ONE relinearization and one mod switch (lazy relin): the 3-part tensor products
@@ -292,30 +324,24 @@ impl LCtx {
         let lo = xs.iter().chain(ys).map(|c| c.level()).min().unwrap(); assert!(lo >= 2, "levels exhausted");
         // target factors: those of the first operands once switched down to `lo`
         let tf = |c: &LCt| { let mut f = c.fac; for j in lo..c.level() { f = mm(f, tinv(self.qs[j] as u64), T) } f };
-        let (fx, fy) = (tf(xs[0]), tf(ys[0]));
-        // fast path: every operand reaches (lo, fx) / (lo, fy) -> fused u64 accumulation, one reduction
-        let cx: Vec<Option<LCt>> = xs.iter().map(|x| if x.level() == lo && x.fac == fx { None } else { self.to_level_fac(x, lo, fx) }).collect();
-        let cy: Vec<Option<LCt>> = ys.iter().map(|y| if y.level() == lo && y.fac == fy { None } else { self.to_level_fac(y, lo, fy) }).collect();
-        let ok = |v: &[&LCt], c: &[Option<LCt>], f: u32| v.iter().zip(c).all(|(a, b)| b.is_some() || (a.level() == lo && a.fac == f && a.parts.len() == 2));
-        if ok(xs, &cx, fx) && ok(ys, &cy, fy) && xs.len() < 1 << 30 {
-            let parts: Vec<Vec<Vec<u32>>> = { let mut p = vec![vec![], vec![], vec![]];
-                for j in 0..lo { let m = self.ms[j]; let (mut o0, mut o1, mut o2) = (vec![0u64; N], vec![0u64; N], vec![0u64; N]);
-                    for i in 0..xs.len() { let a = cx[i].as_ref().unwrap_or(xs[i]); let b = cy[i].as_ref().unwrap_or(ys[i]);
-                        let (a0, a1, b0, b1) = (&a.parts[0][j], &a.parts[1][j], &b.parts[0][j], &b.parts[1][j]);
-                        mac2(&mut o0, &mut o1, a0, b0, b1, m); mac2(&mut o2, &mut o1, a1, b1, b0, m); }
-                    let r3 = (m.r2 as u128 * ((1u128 << 32) % m.q as u128) % m.q as u128) as u64; // R^3 mod q
-                    p[0].push(reduce_u64_c(&o0, m, r3)); p[1].push(reduce_u64_c(&o1, m, r3)); p[2].push(reduce_u64_c(&o2, m, r3)); }
-                p };
-            return self.mod_switch(&self.relin(&LCt { parts, fac: mm(fx, fy, T) }, k));
-        }
-        let mut acc: Option<LCt> = None;
-        for (x, y) in xs.iter().zip(ys) {
-            let pr = match (self.to_level_fac(x, lo, fx), self.to_level_fac(y, lo, fy)) {
-                (Some(a), Some(b)) => self.mul_raw(&a, &b),
-                _ => { let a = self.to_level_fac(x, lo, tf(x)).unwrap(); let b = self.to_level_fac(y, lo, tf(y)).unwrap(); self.mul_raw(&a, &b) } };
-            acc = Some(match acc { None => pr, Some(a) => { let (a, b) = if a.fac == pr.fac { (a, pr) } else { self.align(&a, &pr) }; self.add(&a, &b) } });
-        }
-        self.mod_switch(&self.relin(&acc.unwrap(), k))
+        // Every product must carry one factor F. Per pair, the operand that is above `lo` absorbs the correction
+        // for free (scaled before switching); only if both sit at `lo` with the wrong factors is one scaled there.
+        let fo = mm(tf(xs[0]), tf(ys[0]), T);
+        let pairs: Vec<(LCt, LCt)> = xs.iter().zip(ys).map(|(x, y)| {
+            let (fxi, fyi) = (tf(x), tf(y));
+            if let Some(a) = self.to_level_fac(x, lo, mm(fo, tinv(fyi as u64), T)) { return (a, self.to_level_fac(y, lo, fyi).unwrap()) }
+            if let Some(b) = self.to_level_fac(y, lo, mm(fo, tinv(fxi as u64), T)) { return (self.to_level_fac(x, lo, fxi).unwrap(), b) }
+            let a = self.to_level_fac(x, lo, fxi).unwrap(); let kk = mm(fo, tinv(mm(fxi, fyi, T) as u64), T);
+            let mut a2 = self.mul_const(&a, ctr(kk)); a2.fac = mm(fxi, kk, T); (a2, self.to_level_fac(y, lo, fyi).unwrap()) }).collect();
+        let parts: Vec<Vec<Vec<u32>>> = { let mut p = vec![vec![], vec![], vec![]];
+            for j in 0..lo { let m = self.ms[j]; let (mut o0, mut o1, mut o2) = (vec![0u64; N], vec![0u64; N], vec![0u64; N]);
+                for (a, b) in &pairs { let (a0, a1, b0, b1) = (&a.parts[0][j], &a.parts[1][j], &b.parts[0][j], &b.parts[1][j]);
+                    mac2(&mut o0, &mut o1, a0, b0, b1, m); mac2(&mut o2, &mut o1, a1, b1, b0, m); }
+                let r3 = (m.r2 as u128 * ((1u128 << 32) % m.q as u128) % m.q as u128) as u64; // R^3 mod q
+                p[0].push(reduce_u64_c(&o0, m, r3)); p[1].push(reduce_u64_c(&o1, m, r3)); p[2].push(reduce_u64_c(&o2, m, r3)); }
+            p };
+        debug_assert!(pairs.iter().all(|(a, b)| mm(a.fac, b.fac, T) == fo));
+        self.mod_switch(&self.relin(&LCt { parts, fac: fo }, k))
     }
     /// delta = t * [t^-1 x]_d (centered), for x in [0, d) coefficients: delta = x mod d, delta = 0 mod t.
     /// Returns r with delta = t * r, |r| <= d / 2.
@@ -604,7 +630,13 @@ mod tests {
         let cs = [5i64, -3, 1000, 0, -32000, 7, 1];
         let want: Vec<i64> = m.iter().map(|&v| c(cs.iter().enumerate().map(|(i, &ci)| ci as i128 * (v as i128).pow(i as u32)).sum())).collect();
         assert_eq!(k.decrypt(&srv.poly(&x, &cs, &ev)), want);
-        // comparison LUT: sign(x) on [-7, 7] (degree 14: depth 4 + 1)
+        // every degree up to 20, random coefficients
+        let mut rng = Rng::new();
+        for d in 0..=20usize { let cs: Vec<i64> = (0..=d).map(|_| rng.below(T) as i64 - (T / 2) as i64).collect(); if LCtx::poly_depth(d) + 1 > x.level() { continue }
+            let r = srv.poly(&x, &cs, &ev); assert!(r.level() + LCtx::poly_depth(d) >= x.level(), "depth model");
+            let want: Vec<i64> = m.iter().map(|&v| { let mut acc = 0i128; for &ci in cs.iter().rev() { acc = (acc * v as i128 + ci as i128).rem_euclid(T as i128) } c(acc) }).collect();
+            assert_eq!(k.decrypt(&r), want, "degree {d}"); }
+        // comparison LUT: sign(x) on [-7, 7] (degree 14)
         let sign: Vec<i64> = (-7..=7).map(|v: i64| v.signum()).collect(); let sg = srv.lut(&x, -7, &sign, &ev);
         assert_eq!(k.decrypt(&sg), m.iter().map(|&v| v.signum()).collect::<Vec<_>>()); assert!(sg.level() >= 1);
         // ReLU, then a branch-free select: relu(x) if x > 0 else 100 - x
@@ -804,7 +836,7 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
 #[no_mangle] pub unsafe extern "C" fn lbgv_poly(c: *const LCtx, x: *const LCt, cs: *const i32, n: usize, e: *const Evk) -> *mut LCt {
     if c.is_null() || x.is_null() || e.is_null() || n == 0 || n > 1025 || (*x).parts.len() != 2 || (*e).b.len() != (*c).levels() { return std::ptr::null_mut() }
     let cs: Vec<i64> = lsl(cs, n).iter().map(|&v| v as i64).collect(); let d = cs.iter().rposition(|&v| v.rem_euclid(T as i64) != 0).unwrap_or(0);
-    let need = if d <= 1 { if d == 1 { 2 } else { 1 } } else { (usize::BITS - (d - 1).leading_zeros()) as usize + 2 }; // product tree + combination switch + 1 to decrypt
+    let need = LCtx::poly_depth(d) + 1; // + 1 level left to decrypt
     if (*x).level() < need { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).poly(&*x, &cs, &*e)))) }
 /// f(x) for x in [lo, lo + n) from a table of n values (interpolated over Z_t).

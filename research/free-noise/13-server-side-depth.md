@@ -109,3 +109,9 @@ Cost: 30 ms per ciphertext at L = 3 and 67 ms at L = 6, against about 1 µs for 
 - **Example:** `a > b ? a − b : 3b` on 3-bit inputs, exact, 8 µs per element at L = 8, about 10⁴× native.
 - **The cost is the 13 relinearized products of the degree-14 table.** Paterson–Stockmeyer would need about 2√d ≈ 8 non-scalar products, roughly a 1.6× gain. Logic stays the far rung: door 2 territory.
 - **Bug found while building it:** negating by t − 1 is correct mod t but multiplies the noise by 2^16. Scalars must be centered.
+
+**Paterson–Stockmeyer with a lazy-relin giant step (same day).**
+- p = Σⱼ qⱼ(x)·yʲ with y = xᵏ. The qⱼ are scalar combinations with factor corrections folded in, and Σ qⱼ·yʲ is one `dot`. Degree 14 now needs 6 relins, down from 13.
+- **The `dot` fix this needed:** target the *product* factor. In each pair, the operand above the bottom level absorbs the factor correction for free. Per-side targets forced a short-pair scaling at the bottom level, which overflowed for degree 20.
+- Exact for every degree 0–20 with random coefficients.
+- The comparison example went from 8.0 to 4.0 µs per element (PS, then L = 8 → 7).
