@@ -1,0 +1,23 @@
+# Route B's missing AND, recast as a "lift-back" problem
+
+*Research log, 2026-12-14.*
+
+Theorem 11 says the XOR half of strong noise-free FHE is solved, and only by hidden-order groups (Goldwasser–Micali, class groups with genus characters). Everything missing is AND. Every known way to get a *bilinear* operation lands one level up:
+
+| Source of bilinearity | Lands in | Missing "lift-back" |
+|---|---|---|
+| Pairing e: G₁ × G₂ → G_T (composite order: BGN) | G_T | an efficient map G_T → G₁ preserving exponents (pairing inversion / self-bilinear map) |
+| Commutator in a class-2 nilpotent group, e.g. the Heisenberg group H(R): [(a,0,0), (0,b,0)] = (0,0,ab) | the center Z ≅ (R, +) | a map Z → {(a,0,0)}, (0,0,c) ↦ (c,0,0), computable from encodings. Not an automorphism of H(R), since automorphisms fix the center |
+| Quadratic functional encryption (pairings; Baltico–Catalano–Fiore–Gay, Wee) | g_T^{f(x)} in G_T, or in the clear | the same: output must re-enter G₁ as a fresh ciphertext |
+| Weil pairing on E[n] | μ_n ⊂ F_{p^k}^* | an isomorphism μ_n → E[n]: a DL-type problem |
+
+**Reformulation.** Route B ⟺ a hidden-order class-2 nilpotent group (Heisenberg-type) with an efficiently computable **lift** λ: Z(G) → G/Z(G) that is compatible with the bilinear commutator. Equivalently: a graded structure whose grading collapses (degree 2 ≅ degree 1) *by an efficient map*. In the multilinear-map literature, this is exactly what "self-bilinear" means.
+
+**Observation (why lift-back fails algebraically).** If λ were a homomorphism of algebraic groups (or given by polynomial formulas), then composing it with the commutator gives a polynomial self-bilinear map. Note 05 §4 (rigidity) rules that out. So **λ must be algorithmic**: for instance, built from a reduction procedure (as in class-group composition) or from a search that the structure makes easy.
+
+**A specific question worth time.** Class groups Cl(Δ) carry the **genus-theory pairing**, and Rédei symbols / Rédei matrices give bilinear and trilinear data on the 2-part and 4-part of class groups, computable from the discriminant's factorization. For our purposes:
+- Is there a *public* bilinear map on Cl(Δ)[2^∞] (the 2-power part), computable **without** factoring Δ, that lands in Cl(Δ) itself?
+- Rédei symbols are trilinear objects on discriminant factors, and the theory of 2^k-ranks (Smith's 2017 work on 2^∞-Selmer and class groups) studies such pairings.
+- **Risk:** all known such pairings need the factorization of Δ, which is the trapdoor, and are thus private, not public.
+
+**Next action.** Read up on Rédei symbols and the structure of the 2-part of class groups, to see whether any *public* (factorization-free) bilinear operation on Cl(Δ) exists. If the 4-rank pairing could be computed publicly on encodings, it would give exactly an AND on Goldwasser–Micali-type class-group ciphertexts.
