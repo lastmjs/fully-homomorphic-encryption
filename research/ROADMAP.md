@@ -28,7 +28,9 @@
   - a 2-layer encrypted network runs over 16384 inputs at about 4× plain JS, exact (`examples/leveled_mlp.js`);
   - a lazy-relin dot costs about 13 ns per encrypted product at L = 3, and a plaintext-weight dot about 5 ns per term;
   - a lone relinearized product costs 150–740 ns/slot (L = 3–10);
-  - the NTT is already near AVX2 peak, so the remaining levers are grouped digits (about 1.5×) and fewer relins.
+  - the NTT is already near AVX2 peak; grouped digits (done) gave about 1.2–1.5× on relin and 2.5–4× smaller keys;
+  - **the leveled compiler (`node-addon/leveled.js`)** turns ordinary JS functions into unattended encrypted plans. It supports arithmetic, `lut` on small domains (comparisons, ReLU), `select` and `sum`; it picks L from the depth; and the plans also run over HTTP (`/leveled/keys`, `/leveled/run`);
+  - **logic costs:** comparison plus select is about 4 µs per element (about 4·10³× native), a total is about 30–60 ms per 16384-slot block, and a degree-13 table is about 50 ms per block at L = 7.
 - **Deep programs, single online user:** client-aided refresh with planner support and an HTTP protocol. Refresh costs 135 ns per element; worth it only when refreshed state ≪ data (note 11).
 - **Moderate:** relin-free polynomial degree ≤ 6 (ℓ = 5): ≈ 40× with the generic kernel, ≈ 12× modeled with fused kernels.
 - **Far:** server-side state reuse beyond degree 6 (relin + refresh); data-dependent branches (comparison ≈ 10⁴× a native branch); random memory access.
