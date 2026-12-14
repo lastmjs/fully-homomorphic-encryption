@@ -12,6 +12,8 @@
 use super::{is_prime, powmod, Rng, N, T};
 use tfhe_ntt::prime32::Plan;
 
+/// Most parts a relin-free ciphertext may have (degree MAXP - 1).
+pub const MAXP: usize = 17;
 pub struct LCtx {
     pub qs: Vec<u32>, // q_0..q_{L-1}
     pub p: u32,       // special prime
@@ -19,6 +21,7 @@ pub struct LCtx {
     tplan: Plan,
     s: Vec<Vec<u32>>,   // secret in NTT form per modulus (L + 1)
     s2: Vec<Vec<u32>>,  // s^2 (decryption of 3-part ciphertexts)
+    spow: Vec<Vec<Vec<u32>>>, // s^k, k = 0..=MAXP-1, per modulus (decryption of relin-free ciphertexts)
     ms: Vec<M>,         // arithmetic per modulus (L + 1)
     rng: Rng,
 }
@@ -57,9 +60,12 @@ impl LCtx {
         let plans: Vec<Plan> = ps.iter().map(|&q| Plan::try_new(N, q).unwrap()).collect();
         let mut rng = Rng::new();
         let sc: Vec<i64> = (0..N).map(|_| rng.ternary()).collect();
-        let mut c = LCtx { qs: ps[..levels].to_vec(), p: ps[levels], plans, tplan: Plan::try_new(N, T).unwrap(), s: vec![], s2: vec![], ms: ps.iter().map(|&q| M::new(q)).collect(), rng };
+        let mut c = LCtx { qs: ps[..levels].to_vec(), p: ps[levels], plans, tplan: Plan::try_new(N, T).unwrap(), s: vec![], s2: vec![], spow: vec![], ms: ps.iter().map(|&q| M::new(q)).collect(), rng };
         c.s = (0..=levels).map(|j| c.ntt_of(&sc, j)).collect();
         c.s2 = (0..=levels).map(|j| { let q = c.modulus(j); c.s[j].iter().map(|&x| mm(x, x, q)).collect() }).collect();
+        let mut spow = vec![(0..=levels).map(|_| vec![1u32; N]).collect::<Vec<Vec<u32>>>()];
+        for k in 1..MAXP { let prev = &spow[k - 1]; let nx = (0..=levels).map(|j| { let q = c.modulus(j); (0..N).map(|i| mm(prev[j][i], c.s[j][i], q)).collect() }).collect(); spow.push(nx); }
+        c.spow = spow;
         c
     }
     pub fn levels(&self) -> usize { self.qs.len() }
@@ -98,9 +104,10 @@ impl LCtx {
     pub fn decrypt(&self, c: &LCt) -> Vec<i64> {
         let l = c.level(); let qs = &self.qs[..l];
         let limbs: Vec<Vec<u32>> = (0..l).map(|j| { let q = qs[j];
+            assert!(c.parts.len() <= MAXP, "too many parts to decrypt");
+            let m = self.ms[j];
             let v: Vec<u32> = (0..N).map(|i| { let mut acc = c.parts[0][j][i];
-                if c.parts.len() > 1 { acc = ad(acc, mm(c.parts[1][j][i], self.s[j][i], q), q) }
-                if c.parts.len() > 2 { acc = ad(acc, mm(c.parts[2][j][i], self.s2[j][i], q), q) } acc }).collect();
+                for k in 1..c.parts.len() { acc = ad(acc, m.mul(c.parts[k][j][i], self.spow[k][j][i]), q) } acc }).collect();
             self.intt(&v, j) }).collect();
         // Garner: mixed-radix digits, centered against (Q-1)/2, then mod t.
         let q: Vec<u64> = qs.iter().map(|&x| x as u64).collect(); let t = T as u64;
@@ -180,6 +187,19 @@ impl LCtx {
         LCt { parts, fac: mm(x.fac, tinv(qk as u64), T) }
     }
     pub fn mul(&self, x: &LCt, y: &LCt, k: &Evk) -> LCt { self.relin(&self.mul_raw(x, y), k) }
+    /// Relin-free product of any part counts (schoolbook; degree adds). No evaluation key needed: noise is
+    /// managed by mod_switch alone, and the key holder decrypts with powers of s.
+    pub fn mul_any(&self, x: &LCt, y: &LCt) -> LCt {
+        assert!(x.level() == y.level()); let (da, db) = (x.parts.len(), y.parts.len()); let dout = da + db - 1; assert!(dout <= MAXP);
+        let parts = (0..dout).map(|k| (0..x.level()).map(|j| { let m = self.ms[j];
+            let mut acc = vec![0u64; N]; let mut cnt = 0;
+            for i in 0..da { if k < i || k - i >= db { continue } let (u, v) = (&x.parts[i][j], &y.parts[k - i][j]);
+                for t in 0..N { acc[t] += m.mont(u[t] as u64 * v[t] as u64) } cnt += 1;
+                if cnt % 8 == 0 { for z in acc.iter_mut() { *z = m.red(m.red(*z % (m.q as u64 * 4))) } } } // keep the sum < q 2^32
+            // acc = sum of x y R^-1 terms: multiply by R^2 then reduce (mont(mont(z) R^2) = z R^-1 ... exact z: see below)
+            acc.iter().map(|&z| { let z = z % m.q as u64; m.red(m.mont(z * m.r2)) as u32 }).collect() }).collect()).collect();
+        LCt { parts, fac: mm(x.fac, y.fac, T) }
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +229,16 @@ mod tests {
         }
         assert_eq!(depth, levels - 1);
     }
+    #[test] fn relin_free_with_mod_switch() {
+        if T > 1 << 20 { return }
+        // x^8 as a balanced tree: three products, a mod switch after each, no evaluation key. Works, but needs
+        // headroom: switching a k-part ciphertext adds rounding noise times s^k (|s^8| ~ 2^50+), so it does NOT
+        // reduce the limb count the way relinearized mod switching does (measured: 4 limbs fail, 6 pass).
+        let mut k = LCtx::new(6); let m: Vec<i64> = (0..N as i64).map(|i| i % 23 - 11).collect(); let x = k.encrypt(&m);
+        let x2 = k.mod_switch(&k.mul_any(&x, &x)); let x4 = k.mod_switch(&k.mul_any(&x2, &x2)); let x8 = k.mod_switch(&k.mul_any(&x4, &x4));
+        assert_eq!((x8.parts.len(), x8.level()), (9, 3));
+        let want: Vec<i64> = m.iter().map(|&v| c((v as i128).pow(8))).collect(); assert_eq!(k.decrypt(&x8), want);
+    }
     #[test] #[ignore] fn leveled_bench() {
         for levels in [3usize, 6, 10] {
             let mut k = LCtx::new(levels); let ev = k.evk(); let m: Vec<i64> = (0..N as i64).collect(); let x = k.encrypt(&m);
@@ -217,6 +247,10 @@ mod tests {
             let z = z.unwrap(); let t0 = std::time::Instant::now(); for _ in 0..reps { std::hint::black_box(k.mod_switch(&z)); } let ts = t0.elapsed().as_secs_f64() / reps as f64;
             let ns = |s: f64| s / N as f64 * 1e9;
             println!("L={levels}: tensor {:.1} ns/slot, relin {:.1} ns/slot, mod_switch {:.1} ns/slot", ns(tm), ns(tr), ns(ts));
+            // relin-free alternative: x^8 by 3 squarings with mod switches vs with relinearization
+            if levels >= 4 { let t0 = std::time::Instant::now(); let x2 = k.mod_switch(&k.mul_any(&x, &x)); let x4 = k.mod_switch(&k.mul_any(&x2, &x2)); let x8 = k.mod_switch(&k.mul_any(&x4, &x4)); std::hint::black_box(&x8); let a = t0.elapsed().as_secs_f64();
+              let t0 = std::time::Instant::now(); let y2 = k.mod_switch(&k.mul(&x, &x, &ev)); let y4 = k.mod_switch(&k.mul(&y2, &y2, &ev)); let y8 = k.mod_switch(&k.mul(&y4, &y4, &ev)); std::hint::black_box(&y8); let b = t0.elapsed().as_secs_f64();
+              println!("      x^8 from L={levels}: relin-free + mod switch {:.0} ns/slot, relin + mod switch {:.0} ns/slot", ns(a), ns(b)); }
         }
     }
 }
