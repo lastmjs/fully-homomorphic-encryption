@@ -19,6 +19,7 @@
 ## Status snapshot (2026-12-14, end of day)
 - **Near-native today (single user, results to the key holder, one core, vs warmed Node loops, verified):**
   - sum 1.0×, encrypted·encrypted dot 1.9×, add 3.0×, elementwise mul 5.3×, fused affine 5.7× (after kernel and memory fixes, ℓ = 2, 2^22);
+  - **vs optimized C (-O3, AVX2)** rather than JS: sum 5.5×, dot 7.8×, add 8.0×, mul 20×. The floor is the ciphertext expansion, ≈ 4–6×;
   - encrypted linear regression via sufficient statistics (CRT, exact) 8.5×;
   - range/filter queries via encoding-side indicators ≈ 3×;
   - 2^60 totals via CRT;
