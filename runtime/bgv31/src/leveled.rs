@@ -271,16 +271,29 @@ impl LCtx {
     }
     /// c0 + sum_i ks[i] * xs[i] with result factor 1 and one switch (when any term is present). Each operand is
     /// switched down to the lowest level first; its factor correction folds into its scalar.
-    fn lin_comb(&self, xs: &[&LCt], ks: &[i64], c0: i64, fallback: &LCt) -> LCt {
+    fn lin_comb(&self, xs: &[&LCt], ks: &[i64], c0: i64, fallback: &LCt) -> LCt { self.lin_comb_sw(xs, ks, c0, fallback, true) }
+    /// lin_comb; with `switch` false the result stays at the operands' level (noise grows by log2(sum |k|) bits:
+    /// only for small tables, e.g. one-hot function tables).
+    pub fn lin_comb_sw(&self, xs: &[&LCt], ks: &[i64], c0: i64, fallback: &LCt, switch: bool) -> LCt {
         let used: Vec<usize> = (0..xs.len()).filter(|&i| ks[i].rem_euclid(T as i64) != 0).collect();
         let lo = used.iter().map(|&i| xs[i].level()).min().unwrap_or(fallback.level());
-        let mut acc: Option<LCt> = None;
-        for &i in &used { let mut v = xs[i].clone_ct(); while v.level() > lo { v = self.mod_switch(&v) }
-            let kk = mm(ks[i].rem_euclid(T as i64) as u32, tinv(v.fac as u64), T); // target factor 1
-            let mut t = self.mul_const(&v, ctr(kk)); t.fac = 1; acc = Some(match acc { None => t, Some(a) => self.add(&a, &t) }); }
-        let r = match acc { Some(a) if a.level() >= 2 => self.mod_switch(&a), Some(a) => a, // the scalars grew the noise by up to log2(t/2 * terms) bits
-            None => { let mut z = fallback.clone_ct(); while z.level() > lo { z = self.mod_switch(&z) } let mut z = self.mul_const(&z, 0); z.fac = 1; z } };
-        self.add_plain(&r, &vec![c0; N])
+        if used.is_empty() { let mut z = fallback.clone_ct(); while z.level() > lo { z = self.mod_switch(&z) } let mut z = self.mul_const(&z, 0); z.fac = 1; return self.add_const(&z, c0) }
+        // operands at level lo (switched down if needed); scalar per term = k_i / fac_i (target factor 1), centered
+        use std::borrow::Cow;
+        let ops: Vec<(Cow<LCt>, i64)> = used.iter().map(|&i| { let mut v: Cow<LCt> = Cow::Borrowed(xs[i]); while v.level() > lo { v = Cow::Owned(self.mod_switch(&v)) }
+            let kk = mm(ks[i].rem_euclid(T as i64) as u32, tinv(v.fac as u64), T); (v, ctr(kk)) }).collect();
+        let np = ops.iter().map(|o| o.0.parts.len()).max().unwrap();
+        let mut parts: Vec<Vec<Vec<u32>>> = vec![vec![]; np];
+        for j in 0..lo { let m = self.ms[j]; let rmod = ((1u64 << 32) % m.q as u64) as u32;
+            let cs: Vec<u64> = ops.iter().map(|o| mm(o.1.rem_euclid(m.q as i64) as u32, rmod, m.q) as u64).collect(); // k R: mont(x k R) = x k
+            for (pi, part) in parts.iter_mut().enumerate() { let mut acc = vec![0u64; N];
+                for (o, &cr) in ops.iter().zip(&cs) { if let Some(p) = o.0.parts.get(pi) { mac_c(&mut acc, &p[j], cr, m) } }
+                part.push(reduce_u64(&acc, m)); } }
+        let a = LCt { parts, fac: 1 };
+        // the scalars grew the noise by log2(sum |k|) bits: switch unless asked not to, or the growth is tiny (<= 2^4)
+        let growth: i64 = ops.iter().map(|o| o.1.abs()).sum();
+        let a = if (switch && growth > 16) && a.level() >= 2 { self.mod_switch(&a) } else { a };
+        self.add_const(&a, c0)
     }
     /// Paterson-Stockmeyer split for degree d: baby step k (powers x..x^k) and m = ceil((d + 1) / k) blocks,
     /// minimizing relinearizations (k - 1) + (m - 2) + 1.
@@ -957,5 +970,27 @@ mod prof_tests {
         let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(k.mul_const(&x, 12345)); } eprintln!("mul_const at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
         let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(k.add(&x, &x)); } eprintln!("add at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
         let t = std::time::Instant::now(); for _ in 0..5 { std::hint::black_box(x.clone()); } eprintln!("clone at L=7: {:.2} ms", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+    }
+}
+#[cfg(test)]
+mod onehot_tests {
+    use super::*;
+    /// Any binary function of two k-valued inputs from one-hot encodings: f(a, b) = sum_i oh_a[i] * g_i,
+    /// g_i = sum_j f(i, j) oh_b[j] (scalar combinations), one lazy-relin dot. Depth 2.
+    #[test] fn onehot_binary_function() {
+        if T > 1 << 20 { return }
+        let k = 8usize; let lv: usize = std::env::var("OH_L").ok().and_then(|v| v.parse().ok()).unwrap_or(3); let mut c = LCtx::new(lv); let ev = c.evk();
+        let a: Vec<i64> = (0..N as i64).map(|i| (i * 5) % k as i64).collect(); let b: Vec<i64> = (0..N as i64).map(|i| (i * 3 + 1) % k as i64).collect();
+        let oh = |v: &[i64], t: usize| -> Vec<i64> { v.iter().map(|&x| (x == t as i64) as i64).collect() };
+        let ca: Vec<LCt> = (0..k).map(|t| c.encrypt(&oh(&a, t))).collect(); let cb: Vec<LCt> = (0..k).map(|t| c.encrypt(&oh(&b, t))).collect();
+        let f = |i: i64, j: i64| -> i64 { if i > j { (i - j) * (i - j) } else { -3 * j + i * j } }; // arbitrary table
+        let t0 = std::time::Instant::now();
+        let g: Vec<LCt> = (0..k).map(|i| { let ks: Vec<i64> = (0..k).map(|j| f(i as i64, j as i64)).collect(); c.lin_comb_sw(&cb.iter().collect::<Vec<_>>(), &ks, 0, &cb[0], false) }).collect();
+        let t1 = std::time::Instant::now();
+        let r = c.dot(&ca.iter().collect::<Vec<_>>(), &g.iter().collect::<Vec<_>>(), &ev);
+        let t2 = std::time::Instant::now();
+        assert_eq!(c.decrypt(&r), (0..N).map(|s| f(a[s], b[s])).collect::<Vec<_>>());
+        eprintln!("one-hot binary function, k = {k}, L = {lv}: scalar combinations {:.1} ms, lazy dot {:.1} ms, total {:.0} ns/element, level left {}",
+            (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, (t2 - t0).as_secs_f64() / N as f64 * 1e9, r.level());
     }
 }
