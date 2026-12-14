@@ -37,3 +37,17 @@ Cost: poly(e, n, log p). **The public group law contains θ∘ρ composed with �
 This makes the rigidity statement of note 05 §4 concrete: encodings of the additive group with hard DL can't be polynomial in the plaintext. Usable encodings have to be **transcendental in t** (exponential-type, as in gᵗ, elliptic-curve points [t]P, class-group powers). For those, × is CDH. The obstruction is intact.
 
 **Status:** I haven't found published cryptanalysis of arXiv 2011.03779 (v1 only, 2020), though my search wasn't exhaustive. This attack may be new. Worth a short write-up.
+
+## Theorem 13 (trichotomy for algebraic encodings, after Weierstrass)
+Suppose an encoding Enc: Z_n → (points of a variety) has an **algebraic addition law**, Enc(t + u) = A(Enc(t), Enc(u)) with A a rational map. Then the encoded group is (a subgroup of) a commutative algebraic group. Its one-dimensional building blocks, by the classification that parallels Weierstrass's theorem on functions with algebraic addition theorems, are:
+1. **additive G_a:** Enc is polynomial or rational in t, so L7 breaks it (interpolation plus root finding);
+2. **multiplicative G_m (tori):** Enc(t) = gᵗ; × is CDH, and **no algebraic multiplication law exists**, since Hom(G_m ⊗ G_m, G_m) = 0 (rigidity, note 05 §4);
+3. **elliptic / abelian varieties:** Enc(t) = [t]P; × is CDH, again with no algebraic law (End is discrete).
+
+Higher-dimensional commutative algebraic groups are built from these (unipotent, torus and abelian parts; Chevalley), and the obstructions carry over: unipotent parts are polynomial, hence interpolable; the other parts are rigid. **So no algebraic encoding gives both + and × with hard extraction.** Route B′ needs a **non-algebraic (algorithmic)** additive structure with a × law.
+
+## C12. Galois action on class groups (dead: Zech)
+- **Construction:** K a number field with a large cyclic Galois group ⟨σ⟩, acting on a cyclic class group Cl(K) ≅ Z_n with σ acting as multiplication by a. Encode x = a^j (mod n) as the pair (g^x, j).
+  - × is native: (g^{xy}, j + k), with g^{xy} = σ^k(g^x).
+  - + is native in the first component, g^{x+y} = g^x · g^y. But the second needs j″ with a^{j″} = a^j + a^k (mod n): a **Zech logarithm** mod n, i.e., DL.
+- **Dead:** sums lose their multiplicative representation (the "one native operation" principle again, note 03 §7.1). There's also a computational problem: Galois actions on class groups of large-degree fields aren't computable compactly.
