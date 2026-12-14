@@ -32,3 +32,10 @@ Unknowns: v_s(y) ∈ F for s ∈ [k] and y ∈ F^m, so k·|F|^m unknowns. Each q
 
 ## Takeaway for door 3
 Fixed public structure across queries (fixed evaluation points, fixed noise positions) leaks through degree-1 kernels over the permuted domain, even with heavy noise. That is the same lesson as Theorem 11 and Blackwell–Wootters: **permutation hiding does not hide linear relations, because ranks are permutation-invariant.** Sound candidates must re-randomize the *structure* (points or subsets) per query. Next target: the random-subset variants. A rank attack needs relations that hold for *all* subset choices, e.g. pairwise "co-occurrence" statistics, which the t-wise independence of curves defeats for t ≥ 2.
+
+## Random-T variant: why the attack stops, and what is left
+With a fresh clean set per query (|T_α| = r out of k), fix any coordinate set S of size t + 2. The relation Σ_{s∈S} λ_s h(π⁻¹ y_s) = 0 holds only on queries with S ⊆ T_α, which is a fraction ρ ≈ (r/k)^{t+2}. The others are uniformly wrong.
+
+So the attacker faces a **noisy linear system** over F_p with (t+2)·|F|^m unknowns and error rate 1 − ρ: equations either hold exactly or are random. That has the shape of LPN/LWE with *sparse* structured rows (t + 2 nonzeros, each a "one-hot" of a permuted point). Known tools for decoding sparse noisy systems are low-weight dual relations and the Arora–Ge linearization (needs low error rate). Whether constant-ρ instances are easy is the real question about the random-T candidates, and **it is the sparse-LPN regime**, which the 2026 Chen–Ishai–Jain et al. schemes presumably target.
+
+**Next door-3 question:** are these sparse rows (one-hot over a permuted domain) easier than generic sparse LPN? Over F_p with p > 2, the constant-term structure (Σ_s λ_s = 0 relations from h = 1) gives free equations.
