@@ -9,7 +9,7 @@ const post = async (path, body) => { const r = await fetch(new URL(path, url), {
 const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
 async function remote(prog, inputs) {
   const json = Buffer.from(JSON.stringify(prog.toJSON()));
-  let resp = await post('/run', Buffer.concat([u32(json.length), json, ...inputs.flatMap((e) => { const b = e.toBytes(); return [u32(b.length), b]; })]));
+  let resp = await post('/run', Buffer.concat([u32(json.length), json, ...inputs.flatMap((e) => { const b = e instanceof Int32Array ? Buffer.from(e.buffer, e.byteOffset, e.byteLength) : e.toBytes(); return [u32(b.length), b]; })]));
   let rounds = 0, bytesDown = 0, bytesUp = 0;
   while (resp[0] === 1) { // refresh request
     const id = resp.subarray(1, 17).toString('hex'); bytesDown += resp.length;
@@ -28,5 +28,11 @@ async function remote(prog, inputs) {
   const ms = performance.now() - t0;
   result.length = n; const got = client.decrypt(result);
   let ok = true; for (let i = 0; i < n; i++) { let v = 1n; const b = BigInt(xs[i] * ys[i]); for (let k = 0; k < 8; k++) v = v * b % BigInt(T); let w = Number((v + BigInt(2 * xs[i] + 1)) % BigInt(T)); if (w > T / 2) w -= T; if (got[i] !== w) { ok = false; break; } }
+  // public weights (plaintext input, never encrypted): w*x^4 + x, with refresh
+  const ws = Int32Array.from({ length: n }, (_, i) => (i % 7) - 3);
+  const p2 = compile((x, w) => { const x2 = x.mul(x); return x2.mul(x2).mul(w).add(x); }, { maxDegree: 3, refresh: true, plainInputs: [1] });
+  const r2 = await remote(p2, [client.encrypt(xs), ws]); r2.result.length = n; const g2 = client.decrypt(r2.result);
+  let ok2 = true; for (let i = 0; i < n; i++) { let v = BigInt(xs[i]) ** 4n % BigInt(T) * BigInt(ws[i]) + BigInt(xs[i]); let w = Number(((v % BigInt(T)) + BigInt(T)) % BigInt(T)); if (w > T / 2) w -= T; if (g2[i] !== w) { ok2 = false; break; } }
+  console.log(`n=${n}: w*x^4 + x with plaintext w exact=${ok2}; ${r2.rounds} refresh round trips`);
   console.log(`n=${n}: (x*y)^8 + 2x + 1 exact=${ok}; ${rounds} refresh round trips; ${ms.toFixed(1)} ms total (${(ms * 1e6 / n).toFixed(0)} ns/element); refresh traffic ${(bytesDown / 1e6).toFixed(2)} MB down, ${(bytesUp / 1e6).toFixed(2)} MB up`);
 })().catch((e) => { console.error(e.message); process.exit(1); });

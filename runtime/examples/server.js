@@ -19,7 +19,10 @@ async function runProgram(body, reply) {
   let o = 0; const rd = () => { if (o + 4 > body.length) throw new Error('short body'); const v = body.readUInt32LE(o); o += 4; return v; };
   const jl = rd(); if (o + jl > body.length) throw new Error('bad length'); const plan = JSON.parse(body.subarray(o, o + jl).toString()); o += jl;
   const prog = fromJSON(plan, { maxDegree: MAX_DEGREE, refresh: true });
-  const ins = []; while (o < body.length) { const l = rd(); if (o + l > body.length) throw new Error('bad length'); ins.push(EncryptedArray.fromBytes(body.subarray(o, o + l), true)); o += l; }
+  const plainSet = new Set(plan.plainInputs ?? []);
+  const ins = []; while (o < body.length) { const l = rd(); if (o + l > body.length) throw new Error('bad length'); const bytes = body.subarray(o, o + l); o += l;
+    if (plainSet.has(ins.length)) { if (l % 4) throw new Error('plaintext input must be Int32 LE'); const a = new Int32Array(l / 4); for (let i = 0; i < a.length; i++) a[i] = bytes.readInt32LE(4 * i); ins.push(srv.encodePlain(a)); }
+    else ins.push(EncryptedArray.fromBytes(bytes, true)); }
   if (ins.length !== plan.inputs) throw new Error(`expected ${plan.inputs} inputs`);
   let current = reply; // each HTTP request gets exactly one reply
   const refresh = (enc) => new Promise((resolve, reject) => {

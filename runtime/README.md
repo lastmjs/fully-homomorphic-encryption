@@ -125,3 +125,5 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
   - Why: two CRT primes × ≈ 4–5× per ℓ = 3 dot, and each dot re-reads both columns from memory.
   - Levers: a batched Gram kernel reading each block once (cuts memory traffic ≈ D/2×), and a single prime when the totals fit in 30 bits.
 - This is the workload shape where FHE is closest to native: big data on the server, one multiplicative level, and small sufficient statistics returned to the key holder.
+
+**Plaintext inputs in the tracer:** `compile(fn, { plainInputs: [i] })` marks input i as a server-known plaintext (degree 0). `add`, `mul` and `dot` with it lower to `addPlain` / `mulPlain` (no degree growth), and plaintext-only arithmetic is rejected (do that in ordinary JS). Plans carry `plainInputs`. Over HTTP, plaintext inputs are sent as raw Int32 LE and encoded once on the server. Tested: w·x⁴ + x with public w, exact with one refresh round trip.

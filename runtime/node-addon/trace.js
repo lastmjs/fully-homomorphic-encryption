@@ -11,20 +11,25 @@
 const SYNC = Symbol('sync');
 class Sym {
   constructor(op, args, degree, extra) { this.op = op; this.args = args; this.degree = degree; this.extra = extra; this.reduced = op === 'sum' || op === 'dot'; }
-  #chk(o) { if (!(o instanceof Sym)) throw new TypeError('expected an encrypted value'); if (this.reduced || o.reduced) throw new Error('cannot combine a reduced scalar further (results go to the key holder)'); return o; }
+  #chk(o) { if (!(o instanceof Sym)) throw new TypeError('expected an encrypted value'); if (this.reduced || o.reduced) throw new Error('cannot combine a reduced scalar further (results go to the key holder)');
+    if (this.degree === 0 && o.degree === 0) throw new Error('both operands are plaintext: compute that in ordinary JS'); return o; }
   add(o) { this.#chk(o); return new Sym('add', [this, o], Math.max(this.degree, o.degree)); }
   mul(o) { this.#chk(o); return new Sym('mul', [this, o], this.degree + o.degree); }
-  scale(k) { this.#chk(this); return new Sym('scale', [this], this.degree, k); }
-  shift(k) { this.#chk(this); return new Sym('shift', [this], this.degree, k); }
-  affine(a, b) { this.#chk(this); return new Sym('affine', [this], this.degree, [a, b]); }
-  sum() { this.#chk(this); return new Sym('sum', [this], this.degree); }
+  scale(k) { this.#encOnly(); this.#chk(this); return new Sym('scale', [this], this.degree, k); }
+  shift(k) { this.#encOnly(); this.#chk(this); return new Sym('shift', [this], this.degree, k); }
+  affine(a, b) { this.#encOnly(); this.#chk(this); return new Sym('affine', [this], this.degree, [a, b]); }
+  #encOnly() { if (this.degree === 0) throw new Error('plaintext input: compute that in ordinary JS'); }
+  sum() { this.#encOnly(); this.#chk(this); return new Sym('sum', [this], this.degree); }
   dot(o) { this.#chk(o); return new Sym('dot', [this, o], this.degree + o.degree); }
 }
 // With { refresh: true }, products that would exceed maxDegree are allowed: the planner inserts refresh points
 // (the key holder decrypts and re-encrypts the operand, resetting it to degree 1), and run() becomes async,
 // taking refresh(encryptedArray) -> Promise<EncryptedArray> (e.g. an HTTP round trip to the client).
-function compile(fn, { maxDegree = 2, refresh = false, arity } = {}) {
-  const inputs = Array.from({ length: arity ?? fn.length }, (_, i) => Object.assign(new Sym('input', [], 1), { index: i }));
+// plainInputs: indices of inputs that are plaintext (server-known arrays, degree 0): add/mul/dot with them
+// lower to addPlain/mulPlain (no degree growth). Pass them to run() as arrays or Server.encodePlain() results.
+function compile(fn, { maxDegree = 2, refresh = false, arity, plainInputs = [] } = {}) {
+  const plainSet = new Set(plainInputs);
+  const inputs = Array.from({ length: arity ?? fn.length }, (_, i) => Object.assign(new Sym('input', [], plainSet.has(i) ? 0 : 1), { index: i }));
   const out = fn(...inputs);
   if (!(out instanceof Sym)) throw new TypeError('function must return an encrypted value');
   // topological order + checks
@@ -36,11 +41,12 @@ function compile(fn, { maxDegree = 2, refresh = false, arity } = {}) {
     const eff = new Map(); degree = 0;
     for (const s of order) {
       const d = (a) => (refreshed.has(a) ? 1 : eff.get(a));
+      if (s.op === 'input' && s.degree === 0) { eff.set(s, 0); continue; }
       let e;
-      if (s.op === 'input') e = 1;
+      if (s.op === 'input') e = s.degree;
       else if (s.op === 'mul' || s.op === 'dot') {
         let [a, b] = s.args;
-        while (d(a) + d(b) > maxDegree) { const hi = d(a) >= d(b) ? a : b; if (d(hi) === 1) throw new Error('maxDegree must be at least 2'); refreshed.add(hi); }
+        while (d(a) + d(b) > maxDegree) { const hi = d(a) >= d(b) ? a : b; if (hi.degree === 0) throw new Error('internal: refresh of plaintext'); if (d(hi) === 1) throw new Error('maxDegree must be at least 2'); refreshed.add(hi); }
         e = d(a) + d(b);
       } else if (s.op === 'add') e = Math.max(d(s.args[0]), d(s.args[1]));
       else e = d(s.args[0]);
@@ -58,7 +64,7 @@ function compile(fn, { maxDegree = 2, refresh = false, arity } = {}) {
     /** Portable plan: data only (op names, operand indices, integer constants), safe to send to a server. */
     toJSON() {
       const idx = new Map(order.map((s, i) => [s, i]));
-      return { v: 1, inputs: inputs.length, nodes: order.map((s) => ({ op: s.op, args: s.args.map((a) => idx.get(a)), ...(s.op === 'input' ? { index: s.index } : {}), ...(s.extra !== undefined ? { k: s.extra } : {}) })) };
+      return { v: 1, inputs: inputs.length, plainInputs: [...plainSet], nodes: order.map((s) => ({ op: s.op, args: s.args.map((a) => idx.get(a)), ...(s.op === 'input' ? { index: s.index } : {}), ...(s.extra !== undefined ? { k: s.extra } : {}) })) };
     },
     run(server, ...enc) {
       if (refreshed.size) throw new Error('this plan needs refresh: use runAsync(server, refreshFn, ...inputs)');
@@ -71,17 +77,17 @@ function compile(fn, { maxDegree = 2, refresh = false, arity } = {}) {
       const step = (i) => {
       for (; i < order.length; i++) {
         const s = order[i];
-        const a = s.args.map((x) => val.get(x));
+        const a = s.args.map((x) => val.get(x)); const isP = (j) => s.args[j].degree === 0;
         let v;
         switch (s.op) {
           case 'input': v = enc[s.index]; break;
-          case 'add': v = native.add(a[0], a[1]); break;
-          case 'mul': v = (deg1(s.args[0]) && deg1(s.args[1])) ? native.mul(a[0], a[1]) : native.mulAny(a[0], a[1]); break;
+          case 'add': v = isP(1) ? native.addPlain(a[0], a[1]) : isP(0) ? native.addPlain(a[1], a[0]) : native.add(a[0], a[1]); break;
+          case 'mul': v = isP(1) ? native.mulPlain(a[0], a[1]) : isP(0) ? native.mulPlain(a[1], a[0]) : (deg1(s.args[0]) && deg1(s.args[1])) ? native.mul(a[0], a[1]) : native.mulAny(a[0], a[1]); break;
           case 'scale': v = native.scale(a[0], s.extra); break;
           case 'shift': v = native.shift(a[0], s.extra); break;
           case 'affine': v = native.affine(a[0], s.extra[0], s.extra[1]); break;
           case 'sum': v = native.sum(a[0]); break;
-          case 'dot': v = (deg1(s.args[0]) && deg1(s.args[1])) ? native.dot(a[0], a[1]) : native.sum(native.mulAny(a[0], a[1])); break;
+          case 'dot': v = isP(1) ? native.sum(native.mulPlain(a[0], a[1])) : isP(0) ? native.sum(native.mulPlain(a[1], a[0])) : (deg1(s.args[0]) && deg1(s.args[1])) ? native.dot(a[0], a[1]) : native.sum(native.mulAny(a[0], a[1])); break;
         }
         if (refreshed.has(s)) return Promise.resolve(refreshFn(v)).then((r) => { val.set(s, r); return step(i + 1); });
         val.set(s, v);
@@ -120,6 +126,8 @@ function fromJSON(plan, opts = {}) {
     }
     return v[v.length - 1];
   };
-  return compile(fn, { ...opts, arity: plan.inputs });
+  const plainInputs = plan.plainInputs ?? [];
+  if (!Array.isArray(plainInputs) || !plainInputs.every((i) => Number.isInteger(i) && i >= 0 && i < plan.inputs)) throw new Error('bad plainInputs');
+  return compile(fn, { ...opts, arity: plan.inputs, plainInputs });
 }
 module.exports = { compile, fromJSON };
