@@ -27,3 +27,9 @@ That is a big reduction from the ≈ 10⁴ gap at the start of the day, because 
 3. **So a well-engineered, small-ℓ, thin-plaintext BGV bootstrap could cost ≈ 10³ per slot**, about 10× from the target. The published ≈ 0.48 ms per slot (≈ 1.5·10⁶ cycles) is at full precision and large ℓ. **The question is how far ℓ and precision can be cut for exact small-t BGV workloads.**
 
 Next step: measure the primitives (bench-h1), then build an actual small-ℓ BGV toy with batched refresh to test the 10³ figure.
+
+## Literature on exact (BGV/BFV) bootstrapping cost
+- **Digit removal is the bottleneck for large plaintext primes p.** ePrint 2024/115 avoids it: throughput is 1.38–151× that of HElib's Halevi–Shoup bootstrapping for p ∈ {17, …, 65537}, and the p = 65537 bootstrap drops from more than 12 h to under 14 min.
+- **BFV bootstrapping via CKKS (ePrint 2024/109):** reports amortized time per coefficient; the table values weren't retrieved.
+
+**Reading.** Exact bootstrapping is still far heavier than CKKS for word-sized p. That points to the *CKKS-as-refresh-engine* route (Bae–Cheon–Kim–Stehlé style, and 2024/109): do exact arithmetic in BGV/BFV slots and refresh through a CKKS-based procedure. This is the most promising engineering route to the ≈ 10³-per-slot refresh in the note-03 estimate.
