@@ -17,3 +17,6 @@
 - Memory: ciphertext buffers come from a pool that keeps freed memory for reuse (huge pages, no page faults), so RSS stays at its peak. Size the instance for the largest working set, or set `FHE_POOL=0` (slower) to return memory to the OS.
 - Native addons use experimental Node-API (basic finalizers), so rebuild them (`npm run build:all`) for each Node major version.
 - Request bodies are capped (`MAX_BODY`). Deserialization validates parameters and coefficient ranges.
+
+## Leveled routes
+`/leveled/keys` holds a plan and its evaluation keys in memory. The evaluation key is about 1–5 MiB; Galois keys, needed only if the plan uses `sum`, are 14–75 MiB. `MAX_LKEYS` (default 8) bounds how many key sets are held; the oldest is evicted. Size the instance's memory to match, and keep `MAX_BODY` above the Galois key size. Runs count against `MAX_SESSIONS` like `/run`. The server never receives a secret key.

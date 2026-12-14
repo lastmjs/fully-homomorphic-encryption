@@ -82,8 +82,63 @@ function compileLeveled(fn, { arity, plainInputs = [] } = {}) {
   const depth = Math.max(...order.map((s) => info.get(s).depth));
   const levels = Math.max(2, depth + 1);
   if (levels > MAX_LEVELS) throw new Error(`program needs ${depth} levels of depth; at most ${MAX_LEVELS - 1} fit (N = 2^14, 128-bit security). Split it, or refresh through the key holder.`);
-  return { levels, depth, usesSum, order, info, out, arity: inputs.length, plainInputs: [...plainSet] };
+  const plan = { levels, depth, usesSum, order, info, out, arity: inputs.length, plainInputs: [...plainSet] };
+  plan.toJSON = () => { const id = new Map(order.map((s, i) => [s, i]));
+    return { v: 1, kind: 'leveled', inputs: inputs.length, plainInputs: [...plainSet], nodes: order.map((s) => {
+      const o = { op: s.op, args: s.args.map((a) => id.get(a)) };
+      if (s.op === 'input' || s.op === 'plain') o.index = s.index; if (s.op === 'scale' || s.op === 'addc') o.k = s.extra;
+      if (s.op === 'lut') { o.lo = s.extra.lo; o.vals = Array.from(s.extra.vals); } return o; }) }; };
+  return plan;
 }
+const ARITY = { input: 0, plain: 0, add: 2, sub: 2, mul: 2, scale: 1, addc: 1, lut: 1, sum: 1 };
+/** Rebuild a plan from toJSON() output (untrusted input: validated, then recompiled with the same checks). */
+function fromJSON(j, { maxNodes = 2000 } = {}) {
+  if (!j || j.v !== 1 || j.kind !== 'leveled' || !Number.isInteger(j.inputs) || j.inputs < 1 || j.inputs > 64 || !Array.isArray(j.nodes) || j.nodes.length < 1 || j.nodes.length > maxNodes) throw new Error('bad leveled plan');
+  const plainInputs = j.plainInputs ?? []; if (!Array.isArray(plainInputs) || !plainInputs.every((i) => Number.isInteger(i) && i >= 0 && i < j.inputs)) throw new Error('bad plainInputs');
+  j.nodes.forEach((nd, i) => {
+    if (!nd || typeof nd !== 'object' || typeof nd.op !== 'string' || !Object.hasOwn(ARITY, nd.op) || !Array.isArray(nd.args) || nd.args.length !== ARITY[nd.op] || !nd.args.every((a) => Number.isInteger(a) && a >= 0 && a < i)) throw new Error(`bad node ${i}`);
+    if ((nd.op === 'input' || nd.op === 'plain') && (!Number.isInteger(nd.index) || nd.index < 0 || nd.index >= j.inputs || (nd.op === 'plain') !== plainInputs.includes(nd.index))) throw new Error(`bad input node ${i}`);
+    if ((nd.op === 'scale' || nd.op === 'addc') && !Number.isSafeInteger(nd.k)) throw new Error(`bad constant at ${i}`);
+    if (nd.op === 'lut' && (!Number.isSafeInteger(nd.lo) || !Array.isArray(nd.vals) || nd.vals.length < 1 || nd.vals.length > 1025 || !nd.vals.every((v) => Number.isInteger(v) && Math.abs(v) <= 32768))) throw new Error(`bad table at ${i}`);
+  });
+  const fn = (...ins) => { const v = [];
+    for (const nd of j.nodes) { const a = (k) => v[nd.args[k]];
+      switch (nd.op) {
+        case 'input': case 'plain': v.push(ins[nd.index]); break;
+        case 'add': v.push(a(0).add(a(1))); break; case 'sub': v.push(a(0).sub(a(1))); break; case 'mul': v.push(a(0).mul(a(1))); break;
+        case 'scale': v.push(a(0).mul(nd.k)); break; case 'addc': v.push(a(0).add(nd.k)); break;
+        case 'lut': v.push(a(0).lut(nd.lo, nd.lo + nd.vals.length - 1, (x) => nd.vals[x - nd.lo])); break;
+        case 'sum': v.push(a(0).sum()); break;
+      } }
+    return v[v.length - 1]; };
+  return compileLeveled(fn, { arity: j.inputs, plainInputs });
+}
+// Wire formats (little endian). Keys: [u32 jsonLen][plan JSON][u32 evkLen][evk][u32 galLen][galois]
+// Run request: [u32 count] then per input: [u8 kind 0 = encrypted, 1 = plaintext Int32][u32 length]
+//   kind 0: [u32 blocks] then per block [u32 len][bytes];  kind 1: length * 4 bytes.
+// Run reply: [u32 length][u32 blocks] then per block [u32 len][bytes].
+const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
+function encodeKeys(plan, keys) { const js = Buffer.from(JSON.stringify(plan.toJSON())); const g = keys.galois ?? Buffer.alloc(0);
+  return Buffer.concat([u32(js.length), js, u32(keys.evk.length), keys.evk, u32(g.length), g]); }
+function reader(buf) { let o = 0; return { u8() { if (o + 1 > buf.length) throw new Error('short body'); return buf[o++]; },
+  u32() { if (o + 4 > buf.length) throw new Error('short body'); const v = buf.readUInt32LE(o); o += 4; return v; },
+  bytes(n) { if (o + n > buf.length) throw new Error('short body'); const b = buf.subarray(o, o + n); o += n; return b; }, done: () => o === buf.length }; }
+function decodeKeys(buf, opts) { const r = reader(buf); const jl = r.u32(); if (jl > 1 << 20) throw new Error('plan too large');
+  const plan = fromJSON(JSON.parse(r.bytes(jl).toString()), opts); const evk = r.bytes(r.u32()); const galois = r.bytes(r.u32());
+  if (!r.done()) throw new Error('trailing bytes'); return { plan, keys: { levels: plan.levels, evk, galois: galois.length ? galois : null } }; }
+function encodeRun(plan, inputs) { const plain = new Set(plan.plainInputs); const parts = [u32(inputs.length)];
+  inputs.forEach((x, i) => { if (plain.has(i)) { const a = Int32Array.from(x); parts.push(Buffer.from([1]), u32(a.length), Buffer.from(a.buffer, a.byteOffset, a.byteLength)); }
+    else { parts.push(Buffer.from([0]), u32(x.length), u32(x.blocks.length)); for (const b of x.blocks) parts.push(u32(b.length), b); } });
+  return Buffer.concat(parts); }
+function decodeRun(buf, maxElems = 1 << 24) { const r = reader(buf); const k = r.u32(); if (k > 64) throw new Error('too many inputs'); const ins = [];
+  for (let i = 0; i < k; i++) { const kind = r.u8(), len = r.u32(); if (len < 1 || len > maxElems) throw new Error('bad length');
+    if (kind === 1) { const b = r.bytes(len * 4); const a = new Int32Array(len); for (let j = 0; j < len; j++) a[j] = b.readInt32LE(4 * j); ins.push(a); }
+    else if (kind === 0) { const nb = r.u32(); if (nb !== Math.ceil(len / S)) throw new Error('bad block count'); const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); ins.push({ length: len, blocks }); }
+    else throw new Error('bad input kind'); }
+  if (!r.done()) throw new Error('trailing bytes'); return ins; }
+function encodeOut(out) { const parts = [u32(out.length), u32(out.blocks.length)]; for (const b of out.blocks) parts.push(u32(b.length), b); return Buffer.concat(parts); }
+function decodeOut(buf) { const r = reader(buf); const length = r.u32(), nb = r.u32(); if (nb !== Math.ceil(length / S)) throw new Error('bad reply');
+  const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); if (!r.done()) throw new Error('trailing bytes'); return { length, blocks }; }
 
 class LClient {
   constructor(plan) { this.plan = plan; this.ctx = n.lContext(plan.levels); }
@@ -147,4 +202,4 @@ class LServer {
   }
 }
 
-module.exports = { compileLeveled, select, LClient, LServer, polyDepth, lutDepth };
+module.exports = { compileLeveled, fromJSON, select, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };
