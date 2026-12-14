@@ -200,6 +200,12 @@ static napi_value LContext(napi_env env, napi_callback_info info) {
 static LCtx* lctx(napi_env env, napi_value v) { return argT<LCtx>(env, v, &LCTX_TAG); }
 // Async variants (lXxxAsync -> Promise): the Rust call runs on the libuv pool (UV_THREADPOOL_SIZE threads), so
 // independent operations of a plan run concurrently. Every JS wrapper the call reads is referenced until it ends.
+// Portability: Rust's std refers (weakly) to two glibc 2.39 functions for process spawning, which this library never
+// does. Hidden local definitions keep the addon loadable on older glibc (e.g. Amazon Linux 2023, glibc 2.34);
+// they report "not supported", as an older glibc would.
+#include <cerrno>
+extern "C" __attribute__((visibility("hidden"))) int pidfd_spawnp(int*, const char*, const void*, const void*, char* const*, char* const*) { return ENOSYS; }
+extern "C" __attribute__((visibility("hidden"))) int pidfd_getpid(int) { errno = ENOSYS; return -1; }
 struct Job { napi_async_work work; napi_deferred def; std::function<LCt*()> fn; LCt* res = nullptr; std::vector<napi_ref> refs;
     std::function<bool(std::vector<LCt*>&)> fnv; std::vector<LCt*> resv; bool multi = false, ok = false; };
 extern "C" void lbgv_job(bool);
