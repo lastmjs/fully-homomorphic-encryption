@@ -82,3 +82,5 @@ Mean, variance, covariance, correlation and a least-squares line over two encryp
 
 ## Tracing compiler (`node-addon/trace.js`)
 `compile(fn, { maxDegree })` traces a JS function over symbolic encrypted vectors (method chaining: `add`, `mul`, `scale`, `shift`, `affine`, `sum`, `dot`). It tracks each value's ciphertext degree and **rejects programs above the build's exact-decryption capacity**, so it never decrypts garbage silently. It then runs the plan on the keyless `Server`, using fused kernels for degree-1 products. `examples/trace_demo.js`: Σx², x·y + 3x + 1 and x²·y + 2y − 5 all match plain JS, and a degree-4 program is rejected at maxDegree 3.
+
+**CRT for products (verified 2026-12-14):** `crt.dot` over 2^16 encrypted elements with 20-bit inputs gives an exact result of magnitude ≈ 2^47, matching BigInt plain. Each 30-bit prime alone would wrap.
