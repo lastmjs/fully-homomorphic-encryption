@@ -381,7 +381,7 @@ impl Ctx {
     pub fn mul_scalar(&self, x: &EVec, c: i64) -> EVec {
         let c = Self::reduce_t(c);
         let cts = x.cts.iter().map(|ct| ct.iter().map(|part| (0..ELL).map(|l| { let q = self.qs[l] as u64; let cm = c.rem_euclid(q as i64) as u64; let sh = (cm << 32) / q; // Shoup
-            part[l].iter().map(|&z| { let z = z as u64; let r = z * cm - ((z * sh) >> 32) * q; (if r >= q { r - q } else { r }) as u32 }).collect::<Vec<u32>>() }).collect()).collect()).collect();
+            affine_row(&part[l], cm as u32, sh as u32, 0, q as u32) }).collect()).collect()).collect();
         EVec { len: x.len, cts, seeds: None, key_id: 0, rk: x.rk }
     }
     /// Fused a*x + b with scalar a, b: one pass, Shoup multiply; b added to c0 only.
@@ -392,10 +392,7 @@ impl Ctx {
           let mut out: Vec<Vec<Vec<u32>>> = ct.iter().enumerate().map(|(pi, part)| (0..ELL).map(|l| {
             let q = self.qs[l] as u64; let am = a.rem_euclid(q as i64) as u64; let sh = (am << 32) / q;
             let bm = if pi == 0 && pc.is_none() { b.rem_euclid(q as i64) as u64 } else { 0 };
-            let src = &part[l][..N]; let mut o = vec![0u32; N];
-            for (oi, &z) in o.iter_mut().zip(src) { let z = z as u64; let r = z * am - ((z * sh) >> 32) * q + bm; // < 3q
-                let r = if r >= q { r - q } else { r }; *oi = (if r >= q { r - q } else { r }) as u32; }
-            o }).collect()).collect();
+            affine_row(&part[l][..N], am as u32, sh as u32, bm as u32, q as u32) }).collect()).collect();
           if let Some(pt) = pc { for l in 0..ELL { let q = self.qs[l]; for (z, &v) in out[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } }
           out }).collect();
         EVec { len: x.len, cts, seeds: None, key_id: 0, rk: 0 }
@@ -573,6 +570,36 @@ unsafe fn mul_row_avx2p(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], o0: *mut
         i += 8;
     }
     mul_row_scalar(&a0[i..], &a1[i..], &b0[i..], &b1[i..], o0.add(i), o1.add(i), o2.add(i), q, qn);
+}
+/// out[i] = (z[i] * a + b) mod q with Shoup's precomputed sh = floor(a * 2^32 / q); a, b < q. Returns a Vec
+/// built without zero-filling. AVX2: 8 u32 lanes; hi32(z * sh) via even/odd mul_epu32, the rest in wrapping
+/// 32-bit arithmetic (exact because the true value z*a - hi*q lies in [0, 2q) and 2q < 2^32).
+fn affine_row(z: &[u32], a: u32, sh: u32, b: u32, q: u32) -> Vec<u32> {
+    let n = z.len(); let mut o: Vec<u32> = Vec::with_capacity(n); let p = o.as_mut_ptr();
+    let scalar = |i: usize| { let x = z[i] as u64; let r = x * a as u64 - ((x * sh as u64) >> 32) * q as u64; let r = if r >= q as u64 { r - q as u64 } else { r } + b as u64; (if r >= q as u64 { r - q as u64 } else { r }) as u32 };
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") { i = unsafe { affine_row_avx2(z, a, sh, b, q, p) } }
+    unsafe { while i < n { p.add(i).write(scalar(i)); i += 1 } o.set_len(n) }
+    o
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn affine_row_avx2(z: &[u32], a: u32, sh: u32, b: u32, q: u32, p: *mut u32) -> usize {
+    use std::arch::x86_64::*;
+    let (av, shv, bv, qv) = (_mm256_set1_epi32(a as i32), _mm256_set1_epi32(sh as i32), _mm256_set1_epi32(b as i32), _mm256_set1_epi32(q as i32));
+    let mut i = 0;
+    while i + 8 <= z.len() {
+        let x = _mm256_loadu_si256(z.as_ptr().add(i) as *const __m256i);
+        let he = _mm256_srli_epi64(_mm256_mul_epu32(x, shv), 32);
+        let ho = _mm256_mul_epu32(_mm256_srli_epi64(x, 32), shv);
+        let hi = _mm256_blend_epi32(he, ho, 0b1010_1010);
+        let r = _mm256_sub_epi32(_mm256_mullo_epi32(x, av), _mm256_mullo_epi32(hi, qv));
+        let r = _mm256_min_epu32(r, _mm256_sub_epi32(r, qv));
+        let r = _mm256_add_epi32(r, bv); let r = _mm256_min_epu32(r, _mm256_sub_epi32(r, qv));
+        _mm256_storeu_si256(p.add(i) as *mut __m256i, r); i += 8;
+    }
+    i
 }
 /// Writes n = a0.len() values to each output; returns three Vecs built without zero-filling.
 fn mul_row(a0: &[u32], a1: &[u32], b0: &[u32], b1: &[u32], q: u32, qn: u32) -> [Vec<u32>; 3] {
@@ -951,6 +978,18 @@ mod mulrow_bench {
                 assert_eq!((&s0, &s1, &s2), (&p0, &p1, &p2), "limb {l} n {n}");
                 assert!(s0.iter().chain(&s1).chain(&s2).all(|&x| x < q));
             } }
+    }
+    #[test] fn affine_row_matches_reference() {
+        let c = Ctx::new(); let mut rng = Rng::new();
+        for l in 0..ELL { let q = c.qs[l];
+            for &(a, b) in &[(0u32, 0u32), (1, 0), (q - 1, q - 1), (12345, 7), (q / 2, q / 3)] {
+                let sh = (((a as u64) << 32) / q as u64) as u32;
+                for &n in &[0usize, 5, 8, 13, N] {
+                    let mut z: Vec<u32> = (0..n).map(|_| rng.below(q)).collect(); if n > 1 { z[0] = 0; z[1] = q - 1; }
+                    let got = affine_row(&z, a, sh, b, q);
+                    let want: Vec<u32> = z.iter().map(|&x| ((x as u64 * a as u64 + b as u64) % q as u64) as u32).collect();
+                    assert_eq!(got, want, "a {a} b {b} n {n}");
+                } } }
     }
     #[test] #[ignore] fn mulrow_bench() {
         let c = Ctx::new(); let q = c.qs[0]; let qn = c.qinv_neg[0];
