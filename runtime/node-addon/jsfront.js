@@ -155,7 +155,7 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
   const redigit = (e) => { if (digCache.has(e)) return digCache.get(e);
     const n = e.hi - e.lo + 1; let B = radix; while (B ** 3 < n) B++;
     const nd = Math.max(1, Math.ceil(Math.log(n) / Math.log(B) - 1e-9));
-    const r = new R(Array.from({ length: nd }, (_, k) => new LSym('digits', [e.sym], { lo: 0, hi: B - 1, B, off: e.lo, k })), B, e.lo, e.hi);
+    const r = new R(Array.from({ length: nd }, (_, k) => new LSym('digits', [e.sym], { lo: 0, hi: k === nd - 1 ? Math.min(B - 1, Math.floor((e.hi - e.lo) / B ** k)) : B - 1, B, off: e.lo, k })), B, e.lo, e.hi);
     digCache.set(e, r); return r; };
   // distinct values of a lazy function over its base's domain (null when too many or not enumerable)
   const valuesOf = (u, max = 4) => { if (!(u instanceof U)) return null; const b = u.base; if (b.hi - b.lo + 1 > 4096) return null;
@@ -287,7 +287,8 @@ function compileJS(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, sc
   // leaves: digit inputs expand into one one-hot leaf per digit
   const ndig = decl.map((d) => (d && d.digits ? Math.max(1, Math.ceil(Math.log(d.digits[1] - d.digits[0] + 1) / Math.log(radix) - 1e-9)) : 1));
   const leafOf = []; let nl = 0; const leafPlain = [], leafOH = {};
-  decl.forEach((d, i) => { leafOf.push(nl); if (d && d.digits) { for (let k = 0; k < ndig[i]; k++) leafOH[nl + k] = [0, radix - 1]; }
+  // the top digit is one-hot over the values it can take (e.g. 0..6 for [0, 99] in base 16)
+  decl.forEach((d, i) => { leafOf.push(nl); if (d && d.digits) { for (let k = 0; k < ndig[i]; k++) leafOH[nl + k] = [0, k === ndig[i] - 1 ? Math.min(radix - 1, Math.floor((d.digits[1] - d.digits[0]) / radix ** k)) : radix - 1]; }
     else if (d && d.plain) leafPlain.push(nl); else if (d && d.onehot) leafOH[nl] = d.onehot; nl += ndig[i]; });
   const prog = compileSegmented((...syms) => {
     const args = decl.map((d, i) => { const s = syms[leafOf[i]];
