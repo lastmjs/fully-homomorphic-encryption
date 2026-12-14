@@ -124,7 +124,7 @@ impl LCtx {
         (0..lv).map(|j| { let mut nonce = [0u8; 12]; nonce[0] = j as u8; let mut st = crate::chacha::Stream::new(*seed, nonce); let q = self.qs[j];
             let mut v = vec![0u32; N]; st.fill_below(q, &mut v); v }).collect() }
     /// Fresh encryption serialized compactly (BGS1: the mask as its seed, half the bytes). Reads the context only.
-    pub fn encrypt_seeded_bytes(&self, m: &[i64], rng: &mut Rng) -> Vec<u8> {
+    pub(crate) fn encrypt_seeded_bytes(&self, m: &[i64], rng: &mut Rng) -> Vec<u8> {
         let seed: [u8; 32] = core::array::from_fn(|_| rng.u32() as u8);
         let pm = self.encode(m); let te: Vec<i64> = (0..N).map(|i| pm[i] + T as i64 * rng.cbd()).collect();
         let l = self.levels(); let mask = self.expand_mask(&seed, l);
@@ -134,7 +134,7 @@ impl LCtx {
             for i in 0..N { o.extend_from_slice(&sb(e[i], m.red(m.mont(a[i] as u64 * sr[i] as u64)) as u32, q).to_le_bytes()) } }
         o }
     /// Encryption that only reads the context (its own randomness): safe to run on several threads at once.
-    pub fn encrypt_with(&self, m: &[i64], rng: &mut Rng) -> LCt {
+    pub(crate) fn encrypt_with(&self, m: &[i64], rng: &mut Rng) -> LCt {
         let pm = self.encode(m); let te: Vec<i64> = (0..N).map(|i| pm[i] + T as i64 * rng.cbd()).collect();
         let l = self.levels(); let (mut c0, mut c1) = (vec![], vec![]);
         for j in 0..l { let q = self.qs[j]; let m = self.ms[j]; let mut a = vec![0u32; N]; rng.fill_below(q, &mut a); let e = self.ntt_of(&te, j);
@@ -234,10 +234,13 @@ impl LCtx {
     pub fn mul_raw(&self, x: &LCt, y: &LCt) -> LCt {
         assert!(x.level() == y.level() && x.parts.len() == 2 && y.parts.len() == 2);
         let mut parts = vec![vec![], vec![], vec![]];
-        for j in 0..x.level() { let (m, q) = (self.ms[j], self.qs[j]); let (a0, a1, b0, b1) = (&x.parts[0][j], &x.parts[1][j], &y.parts[0][j], &y.parts[1][j]);
-            parts[0].push((0..N).map(|i| m.mul(a0[i], b0[i])).collect());
-            parts[1].push((0..N).map(|i| m.reduce(a0[i] as u64 * b1[i] as u64 + a1[i] as u64 * b0[i] as u64)).collect()); // < 2 q^2 < q 2^32
-            parts[2].push((0..N).map(|i| m.mul(a1[i], b1[i])).collect()); let _ = q; }
+        // vectorized: Montgomery products accumulated in u64 (mac2), then one reduction that also undoes R^-1 (c = R^3)
+        let limbs = pmap(x.level(), |j| { let m = self.ms[j]; let (a0, a1, b0, b1) = (&x.parts[0][j], &x.parts[1][j], &y.parts[0][j], &y.parts[1][j]);
+            let r3 = (m.r2 as u128 * ((1u128 << 32) % m.q as u128) % m.q as u128) as u64;
+            let (mut o0, mut o1, mut o2) = (vec![0u64; N], vec![0u64; N], vec![0u64; N]);
+            mac2(&mut o0, &mut o1, a0, b0, b1, m); mac2(&mut o2, &mut o1, a1, b1, b0, m);
+            [reduce_u64_c(&o0, m, r3), reduce_u64_c(&o1, m, r3), reduce_u64_c(&o2, m, r3)] });
+        for [p0, p1, p2] in limbs { parts[0].push(p0); parts[1].push(p1); parts[2].push(p2) }
         LCt { parts, fac: mm(x.fac, y.fac, T) }
     }
     /// Plaintext slots encoded for multiplication: NTT form in every ciphertext limb (public: no secret needed).
@@ -1158,7 +1161,7 @@ mod mask_prof {
     #[test] #[ignore] fn mask_profile() {
         let c = LCtx::new(4); let seed = [7u8; 32];
         let t = std::time::Instant::now(); for _ in 0..200 { std::hint::black_box(c.expand_mask(&seed, 4)); } eprintln!("expand_mask L4 {:.3} ms", t.elapsed().as_secs_f64() * 5.0);
-        let mut st = crate::chacha::Stream::new(seed, [0u8; 12]); let mut v = vec![0u32; N];
+        let mut v = vec![0u32; N]; let mut st;
         let t = std::time::Instant::now(); for _ in 0..800 { st = crate::chacha::Stream::new(seed, [0u8; 12]); st.fill_below(2147352577, &mut v); std::hint::black_box(&v); } eprintln!("fill_below one limb {:.4} ms", t.elapsed().as_secs_f64() * 1000.0 / 800.0);
     }
 }
