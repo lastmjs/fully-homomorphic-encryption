@@ -84,3 +84,18 @@ Mean, variance, covariance, correlation and a least-squares line over two encryp
 `compile(fn, { maxDegree })` traces a JS function over symbolic encrypted vectors (method chaining: `add`, `mul`, `scale`, `shift`, `affine`, `sum`, `dot`). It tracks each value's ciphertext degree and **rejects programs above the build's exact-decryption capacity**, so it never decrypts garbage silently. It then runs the plan on the keyless `Server`, using fused kernels for degree-1 products. `examples/trace_demo.js`: Σx², x·y + 3x + 1 and x²·y + 2y − 5 all match plain JS, and a degree-4 program is rejected at maxDegree 3.
 
 **CRT for products (verified 2026-12-14):** `crt.dot` over 2^16 encrypted elements with 20-bit inputs gives an exact result of magnitude ≈ 2^47, matching BigInt plain. Each 30-bit prime alone would wrap.
+
+## Security review (2026-12-14) and fixes
+An independent static review of `bgv31` and `fhe31.cc` found these problems; all are fixed, with regression tests (`review_fixes` in Rust, plus JS checks):
+1. **Constants leaked into padding slots.** `addScalar` / `affine` / long `addPlain` put values into the unused slots of the last block, so `sum` / `decryptTotal` were wrong (e.g. Σ(x+1) over 3 elements gave 16390, not 9). Fixed: constants are masked to the valid slots, and plaintext operands are truncated to the vector length.
+2. **Shared RNG across worker threads** could reuse masks or errors, which leaks plaintext differences. Fixed: one context per thread.
+3. **`dot` silently dropped parts of degree ≥ 2 inputs.** It now rejects them. The tracer routes higher degrees to `mulAny` + `sum`.
+4. **Malicious or oversized part counts could panic** (aborting Node). Fixed: parts are capped at 13 (the decryptable maximum) at parse time and in `mulAny`, and every C entry point catches panics and checks for null.
+5. **Scalars weren't reduced mod T** (extra noise, and wrong results at ℓ = 2 for huge scalars). Fixed.
+6. **Large allocations happened before the size check** in deserialization. Fixed: the exact or minimum size is checked first.
+7. **FFI details:** null data for empty arrays, unchecked N-API statuses, and foreign externals accepted. Fixed: null-safe slices, checked statuses, and type-tagged externals.
+
+**Still open by design (understand before deploying):**
+- **No CCA security.** If a malicious server can observe *anything* about what the key holder does with decrypted results, adaptive "reaction" attacks can recover the key in about N queries. This is inherent to FHE schemes. Keys are per-process (`init` generates a fresh key), so rotate keys and never expose decryption outcomes or errors to the server.
+- **No circuit privacy** (server-side plaintexts can leak to the key holder). That's fine in the single-user model.
+- **Secrets aren't zeroized on drop.**

@@ -84,6 +84,16 @@ impl Ctx {
         c.shared = (0..SK).map(|_| { let v: Vec<i64> = (0..N).map(|_| c.rng.ternary()).collect(); c.lift_ntt(&v) }).collect();
         c
     }
+    /// Center a scalar mod T: same plaintext effect, smallest noise growth.
+    fn reduce_t(c: i64) -> i64 { let r = c.rem_euclid(T as i64); if r > T as i64 / 2 { r - T as i64 } else { r } }
+    /// For block k of a vector of length len: None if the block is full, else the NTT plaintext with c in the
+    /// valid slots and 0 in the padding (so constants never leak into padding that sum/decrypt_total would count).
+    fn partial_const(&self, len: usize, k: usize, c: i64) -> Option<Vec<Vec<u32>>> {
+        let valid = len.saturating_sub(k * N).min(N); if valid == N { return None }
+        Some(self.lift_ntt(&self.encode(&vec![c; valid])))
+    }
+    /// Highest ciphertext part count the key holder can decrypt (powers s^0..s^12).
+    pub const MAX_PARTS: usize = 13;
     /// Small signed coefficients -> NTT form in every limb.
     fn lift_ntt(&self, v: &[i64]) -> Vec<Vec<u32>> {
         (0..ELL).map(|l| { let q = self.qs[l] as i64; let mut p: Vec<u32> = v.iter().map(|&x| x.rem_euclid(q) as u32).collect(); self.plans[l].fwd(&mut p); p }).collect()
@@ -287,7 +297,7 @@ impl Ctx {
         let maxd = x.cts.iter().map(|c| c.len()).max().unwrap_or(2) + y.cts.iter().map(|c| c.len()).max().unwrap_or(2) - 1;
         let mut acc: Vec<Vec<u64>> = (0..maxd).map(|_| vec![0u64; N]).collect();
         let cts = x.cts.iter().zip(&y.cts).map(|(a, b)| {
-            let (da, db) = (a.len(), b.len()); let dout = da + db - 1; assert!(da.min(db) <= 8);
+            let (da, db) = (a.len(), b.len()); let dout = da + db - 1; // callers keep dout <= MAX_PARTS, so min(da, db) <= 7 and z < 12q below
             let mut o: Vec<Vec<Vec<u32>>> = (0..dout).map(|_| (0..ELL).map(|_| vec![0u32; N]).collect()).collect();
             for l in 0..ELL {
                 let (q, qn, r) = (self.qs[l], self.qinv_neg[l], self.r2_mont[l]); let qq = q as u64;
@@ -306,7 +316,7 @@ impl Ctx {
     /// Multiply by a plaintext vector (slotwise). Works for any degree.
     pub fn mul_plain(&self, x: &EVec, p: &[i64]) -> EVec {
         let cts = x.cts.iter().enumerate().map(|(k, ct)| {
-            let lo = k * N; let block: Vec<i64> = (lo..(lo + N).min(p.len())).map(|i| p[i]).collect();
+            let lo = k * N; let block: Vec<i64> = (lo..(lo + N).min(p.len()).min(x.len)).map(|i| p[i]).collect();
             let pt = self.lift_ntt(&self.encode(&block));
             ct.iter().map(|part| (0..ELL).map(|l| { let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &part[l], &pt[l]); let q = self.qs[l]; for z in o.iter_mut() { *z %= q } o }).collect()).collect()
         }).collect();
@@ -314,31 +324,39 @@ impl Ctx {
     }
     /// Multiply every slot by a constant c (the constant polynomial c: scale all coefficients). Any degree.
     pub fn mul_scalar(&self, x: &EVec, c: i64) -> EVec {
+        let c = Self::reduce_t(c);
         let cts = x.cts.iter().map(|ct| ct.iter().map(|part| (0..ELL).map(|l| { let q = self.qs[l] as u64; let cm = c.rem_euclid(q as i64) as u64; let sh = (cm << 32) / q; // Shoup
             part[l].iter().map(|&z| { let z = z as u64; let r = z * cm - ((z * sh) >> 32) * q; (if r >= q { r - q } else { r }) as u32 }).collect::<Vec<u32>>() }).collect()).collect()).collect();
         EVec { len: x.len, cts, seeds: None }
     }
     /// Fused a*x + b with scalar a, b: one pass, Shoup multiply; b added to c0 only.
     pub fn affine_scalar(&self, x: &EVec, a: i64, b: i64) -> EVec {
-        let cts = x.cts.iter().map(|ct| ct.iter().enumerate().map(|(pi, part)| (0..ELL).map(|l| {
+        let (a, b) = (Self::reduce_t(a), Self::reduce_t(b));
+        let cts = x.cts.iter().enumerate().map(|(k, ct)| { let pc = self.partial_const(x.len, k, b);
+          let mut out: Vec<Vec<Vec<u32>>> = ct.iter().enumerate().map(|(pi, part)| (0..ELL).map(|l| {
             let q = self.qs[l] as u64; let am = a.rem_euclid(q as i64) as u64; let sh = (am << 32) / q;
-            let bm = if pi == 0 { b.rem_euclid(q as i64) as u64 } else { 0 };
+            let bm = if pi == 0 && pc.is_none() { b.rem_euclid(q as i64) as u64 } else { 0 };
             let src = &part[l][..N]; let mut o = vec![0u32; N];
             for (oi, &z) in o.iter_mut().zip(src) { let z = z as u64; let r = z * am - ((z * sh) >> 32) * q + bm; // < 3q
                 let r = if r >= q { r - q } else { r }; *oi = (if r >= q { r - q } else { r }) as u32; }
-            o }).collect()).collect()).collect();
+            o }).collect()).collect();
+          if let Some(pt) = pc { for l in 0..ELL { let q = self.qs[l]; for (z, &v) in out[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } }
+          out }).collect();
         EVec { len: x.len, cts, seeds: None }
     }
     /// Add a constant c to every slot (NTT of the constant polynomial c is c in every position).
     pub fn add_scalar(&self, x: &EVec, c: i64) -> EVec {
-        let cts = x.cts.iter().map(|ct| { let mut ct = ct.clone(); for l in 0..ELL { let q = self.qs[l]; let cm = c.rem_euclid(q as i64) as u32;
-            for z in ct[0][l].iter_mut() { let s = *z + cm; *z = if s >= q { s - q } else { s } } } ct }).collect();
+        let c = Self::reduce_t(c);
+        let cts = x.cts.iter().enumerate().map(|(k, ct)| { let mut ct = ct.clone(); let pc = self.partial_const(x.len, k, c);
+            for l in 0..ELL { let q = self.qs[l];
+                match &pc { None => { let cm = c.rem_euclid(q as i64) as u32; for z in ct[0][l].iter_mut() { let s = *z + cm; *z = if s >= q { s - q } else { s } } }
+                            Some(pt) => for (z, &v) in ct[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } } ct }).collect();
         EVec { len: x.len, cts, seeds: None }
     }
     /// Add a plaintext vector (slotwise) to c0.
     pub fn add_plain(&self, x: &EVec, p: &[i64]) -> EVec {
         let cts = x.cts.iter().enumerate().map(|(k, ct)| {
-            let lo = k * N; let block: Vec<i64> = (lo..(lo + N).min(p.len())).map(|i| p[i]).collect();
+            let lo = k * N; let block: Vec<i64> = (lo..(lo + N).min(p.len()).min(x.len)).map(|i| p[i]).collect();
             let pt = self.lift_ntt(&self.encode(&block));
             let mut c = ct.clone(); for l in 0..ELL { let q = self.qs[l]; for (z, &v) in c[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } c
         }).collect();
@@ -410,7 +428,7 @@ impl EVec {
         let rd8 = |i: usize| -> Option<u64> { Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?)) };
         if b.get(0..4)? != b"BGS1" || rd4(4)? != T || rd4(8)? as usize != ELL || rd4(12)? as usize != N { return None }
         let len = rd8(16)? as usize; let nb = rd8(24)? as usize; let mut pos = 32;
-        if nb == 0 || nb > (1 << 20) || len > nb * N { return None }
+        if nb == 0 || nb > (1 << 20) || len > nb * N || b.len() != 32 + nb * (32 + ELL * N * 4) { return None }
         let mut cts = Vec::with_capacity(nb); let mut seeds = Vec::with_capacity(nb);
         for _ in 0..nb {
             let seed: [u8; 32] = b.get(pos..pos + 32)?.try_into().ok()?; pos += 32;
@@ -428,10 +446,10 @@ impl EVec {
         let rd8 = |i: usize| -> Option<u64> { Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?)) };
         if b.get(0..4)? != MAGIC || rd4(4)? != T || rd4(8)? as usize != ELL || rd4(12)? as usize != N { return None }
         let len = rd8(16)? as usize; let nb = rd8(24)? as usize; let mut pos = 32;
-        if nb == 0 || nb > (1 << 20) || len > nb * N * SK { return None }
+        if nb == 0 || nb > (1 << 20) || len > nb * N * SK || b.len() < 32 + nb * (4 + 2 * ELL * N * 4) { return None }
         let mut cts = Vec::with_capacity(nb);
         for _ in 0..nb {
-            let np = rd4(pos)? as usize; pos += 4; if np < 2 || np > 16 { return None }
+            let np = rd4(pos)? as usize; pos += 4; if np < 2 || np > Ctx::MAX_PARTS { return None }
             let need = np * ELL * N * 4; let body = b.get(pos..pos + need)?; pos += need;
             let mut it = body.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()));
             let mut ct = Vec::with_capacity(np);
@@ -446,51 +464,88 @@ impl EVec {
 }
 
 // ---------------- C ABI ----------------
+// Every entry point: null-safe slices, operand checks, and panics caught (never unwind into C / Node).
+unsafe fn sl<'a, X>(p: *const X, len: usize) -> &'a [X] { if p.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(p, len) } }
+fn guard<R>(fail: R, f: impl FnOnce() -> R) -> R { std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fail) }
+fn boxed(v: Option<EVec>) -> *mut EVec { match v { Some(v) => Box::into_raw(Box::new(v)), None => std::ptr::null_mut() } }
+fn parts(v: &EVec) -> usize { v.cts.iter().map(|c| c.len()).max().unwrap_or(0) }
+/// Two operands of an elementwise op must have the same length (padding stays zero) and block count.
+fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.cts.len() }
 #[no_mangle] pub extern "C" fn bgv_new() -> *mut Ctx { Box::into_raw(Box::new(Ctx::new())) }
 #[no_mangle] pub unsafe extern "C" fn bgv_free_ctx(c: *mut Ctx) { if !c.is_null() { drop(Box::from_raw(c)) } }
 #[no_mangle] pub unsafe extern "C" fn bgv_encrypt(c: *mut Ctx, data: *const i32, len: usize) -> *mut EVec {
-    let m: Vec<i64> = std::slice::from_raw_parts(data, len).iter().map(|&x| x as i64).collect();
-    Box::into_raw(Box::new((*c).encrypt(&m)))
-}
+    if c.is_null() { return std::ptr::null_mut() } let m: Vec<i64> = sl(data, len).iter().map(|&x| x as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).encrypt(&m)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_free(v: *mut EVec) { if !v.is_null() { drop(Box::from_raw(v)) } }
-#[no_mangle] pub unsafe extern "C" fn bgv_len(v: *const EVec) -> usize { (*v).len }
-#[no_mangle] pub unsafe extern "C" fn bgv_nblocks(v: *const EVec) -> usize { (*v).cts.len() }
+#[no_mangle] pub unsafe extern "C" fn bgv_len(v: *const EVec) -> usize { if v.is_null() { 0 } else { (*v).len } }
+#[no_mangle] pub unsafe extern "C" fn bgv_nblocks(v: *const EVec) -> usize { if v.is_null() { 0 } else { (*v).cts.len() } }
 #[no_mangle] pub unsafe extern "C" fn bgv_add(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
-    if (*x).cts.len() != (*y).cts.len() { return std::ptr::null_mut() } Box::into_raw(Box::new((*c).add(&*x, &*y))) }
-#[no_mangle] pub unsafe extern "C" fn bgv_sum(c: *const Ctx, x: *const EVec) -> *mut EVec { Box::into_raw(Box::new((*c).sum(&*x))) }
+    if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).add(&*x, &*y)))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_sum(c: *const Ctx, x: *const EVec) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).sum(&*x)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_dot(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
-    if (*x).cts.len() != (*y).cts.len() { return std::ptr::null_mut() } Box::into_raw(Box::new((*c).dot(&*x, &*y))) }
+    if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) { return std::ptr::null_mut() }
+    if (*x).cts.iter().chain(&(*y).cts).any(|ct| ct.len() != 2) { return std::ptr::null_mut() } // fused kernel is degree-1 x degree-1 only
+    guard(std::ptr::null_mut(), || boxed(Some((*c).dot(&*x, &*y)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_mul(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
-    if (*x).cts.len() != (*y).cts.len() { return std::ptr::null_mut() } match (*c).mul(&*x, &*y) { Some(v) => Box::into_raw(Box::new(v)), None => std::ptr::null_mut() } }
+    if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed((*c).mul(&*x, &*y))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_mul_plain(c: *const Ctx, x: *const EVec, p: *const i32, len: usize) -> *mut EVec {
-    let p: Vec<i64> = std::slice::from_raw_parts(p, len).iter().map(|&v| v as i64).collect(); Box::into_raw(Box::new((*c).mul_plain(&*x, &p))) }
+    if c.is_null() || x.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).mul_plain(&*x, &p)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_add_plain(c: *const Ctx, x: *const EVec, p: *const i32, len: usize) -> *mut EVec {
-    let p: Vec<i64> = std::slice::from_raw_parts(p, len).iter().map(|&v| v as i64).collect(); Box::into_raw(Box::new((*c).add_plain(&*x, &p))) }
-#[no_mangle] pub unsafe extern "C" fn bgv_mul_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { Box::into_raw(Box::new((*c).mul_scalar(&*x, k))) }
-#[no_mangle] pub unsafe extern "C" fn bgv_add_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { Box::into_raw(Box::new((*c).add_scalar(&*x, k))) }
-#[no_mangle] pub unsafe extern "C" fn bgv_affine_scalar(c: *const Ctx, x: *const EVec, a: i64, b: i64) -> *mut EVec { Box::into_raw(Box::new((*c).affine_scalar(&*x, a, b))) }
+    if c.is_null() || x.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).add_plain(&*x, &p)))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_mul_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).mul_scalar(&*x, k)))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_add_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).add_scalar(&*x, k)))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_affine_scalar(c: *const Ctx, x: *const EVec, a: i64, b: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).affine_scalar(&*x, a, b)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_mul_any(c: *const Ctx, x: *const EVec, y: *const EVec) -> *mut EVec {
-    if (*x).cts.len() != (*y).cts.len() { return std::ptr::null_mut() } Box::into_raw(Box::new((*c).mul_any(&*x, &*y))) }
+    if c.is_null() || x.is_null() || y.is_null() || !same_shape(&*x, &*y) || parts(&*x) + parts(&*y) - 1 > Ctx::MAX_PARTS { return std::ptr::null_mut() }
+    guard(std::ptr::null_mut(), || boxed(Some((*c).mul_any(&*x, &*y)))) }
 /// Serialize: returns a heap buffer (free with bgv_free_bytes) and writes its length.
 #[no_mangle] pub unsafe extern "C" fn bgv_serialize(v: *const EVec, out_len: *mut usize) -> *mut u8 {
-    let b = (*v).to_bytes().into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 }
+    if v.is_null() || out_len.is_null() { return std::ptr::null_mut() } let b = (*v).to_bytes().into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 }
 /// Compact serialization of a fresh ciphertext (seed + c0); returns null if the vector is not fresh.
 #[no_mangle] pub unsafe extern "C" fn bgv_serialize_seeded(v: *const EVec, out_len: *mut usize) -> *mut u8 {
+    if v.is_null() || out_len.is_null() { return std::ptr::null_mut() }
     match (*v).to_bytes_seeded() { Some(b) => { let b = b.into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 } None => std::ptr::null_mut() } }
 #[no_mangle] pub unsafe extern "C" fn bgv_deserialize_seeded(c: *const Ctx, p: *const u8, len: usize) -> *mut EVec {
-    match EVec::from_bytes_seeded(std::slice::from_raw_parts(p, len), &*c) { Some(v) => Box::into_raw(Box::new(v)), None => std::ptr::null_mut() } }
+    if c.is_null() { return std::ptr::null_mut() } let b = sl(p, len); guard(std::ptr::null_mut(), || boxed(EVec::from_bytes_seeded(b, &*c))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_free_bytes(p: *mut u8, len: usize) { if !p.is_null() { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len))) } }
 /// Deserialize (validating); returns null on any mismatch or malformed input.
 #[no_mangle] pub unsafe extern "C" fn bgv_deserialize(c: *const Ctx, p: *const u8, len: usize) -> *mut EVec {
-    match EVec::from_bytes(std::slice::from_raw_parts(p, len), &(*c).qs) { Some(v) => Box::into_raw(Box::new(v)), None => std::ptr::null_mut() } }
+    if c.is_null() { return std::ptr::null_mut() } let b = sl(p, len); guard(std::ptr::null_mut(), || boxed(EVec::from_bytes(b, &(*c).qs))) }
 /// Decrypt into out[0..len) (values centered mod t).
-#[no_mangle] pub unsafe extern "C" fn bgv_decrypt(c: *const Ctx, v: *const EVec, out: *mut i32) {
-    let d = (*c).decrypt(&*v); let o = std::slice::from_raw_parts_mut(out, d.len()); for (a, b) in o.iter_mut().zip(d) { *a = b as i32 } }
-#[no_mangle] pub unsafe extern "C" fn bgv_decrypt_total(c: *const Ctx, v: *const EVec) -> i64 { (*c).decrypt_total(&*v) }
+#[no_mangle] pub unsafe extern "C" fn bgv_decrypt(c: *const Ctx, v: *const EVec, out: *mut i32) -> bool {
+    if c.is_null() || v.is_null() || parts(&*v) > Ctx::MAX_PARTS { return false }
+    let Some(d) = guard(None, || Some((*c).decrypt(&*v))) else { return false };
+    if d.is_empty() { return true } if out.is_null() { return false }
+    let o = std::slice::from_raw_parts_mut(out, d.len()); for (a, b) in o.iter_mut().zip(d) { *a = b as i32 } true }
+#[no_mangle] pub unsafe extern "C" fn bgv_decrypt_total(c: *const Ctx, v: *const EVec, ok: *mut bool) -> i64 {
+    let good = !c.is_null() && !v.is_null() && parts(&*v) <= Ctx::MAX_PARTS;
+    let r = if good { guard(None, || Some((*c).decrypt_total(&*v))) } else { None };
+    if !ok.is_null() { *ok = r.is_some() } r.unwrap_or(0) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn review_fixes() {
+        let mut c = Ctx::new(); let x: Vec<i64> = vec![1, 2, 3]; let ex = c.encrypt(&x);
+        // constants must not leak into padding slots
+        assert_eq!(c.decrypt_total(&c.sum(&c.add_scalar(&ex, 1))), 9);
+        assert_eq!(c.decrypt_total(&c.sum(&c.affine_scalar(&ex, 2, 5))), 2 * 6 + 15);
+        assert_eq!(c.decrypt_total(&c.dot(&c.add_scalar(&ex, 1), &c.add_scalar(&ex, 2))), 2 * 3 + 3 * 4 + 4 * 5);
+        assert_eq!(c.decrypt_total(&c.sum(&c.add_plain(&ex, &[1, 1, 1, 1, 1]))), 9);
+        // scalars reduced mod T: huge scalars behave as their residue
+        let big = (T as i64) * (1 << 40) + 3; assert_eq!(c.decrypt(&c.mul_scalar(&c.mul(&ex, &ex).unwrap(), big)), vec![3, 12, 27]);
+        assert_eq!(c.decrypt(&c.add_scalar(&ex, big)), vec![4, 5, 6]);
+        // full-block vector unaffected (fast path)
+        let full: Vec<i64> = vec![1; N]; let ef = c.encrypt(&full); assert_eq!(c.decrypt_total(&c.sum(&c.add_scalar(&ef, 1))), Ctx::reduce_t(2 * N as i64));
+        // C ABI rejects mismatched shapes, degree-2 dot, over-degree mul_any, oversize parts
+        unsafe {
+            let ey = c.encrypt(&[1, 2]); let cp = &c as *const Ctx;
+            assert!(bgv_add(cp, &ex, &ey).is_null()); assert!(bgv_dot(cp, &c.mul(&ex, &ex).unwrap(), &ex).is_null());
+            let mut hi = c.mul_any(&ex, &ex); for _ in 0..5 { hi = c.mul_any(&hi, &ex) } // 8 parts
+            assert!(bgv_mul_any(cp, &hi, &hi).is_null());
+            assert!(bgv_deserialize(cp, std::ptr::null(), 0).is_null());
+            let e0 = bgv_encrypt(&mut c, std::ptr::null(), 0); assert!(!e0.is_null()); assert!(bgv_decrypt(cp, e0, std::ptr::null_mut())); bgv_free(e0);
+        }
+    }
     #[test] fn shared_mask() {
         let mut c = Ctx::new(); let n = 2 * SK * N + 123;
         let x: Vec<i64> = (0..n as i64).map(|i| (i * 7) % 100 - 50).collect(); let y: Vec<i64> = (0..n as i64).map(|i| (i * 13) % 50).collect();

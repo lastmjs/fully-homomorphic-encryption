@@ -1,6 +1,7 @@
 // Node.js N-API binding over the bgv31 Rust backend (secret-key RNS-BGV, N = 2^14, t = 65537,
 // three 31-bit primes). Same API shape as fhe.cc. sum/dot return a ciphertext whose slots sum to the
 // result; decryptTotal() finishes on the key holder's side (no relinearization or rotations needed).
+#define NAPI_VERSION 8
 #include <node_api.h>
 #include <cstdint>
 #include <cstddef>
@@ -14,13 +15,22 @@ EVec* bgv_affine_scalar(const Ctx*, const EVec*, int64_t, int64_t);
 uint8_t* bgv_serialize(const EVec*, size_t*); void bgv_free_bytes(uint8_t*, size_t); EVec* bgv_deserialize(const Ctx*, const uint8_t*, size_t);
 uint8_t* bgv_serialize_seeded(const EVec*, size_t*); EVec* bgv_deserialize_seeded(const Ctx*, const uint8_t*, size_t);
 EVec* bgv_mul_any(const Ctx*, const EVec*, const EVec*);
-void bgv_decrypt(const Ctx*, const EVec*, int32_t*); int64_t bgv_decrypt_total(const Ctx*, const EVec*);
+bool bgv_decrypt(const Ctx*, const EVec*, int32_t*); int64_t bgv_decrypt_total(const Ctx*, const EVec*, bool*);
 }
-static Ctx* G = nullptr;
+// One context (key + RNG) per JS thread: worker_threads each get their own, so no RNG state is shared
+// across threads. (Ciphertexts can't cross workers anyway: externals are per-environment.)
+static thread_local Ctx* G = nullptr;
+static const napi_type_tag EVEC_TAG = {0x6267763331657663ULL, 0x8f1d2c3b4a596877ULL};
 static napi_value err(napi_env env, const char* m) { napi_throw_error(env, nullptr, m); return nullptr; }
 static void fin(napi_env, void* d, void*) { bgv_free(static_cast<EVec*>(d)); }
-static napi_value wrap(napi_env env, EVec* v) { if (!v) return err(env, "operation failed (mismatched lengths?)"); napi_value r; if (napi_create_external(env, v, fin, nullptr, &r) != napi_ok) { bgv_free(v); return err(env, "external"); } return r; }
-static EVec* arg(napi_env env, napi_value x) { void* d = nullptr; if (napi_get_value_external(env, x, &d) != napi_ok) return nullptr; return static_cast<EVec*>(d); }
+static napi_value wrap(napi_env env, EVec* v) {
+    if (!v) return err(env, "operation rejected (mismatched lengths, unsupported degree, or not initialized)");
+    napi_value r; if (napi_create_external(env, v, fin, nullptr, &r) != napi_ok) { bgv_free(v); return err(env, "external"); }
+    if (napi_type_tag_object(env, r, &EVEC_TAG) != napi_ok) return err(env, "tag"); return r; }
+// Only externals created by this addon are accepted (type tag), so foreign externals can't be cast to EVec*.
+static EVec* arg(napi_env env, napi_value x) {
+    bool ok = false; if (napi_check_object_type_tag(env, x, &EVEC_TAG, &ok) != napi_ok || !ok) return nullptr;
+    void* d = nullptr; if (napi_get_value_external(env, x, &d) != napi_ok) return nullptr; return static_cast<EVec*>(d); }
 static size_t args(napi_env env, napi_callback_info info, napi_value* a, size_t n) { size_t argc = n; napi_get_cb_info(env, info, &argc, a, nullptr, nullptr); return argc; }
 
 static napi_value Init(napi_env env, napi_callback_info) { if (!G) G = bgv_new(); napi_value o, v; napi_create_object(env, &o); napi_create_uint32(env, 16384, &v); napi_set_named_property(env, o, "slots", v); return o; }
@@ -72,12 +82,16 @@ static napi_value MulAny(napi_env env, napi_callback_info info) { napi_value a[2
 static napi_value Sum(napi_env env, napi_callback_info info) { napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "sum(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "sum expects an encrypted vector"); return wrap(env, bgv_sum(G, x)); }
 static napi_value Decrypt(napi_env env, napi_callback_info info) {
     napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "decrypt(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "decrypt expects an encrypted vector");
-    size_t n = bgv_len(x); napi_value ab, out; void* data; napi_create_arraybuffer(env, n * 4, &data, &ab); napi_create_typedarray(env, napi_int32_array, n, ab, 0, &out);
-    bgv_decrypt(G, x, static_cast<int32_t*>(data)); return out;
+    if (!G) return err(env, "call init first");
+    size_t n = bgv_len(x); napi_value ab, out; void* data = nullptr;
+    if (napi_create_arraybuffer(env, n * 4, &data, &ab) != napi_ok || napi_create_typedarray(env, napi_int32_array, n, ab, 0, &out) != napi_ok) return err(env, "allocation failed");
+    if (!bgv_decrypt(G, x, static_cast<int32_t*>(data))) return err(env, "cannot decrypt (degree too high or malformed)"); return out;
 }
 static napi_value DecryptTotal(napi_env env, napi_callback_info info) {
     napi_value a[1]; if (args(env, info, a, 1) < 1) return err(env, "decryptTotal(x)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "decryptTotal expects an encrypted vector");
-    napi_value r; napi_create_int64(env, bgv_decrypt_total(G, x), &r); return r;
+    if (!G) return err(env, "call init first");
+    bool ok = false; int64_t t = bgv_decrypt_total(G, x, &ok); if (!ok) return err(env, "cannot decrypt (degree too high or malformed)");
+    napi_value r; napi_create_int64(env, t, &r); return r;
 }
 static napi_value Module(napi_env env, napi_value exports) {
     napi_property_descriptor d[] = {
