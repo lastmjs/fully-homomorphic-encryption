@@ -107,7 +107,10 @@ impl LCtx {
     /// Number of key-switching digits.
     pub fn digits(&self) -> usize { self.qs.len().div_ceil(self.pp.len()) }
     /// NTT of an integer polynomial reduced mod modulus j (j = L is P).
-    fn ntt_of(&self, v: &[i64], j: usize) -> Vec<u32> { let q = self.modulus(j) as i64; let mut p: Vec<u32> = v.iter().map(|&x| x.rem_euclid(q) as u32).collect(); self.plans[j].fwd(&mut p); p }
+    fn ntt_of(&self, v: &[i64], j: usize) -> Vec<u32> { let q = self.modulus(j) as i64;
+        // |x| < q (always for messages, errors and secrets): one conditional add instead of a 64-bit division
+        let mut p: Vec<u32> = v.iter().map(|&x| if x.unsigned_abs() < q as u64 { (x + ((x >> 63) & q)) as u32 } else { x.rem_euclid(q) as u32 }).collect();
+        self.plans[j].fwd(&mut p); p }
     fn intt(&self, v: &[u32], j: usize) -> Vec<u32> { let mut p = v.to_vec(); self.plans[j].inv(&mut p); self.plans[j].normalize(&mut p); p }
     fn encode(&self, m: &[i64]) -> Vec<i64> {
         let mut p: Vec<u32> = (0..N).map(|i| if i < m.len() { m[i].rem_euclid(T as i64) as u32 } else { 0 }).collect();
@@ -134,7 +137,7 @@ impl LCtx {
     pub fn encrypt_with(&self, m: &[i64], rng: &mut Rng) -> LCt {
         let pm = self.encode(m); let te: Vec<i64> = (0..N).map(|i| pm[i] + T as i64 * rng.cbd()).collect();
         let l = self.levels(); let (mut c0, mut c1) = (vec![], vec![]);
-        for j in 0..l { let q = self.qs[j]; let m = self.ms[j]; let a: Vec<u32> = (0..N).map(|_| rng.below(q)).collect(); let e = self.ntt_of(&te, j);
+        for j in 0..l { let q = self.qs[j]; let m = self.ms[j]; let mut a = vec![0u32; N]; rng.fill_below(q, &mut a); let e = self.ntt_of(&te, j);
             let sr = &self.s_r[j]; c0.push((0..N).map(|i| sb(e[i], m.red(m.mont(a[i] as u64 * sr[i] as u64)) as u32, q)).collect()); c1.push(a); }
         LCt { parts: vec![c0, c1], fac: 1 }
     }

@@ -86,6 +86,8 @@ impl Stream {
 impl Stream {
     /// out[i] uniform in [0, q), the same values as calling `below(q)` out.len() times (same keystream, same
     /// rejections), generated 8 blocks at a time.
+    /// Keystream words consumed so far.
+    pub fn words_used(&self) -> u64 { self.ctr as u64 * 16 - (128 - self.pos as u64) * (self.ctr > 0) as u64 }
     pub fn fill_below(&mut self, q: u32, out: &mut [u32]) {
         let lim = u32::MAX - rem_small(u32::MAX, q); let mut k = 0;
         while k < out.len() {

@@ -45,6 +45,12 @@ impl Rng {
         if self.left == 0 { self.st = Self::fresh(); self.left = 1 << 16 }
         self.left -= 1; self.st.next()
     }
+    /// out[i] uniform in [0, q): bulk rejection sampling from the stream (rekeyed first if fewer than 2 words
+    /// per output remain, which covers the rejections with overwhelming margin).
+    pub(crate) fn fill_below(&mut self, q: u32, out: &mut [u32]) {
+        if (self.left as usize) < 2 * out.len() + 128 { self.st = Self::fresh(); self.left = 1 << 16 }
+        assert!(out.len() < (1 << 15), "fill_below: at most 2^15 words per call");
+        let before = self.st.words_used(); self.st.fill_below(q, out); self.left = self.left.saturating_sub((self.st.words_used() - before) as u32); }
     /// Uniform in [0, q) by rejection.
     fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - chacha::rem_small(u32::MAX, q); loop { let x = self.u32(); if x < lim { return chacha::rem_small(x, q) } } }
     /// Centered binomial, eta = 21 (variance 10.5, sigma ≈ 3.24), the usual RLWE error width.
