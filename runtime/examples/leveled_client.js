@@ -36,6 +36,16 @@ async function post(p, body) { const r = await fetch(URL_ + p, { method: 'POST',
     const t2 = Date.now(); const out3 = await sc.run([Xs], async (k, enc) => L.decodeOut(await post(`/leveled/run/${ids[k]}`, L.encodeRun(prog.segments[k].plan, enc)))); const ms3 = Date.now() - t2;
     let bad3 = 0; for (let i = 0; i < Xs.length; i++) { let v = Xs[i]; for (let k = 0; k < 4; k++) v = Math.max(-8, Math.min(8, 3 * v - 1)); if (out3[i] !== v) bad3++; }
     console.log(`segmented over HTTP: ${prog.segments.length} segments, ${sc.stats.refreshed} client refreshes, exact=${bad3 === 0}, ${ms3} ms`); if (bad3) console.log('FAIL segmented'); }
+  // ordinary JavaScript compiled (digit inputs, case split) and run over HTTP with async client encryption
+  { const { compileJS } = require(path.join(__dirname, '../node-addon/jsfront.js')); const { SegClient } = require(path.join(__dirname, '../node-addon/segmented.js'));
+    const score = (age, income) => { const risk = age > 60 ? 3 : age > 40 ? 2 : 1; return Math.min(income * risk, 4500); };
+    const prog = compileJS(score, { inputs: { age: { digits: [0, 99] }, income: { digits: [0, 3000] } } });
+    const sc = new SegClient(prog); const ids = [];
+    for (let k = 0; k < prog.segments.length; k++) ids.push((await post('/leveled/keys', L.encodeKeys(prog.segments[k].plan, sc.keys(k)))).toString());
+    const age = Int32Array.from({ length: 16384 }, (_, i) => i % 100), inc = Int32Array.from({ length: 16384 }, (_, i) => (i * 7) % 3001);
+    const t3 = Date.now(); const out4 = await sc.run([age, inc], async (k, enc) => L.decodeOut(await post(`/leveled/run/${ids[k]}`, L.encodeRun(prog.segments[k].plan, enc)))); const ms4 = Date.now() - t3;
+    let bad4 = 0; for (let i = 0; i < age.length; i++) if (out4[i] !== score(age[i], inc[i])) bad4++;
+    console.log(`compileJS scoring over HTTP: ${prog.segments.length} segment(s), 16384 rows, exact=${bad4 === 0}, ${ms4} ms`); if (bad4) console.log('FAIL compileJS over HTTP'); }
   // bad requests
   const r = await fetch(URL_ + '/leveled/keys', { method: 'POST', body: Buffer.from('nonsense'), headers: auth }); console.log(r.status === 400 ? 'ok bad keys refused' : 'FAIL bad keys accepted');
   const r2 = await fetch(URL_ + `/leveled/run/${'0'.repeat(32)}`, { method: 'POST', body: Buffer.alloc(4), headers: auth }); console.log(r2.status === 404 ? 'ok unknown id refused' : 'FAIL unknown id');
