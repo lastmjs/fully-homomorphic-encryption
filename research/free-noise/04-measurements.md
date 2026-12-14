@@ -201,3 +201,6 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - Thread scaling, fully packed Boolean FBT at N = 2^15: 1 thread 6.5 s, 4 threads 3.4 s, 12 threads 3.1 s. **That is only 2.1× from intra-ciphertext parallelism.**
 - Multi-core throughput should come from independent ciphertexts in parallel. At ≈ 3.4 GB each, that is memory-bound: a 64 GB AWS box holds ≈ 15 at once.
 - **Best case per core ≈ 200 µs per slot**, so ≈ 13 µs per slot on a 16-core box if parallelism is ideal. That is still ≈ 13× above the 1 µs target.
+- 8→4-bit LUT at 128-bit security: OpenFHE requires N = 2^16 (depth 24). **It was killed by the 6 GB cap even at 4096 slots.** Not measurable on this machine's job budget.
+- At toy parameters it was ≈ 3.5× the Boolean LUT's time per ciphertext (1.48 s vs 0.43 s at N = 4096). So multi-bit LUTs probably cost ≈ 3–5× a Boolean LUT per slot while doing ≈ 8× the bits: **a net ≈ 2× gain per bit, not 8×.**
+- Precision drives depth, and depth drives N and memory. That is the same structural wall seen for plain bootstrapping.
