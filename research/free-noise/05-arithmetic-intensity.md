@@ -74,6 +74,6 @@ Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't inc
 | 128 | 109× | **30×** |
 
 - PS cuts the number of ct×ct multiplications from d to ≈ 2√d. The rest are plaintext-scalar mul-adds, which are cheap and need no relinearization.
-- The overhead **falls with degree**, toward a few × for large d once the giant steps are done as a tree (lower depth, fewer refreshes; not modeled yet).
+- The overhead **falls with degree**, with degree. Modeled with tree-combined giant steps: **48× (d = 32), 33× (128), 18× (512), 8.6× (2048).** The tree form is no better than linear PS at d = 128, but it keeps depth logarithmic, so it is the one to use at large d. The cost is dominated by the d plaintext mul-adds plus O(√d) relin+refresh.
 - So "polynomial approximation of non-polynomial functions" (activations, exp, division by Newton iteration) is **not** stuck at the ≈ 100× chain rate. A compiler that rewrites sequential chains into PS / tree form recovers ≈ 2–4×.
 - **This is the second compiler pass the runtime needs**, after lazy relinearization.

@@ -99,3 +99,35 @@ if __name__ == '__main__':
             f, n = run(prog)
             node_d = 2 * d * 1.7
             print(f"deg {d:4d} {name:20s} fhe={f:8.1f} ns/elem  vs Node Horner ({node_d:.0f} ns) = {f / node_d:6.1f}x")
+
+def ps_tree(d):
+    """PS with baby steps x^1..x^k and giant steps combined as a balanced tree:
+    blocks B_0..B_{m-1}; level t pairs (B_{2i} + B_{2i+1} * Y_t) with Y_t = (x^k)^(2^t)."""
+    import math
+    k = max(1, int(math.isqrt(d))); m = (d + 1 + k - 1) // k
+    p = [('x1', 'in')]
+    for i in range(2, k + 1): p.append(('x%d' % i, 'mul', 'x%d' % (i // 2), 'x%d' % (i - i // 2)))
+    blocks = []
+    for j in range(m):
+        acc = None
+        for i in range(1, k):
+            t = 'b%d_%d' % (j, i); p.append((t, 'mulc', 'x%d' % i))
+            if acc is None: acc = t
+            else: p.append((t + 's', 'add', acc, t)); acc = t + 's'
+        blocks.append(acc or 'x1')
+    Y, t = 'x%d' % k, 0
+    while len(blocks) > 1:
+        nb = []
+        for i in range(0, len(blocks), 2):
+            if i + 1 < len(blocks):
+                g = 'T%d_%d' % (t, i); p += [(g, 'mul', blocks[i + 1], Y), (g + 'a', 'add', g, blocks[i])]; nb.append(g + 'a')
+            else: nb.append(blocks[i])
+        blocks = nb
+        if len(blocks) > 1: p.append(('Y%d' % (t + 1), 'mul', Y, Y)); Y = 'Y%d' % (t + 1)
+        t += 1
+    return p
+
+if __name__ == '__main__':
+    for d in (32, 128, 512, 2048):
+        f, _ = run(ps_tree(d)); node_d = 2 * d * 1.7
+        print(f"deg {d:5d} PS-tree fhe={f:9.1f} ns/elem  vs Node Horner = {f / node_d:5.1f}x")
