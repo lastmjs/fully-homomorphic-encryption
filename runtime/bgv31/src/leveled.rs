@@ -23,13 +23,13 @@ fn aut_coeffs(a: &[i64], g: usize) -> Vec<i64> {
 }
 pub struct LCtx {
     pub qs: Vec<u32>, // q_0..q_{L-1}
-    pub p: u32,       // special prime
-    plans: Vec<Plan>, // L + 1 plans; the last is P's
+    pub pp: Vec<u32>, // special primes (P = their product; alpha of them)
+    plans: Vec<Plan>, // L + alpha plans; the last alpha are P's
     tplan: Plan,
     s: Vec<Vec<u32>>,   // secret in NTT form per modulus (L + 1)
     s2: Vec<Vec<u32>>,  // s^2 (decryption of 3-part ciphertexts)
-    spow: Vec<Vec<Vec<u32>>>, // s^k, k = 0..=MAXP-1, per modulus (decryption of relin-free ciphertexts)
-    ms: Vec<M>,         // arithmetic per modulus (L + 1)
+    spow: Vec<Vec<Vec<u32>>>, // s^k, k = 0..=MAXP-1, per ciphertext modulus (decryption of relin-free ciphertexts)
+    ms: Vec<M>,         // arithmetic per modulus (L + alpha)
     sk: Vec<i8>,        // secret, coefficient form (export)
     pub keyless: bool,  // server-side context (no secret)
     perms: std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<u32>>>>, // automorphism slot maps
@@ -40,7 +40,8 @@ impl Drop for LCtx { fn drop(&mut self) {
     for k in self.spow.iter_mut() { for v in k.iter_mut() { for z in v.iter_mut() { unsafe { std::ptr::write_volatile(z, 0) } } } }
     for z in self.sk.iter_mut() { unsafe { std::ptr::write_volatile(z, 0) } } } }
 /// Key-switching key for s^2: per digit i, (b_i, a_i) over the L + 1 moduli, stored times R (Montgomery).
-pub struct Evk { b: Vec<Vec<Vec<u32>>>, a: Vec<Vec<Vec<u32>>> }
+pub struct Evk { b: Vec<Vec<Vec<u32>>>, a: Vec<Vec<Vec<u32>>>, alpha: usize } // [digit][modulus][coeff]
+#[derive(Clone)]
 pub struct LCt {
     pub parts: Vec<Vec<Vec<u32>>>, // parts x limbs x N, NTT form; limbs = level
     pub fac: u32,                  // decrypts to fac * m (mod t)
@@ -71,20 +72,28 @@ impl LCtx {
     pub fn new(levels: usize) -> LCtx { let mut rng = Rng::new(); let sk: Vec<i8> = (0..N).map(|_| rng.ternary() as i8).collect(); Self::with_secret(levels, sk) }
     fn with_secret(levels: usize, sk: Vec<i8>) -> LCtx {
         let step = 2 * N as u64; let mut ps = vec![]; let mut p = ((1u64 << 31) / step) * step + 1;
-        while ps.len() < levels + 1 { p -= step; if is_prime(p) { ps.push(p as u32) } }
+        let alpha = Self::alpha(levels);
+        while ps.len() < levels + alpha { p -= step; if is_prime(p) { ps.push(p as u32) } }
         let plans: Vec<Plan> = ps.iter().map(|&q| Plan::try_new(N, q).unwrap()).collect();
         let rng = Rng::new();
         let sc: Vec<i64> = sk.iter().map(|&x| x as i64).collect();
-        let mut c = LCtx { qs: ps[..levels].to_vec(), p: ps[levels], plans, tplan: Plan::try_new(N, T).unwrap(), s: vec![], s2: vec![], spow: vec![], ms: ps.iter().map(|&q| M::new(q)).collect(), sk, keyless: false, perms: Default::default(), rng };
-        c.s = (0..=levels).map(|j| c.ntt_of(&sc, j)).collect();
-        c.s2 = (0..=levels).map(|j| { let q = c.modulus(j); c.s[j].iter().map(|&x| mm(x, x, q)).collect() }).collect();
-        let mut spow = vec![(0..=levels).map(|_| vec![1u32; N]).collect::<Vec<Vec<u32>>>()];
-        for k in 1..MAXP { let prev = &spow[k - 1]; let nx = (0..=levels).map(|j| { let q = c.modulus(j); (0..N).map(|i| mm(prev[j][i], c.s[j][i], q)).collect() }).collect(); spow.push(nx); }
+        let mut c = LCtx { qs: ps[..levels].to_vec(), pp: ps[levels..].to_vec(), plans, tplan: Plan::try_new(N, T).unwrap(), s: vec![], s2: vec![], spow: vec![], ms: ps.iter().map(|&q| M::new(q)).collect(), sk, keyless: false, perms: Default::default(), rng };
+        c.s = (0..c.nmod()).map(|j| c.ntt_of(&sc, j)).collect();
+        c.s2 = (0..levels).map(|j| { let q = c.modulus(j); c.s[j].iter().map(|&x| mm(x, x, q)).collect() }).collect();
+        let mut spow = vec![(0..levels).map(|_| vec![1u32; N]).collect::<Vec<Vec<u32>>>()];
+        for k in 1..MAXP { let prev = &spow[k - 1]; let nx = (0..levels).map(|j| { let q = c.modulus(j); (0..N).map(|i| mm(prev[j][i], c.s[j][i], q)).collect() }).collect(); spow.push(nx); }
         c.spow = spow;
         c
     }
     pub fn levels(&self) -> usize { self.qs.len() }
-    fn modulus(&self, j: usize) -> u32 { if j < self.qs.len() { self.qs[j] } else { self.p } }
+    fn modulus(&self, j: usize) -> u32 { if j < self.qs.len() { self.qs[j] } else { self.pp[j - self.qs.len()] } }
+    /// Number of moduli: L ciphertext primes + alpha special primes.
+    fn nmod(&self) -> usize { self.qs.len() + self.pp.len() }
+    /// Key-switching digit size (primes per digit) = number of special primes. One digit when L + L primes fit
+    /// the 14-prime budget (31 * 14 = 434 <= 438 bits for 128-bit security at N = 2^14), else as many as fit.
+    pub fn alpha(levels: usize) -> usize { levels.min(14usize.saturating_sub(levels)).max(1) }
+    /// Number of key-switching digits.
+    pub fn digits(&self) -> usize { self.qs.len().div_ceil(self.pp.len()) }
     /// NTT of an integer polynomial reduced mod modulus j (j = L is P).
     fn ntt_of(&self, v: &[i64], j: usize) -> Vec<u32> { let q = self.modulus(j) as i64; let mut p: Vec<u32> = v.iter().map(|&x| x.rem_euclid(q) as u32).collect(); self.plans[j].fwd(&mut p); p }
     fn intt(&self, v: &[u32], j: usize) -> Vec<u32> { let mut p = v.to_vec(); self.plans[j].inv(&mut p); self.plans[j].normalize(&mut p); p }
@@ -104,19 +113,23 @@ impl LCtx {
     /// Key-switching key for s^2 -> s (generated by the key holder, sent to the server).
     pub fn evk(&mut self) -> Evk { let t = self.s2.clone(); self.ksk(&t) }
     /// Key-switching key from target secret `tgt` (NTT form, every modulus incl. P) to s.
+    /// Digit g (primes g*alpha .. min((g+1)*alpha, L)) encrypts P * 1_g * tgt under s: its gadget is P mod each
+    /// prime of the group and 0 mod every other prime (and mod P), so sum_g d_g * gadget_g = P * c for any
+    /// digits d_g = c mod the group's primes (the basis-conversion overflow u * Q_g vanishes mod QP).
     fn ksk(&mut self, tgt: &[Vec<u32>]) -> Evk {
-        let l = self.levels(); let (mut bs, mut as_) = (vec![], vec![]);
-        for i in 0..l {
+        let (l, al) = (self.levels(), self.pp.len()); let (mut bs, mut as_) = (vec![], vec![]);
+        for g in 0..self.digits() {
             let e: Vec<i64> = (0..N).map(|_| T as i64 * self.rng.cbd()).collect();
             let (mut b, mut a) = (vec![], vec![]);
-            for j in 0..=l { let q = self.modulus(j); let aj: Vec<u32> = (0..N).map(|_| self.rng.below(q)).collect(); let ej = self.ntt_of(&e, j);
-                let pm = mm((self.p as u64 % q as u64) as u32, inv(N as u64, q as u64) as u32, q); // P N^-1: digits are N [c2]_{q_i}
-                let r = ((1u64 << 32) % q as u64) as u32; // store b, a times R so relin needs one Montgomery step
-                b.push((0..N).map(|k| { let mut v = sb(ej[k], mm(aj[k], self.s[j][k], q), q); if j == i { v = ad(v, mm(pm, tgt[j][k], q), q) } mm(v, r, q) }).collect());
+            for j in 0..self.nmod() { let q = self.modulus(j); let aj: Vec<u32> = (0..N).map(|_| self.rng.below(q)).collect(); let ej = self.ntt_of(&e, j);
+                let ing = j < l && j / al == g;
+                let pm = self.pp.iter().fold(1u32, |acc, &p| mm(acc, (p as u64 % q as u64) as u32, q)); // P mod q
+                let r = ((1u64 << 32) % q as u64) as u32; // store b, a times R so key switching needs one Montgomery step
+                b.push((0..N).map(|k| { let mut v = sb(ej[k], mm(aj[k], self.s[j][k], q), q); if ing { v = ad(v, mm(pm, tgt[j][k], q), q) } mm(v, r, q) }).collect());
                 a.push(aj.iter().map(|&v| mm(v, r, q)).collect()); }
             bs.push(b); as_.push(a);
         }
-        Evk { b: bs, a: as_ }
+        Evk { b: bs, a: as_, alpha: al }
     }
     pub fn decrypt(&self, c: &LCt) -> Vec<i64> {
         let l = c.level(); let qs = &self.qs[..l];
@@ -226,9 +239,9 @@ impl LCtx {
         let np = xs.iter().map(|x| x.parts.len()).max().unwrap();
         // operands above `lo` are rescaled for free before switching; one already at `lo` with another factor is
         // scaled there (noise x k, k < t: rare, e.g. mixing a product result with a fresh input at the same level)
-        let conv: Vec<LCt> = xs.iter().map(|x| self.to_level_fac(x, lo, f).unwrap_or_else(|| {
+        let conv: Vec<std::borrow::Cow<LCt>> = xs.iter().map(|x| self.to_level_fac(x, lo, f).unwrap_or_else(|| {
             let k = mm(f, tinv(x.fac as u64), T); let k = if k > T / 2 { k as i64 - T as i64 } else { k as i64 };
-            let mut d = self.mul_const(x, k); d.fac = f; d })).collect();
+            let mut d = self.mul_const(x, k); d.fac = f; std::borrow::Cow::Owned(d) })).collect();
         let parts = (0..np).step_by(2).fold(vec![vec![]; np], |mut acc, k0| {
             for j in 0..lo { let m = self.ms[j]; let r3 = (m.r2 as u128 * ((1u128 << 32) % m.q as u128) % m.q as u128) as u64;
                 let (mut o0, mut o1) = (vec![0u64; N], vec![0u64; N]); let zero = vec![0u32; N];
@@ -309,12 +322,13 @@ impl LCtx {
     pub fn lut(&self, x: &LCt, lo: i64, values: &[i64], k: &Evk) -> LCt { self.poly(x, &Self::interpolate(lo, values), k) }
     /// x brought to `lvl` with message factor `fac`: scaled before being switched down (no extra noise);
     /// None if it is already at `lvl` with another factor (scaling there would multiply its noise).
-    fn to_level_fac(&self, x: &LCt, lvl: usize, fac: u32) -> Option<LCt> {
+    fn to_level_fac<'a>(&self, x: &'a LCt, lvl: usize, fac: u32) -> Option<std::borrow::Cow<'a, LCt>> {
+        use std::borrow::Cow;
         if x.level() < lvl { return None }
-        if x.level() == lvl { return if x.fac == fac { Some(x.clone_ct()) } else { None } }
+        if x.level() == lvl { return if x.fac == fac { Some(Cow::Borrowed(x)) } else { None } }
         let mut f = x.fac; for j in lvl..x.level() { f = mm(f, tinv(self.qs[j] as u64), T) }
-        let k = mm(fac, tinv(f as u64), T); let mut h = if k == 1 { x.clone_ct() } else { self.mul_const(x, ctr(k)) }; h.fac = mm(x.fac, k, T);
-        while h.level() > lvl { h = self.mod_switch(&h) } Some(h)
+        let k = mm(fac, tinv(f as u64), T); let mut h = if k == 1 { self.mod_switch(x) } else { let mut v = self.mul_const(x, ctr(k)); v.fac = mm(x.fac, k, T); self.mod_switch(&v) };
+        while h.level() > lvl { h = self.mod_switch(&h) } Some(Cow::Owned(h))
     }
     /// sum_i x_i y_i with ONE relinearization and one mod switch (lazy relin): the 3-part tensor products
     /// are summed first. Operands are brought to the lowest level among them; equal-level operands with a
@@ -327,12 +341,13 @@ impl LCtx {
         // Every product must carry one factor F. Per pair, the operand that is above `lo` absorbs the correction
         // for free (scaled before switching); only if both sit at `lo` with the wrong factors is one scaled there.
         let fo = mm(tf(xs[0]), tf(ys[0]), T);
-        let pairs: Vec<(LCt, LCt)> = xs.iter().zip(ys).map(|(x, y)| {
+        use std::borrow::Cow;
+        let pairs: Vec<(Cow<LCt>, Cow<LCt>)> = xs.iter().zip(ys).map(|(x, y)| {
             let (fxi, fyi) = (tf(x), tf(y));
             if let Some(a) = self.to_level_fac(x, lo, mm(fo, tinv(fyi as u64), T)) { return (a, self.to_level_fac(y, lo, fyi).unwrap()) }
             if let Some(b) = self.to_level_fac(y, lo, mm(fo, tinv(fxi as u64), T)) { return (self.to_level_fac(x, lo, fxi).unwrap(), b) }
             let a = self.to_level_fac(x, lo, fxi).unwrap(); let kk = mm(fo, tinv(mm(fxi, fyi, T) as u64), T);
-            let mut a2 = self.mul_const(&a, ctr(kk)); a2.fac = mm(fxi, kk, T); (a2, self.to_level_fac(y, lo, fyi).unwrap()) }).collect();
+            let mut a2 = self.mul_const(&a, ctr(kk)); a2.fac = mm(fxi, kk, T); (Cow::Owned(a2), self.to_level_fac(y, lo, fyi).unwrap()) }).collect();
         let parts: Vec<Vec<Vec<u32>>> = { let mut p = vec![vec![], vec![], vec![]];
             for j in 0..lo { let m = self.ms[j]; let (mut o0, mut o1, mut o2) = (vec![0u64; N], vec![0u64; N], vec![0u64; N]);
                 for (a, b) in &pairs { let (a0, a1, b0, b1) = (&a.parts[0][j], &a.parts[1][j], &b.parts[0][j], &b.parts[1][j]);
@@ -368,28 +383,48 @@ impl LCtx {
     /// Hybrid key switching of a polynomial d (NTT limbs, level l) under key k for s' -> s: returns (u0 + add0,
     /// u1 + add1) with u0 + u1 s = d s' + small noise.
     fn key_switch(&self, dpoly: &[Vec<u32>], k: &Evk, add0: Option<&[Vec<u32>]>, add1: Option<&[Vec<u32>]>) -> [Vec<Vec<u32>>; 2] {
-        let l = dpoly.len(); let pj = self.levels(); // P's index
-        let idx: Vec<usize> = (0..l).chain(std::iter::once(pj)).collect(); // moduli in use: q_0..q_{l-1}, P
+        let (l, lv, al) = (dpoly.len(), self.levels(), self.pp.len());
+        let idx: Vec<usize> = (0..l).chain(lv..lv + al).collect(); // moduli in use: q_0..q_{l-1}, then P's primes
         let mut acc0: Vec<Vec<u64>> = idx.iter().map(|_| vec![0u64; N]).collect(); let mut acc1 = acc0.clone(); // sums of < 2q terms
         let mut scratch = vec![0u32; N];
-        for i in 0..l {
-            // digit i = N [c2]_{q_i} (unnormalized inverse NTT; the evk carries N^-1). Any representative works
-            // as long as the same integer is used in every limb.
-            let mut d = dpoly[i].clone(); self.plans[i].inv(&mut d);
+        for g in 0..l.div_ceil(al) {
+            let grp: Vec<usize> = (g * al..((g + 1) * al).min(l)).collect();
+            // y_i = [c * N^-1 * Qhat_i^-1]_{q_i} from the unnormalized inverse NTT (N c); Qhat_i = prod of the other group primes
+            let ys: Vec<Vec<u32>> = grp.iter().map(|&i| { let q = self.qs[i]; let m = self.ms[i];
+                let qh = grp.iter().filter(|&&i2| i2 != i).fold(1u32, |a, &i2| mm(a, self.qs[i2] % q, q));
+                let w = mm(inv(N as u64, q as u64) as u32, inv(qh as u64, q as u64) as u32, q);
+                let _ = m; let mut d = dpoly[i].clone(); self.plans[i].inv(&mut d); scale_vec(&mut d, w, q); d }).collect();
             for (slot, &j) in idx.iter().enumerate() {
-                let (q, m) = (self.modulus(j), self.ms[j]);
-                let dn: &[u32] = if j == i {
-                    // NTT_i of d is N * c2 (mod q_i): scale the stored limb instead of transforming back
-                    let nq = (N as u64 % q as u64) as u32; for (o, &z) in scratch.iter_mut().zip(&dpoly[i]) { *o = m.mul(z, nq) } &scratch
-                } else {
-                    for (o, &z) in scratch.iter_mut().zip(&d) { *o = if z >= q { z - q } else { z } } // z < 2^32 ... see note: inv output < 2^31 < 2q
-                    self.plans[j].fwd(&mut scratch); &scratch };
-                mac2(&mut acc0[slot], &mut acc1[slot], dn, &k.b[i][j], &k.a[i][j], m);
+                let m = self.ms[j];
+                let dn: &[u32] = if grp.contains(&j) { &dpoly[j] } else {
+                    // d mod p_j = sum_i y_i * Qhat_i (mod p_j): exact integer up to a multiple of Q_g (cancels, see ksk)
+                    let p = self.modulus(j); let mut a64 = vec![0u64; N];
+                    for (t, &i) in grp.iter().enumerate() { let qh = grp.iter().filter(|&&i2| i2 != i).fold(1u32, |a, &i2| mm(a, self.qs[i2] % p, p));
+                        let cr = mm(qh, ((1u64 << 32) % p as u64) as u32, p) as u64; // * R: mont below removes it
+                        mac_c(&mut a64, &ys[t], cr, m) }
+                    scratch = reduce_u64(&a64, m); self.plans[j].fwd(&mut scratch); &scratch };
+                mac2(&mut acc0[slot], &mut acc1[slot], dn, &k.b[g][j], &k.a[g][j], m);
             }
         }
-        // acc has limbs [q_0..q_{l-1}, P]; div_round expects the divisor's limb at its modulus index
-        let full = |acc: Vec<Vec<u64>>| -> Vec<Vec<u32>> { let mut v = vec![vec![]; pj + 1]; for (slot, &j) in idx.iter().enumerate() { v[j] = reduce_u64(&acc[slot], self.ms[j]) } v };
-        [self.div_round_add(&full(acc0), l, pj, add0), self.div_round_add(&full(acc1), l, pj, add1)]
+        let red = |acc: Vec<Vec<u64>>| -> Vec<Vec<u32>> { acc.iter().enumerate().map(|(slot, a)| reduce_u64(a, self.ms[idx[slot]])).collect() };
+        let (r0, r1) = (red(acc0), red(acc1));
+        [self.mod_down_p(&r0, l, add0), self.mod_down_p(&r1, l, add1)]
+    }
+    /// (x - t r) / P per ciphertext limb (+ addend), r = [t^-1 x]_P by basis conversion from P's primes: the
+    /// conversion overflow v P only adds t v (a multiple of t: noise, not message). x: limbs [q_0..q_{l-1}, P's].
+    fn mod_down_p(&self, x: &[Vec<u32>], l: usize, add: Option<&[Vec<u32>]>) -> Vec<Vec<u32>> {
+        let (lv, al) = (self.levels(), self.pp.len());
+        let rs: Vec<Vec<u32>> = (0..al).map(|i| { let (j, p) = (lv + i, self.pp[i]); let m = self.ms[j];
+            let ph = self.pp.iter().enumerate().filter(|&(i2, _)| i2 != i).fold(1u32, |a, (_, &p2)| mm(a, p2 % p, p));
+            let w = mm(mm(inv(N as u64, p as u64) as u32, inv(T as u64 % p as u64, p as u64) as u32, p), inv(ph as u64, p as u64) as u32, p);
+            let _ = m; let mut d = x[l + i].clone(); self.plans[j].inv(&mut d); scale_vec(&mut d, w, p); d }).collect();
+        (0..l).map(|j| { let (m, q) = (self.ms[j], self.qs[j]);
+            let mut a64 = vec![0u64; N];
+            for i in 0..al { let ph = self.pp.iter().enumerate().filter(|&(i2, _)| i2 != i).fold(1u32, |a, (_, &p2)| mm(a, p2 % q, q));
+                let cr = mm(ph, ((1u64 << 32) % q as u64) as u32, q) as u64; mac_c(&mut a64, &rs[i], cr, m) }
+            let mut rt = reduce_u64(&a64, m); self.plans[j].fwd(&mut rt);
+            let pinv = inv(self.pp.iter().fold(1u32, |a, &p| mm(a, p % q, q)) as u64, q as u64) as u32; let tpinv = mm(T % q, pinv, q);
+            lincomb(add.map(|c| &c[j][..]), &x[j], pinv, &rt, tpinv, q) }).collect()
     }
     /// Slot permutation of the automorphism X -> X^g on NTT form at modulus index j (cached; public).
     fn aut_perm(&self, g: usize, j: usize) -> std::sync::Arc<Vec<u32>> {
@@ -410,7 +445,7 @@ impl LCtx {
     pub fn galois_key(&mut self, g: usize) -> Evk {
         assert!(g % 2 == 1 && g < 2 * N && !self.keyless);
         let sc: Vec<i64> = self.sk.iter().map(|&x| x as i64).collect(); let sg = aut_coeffs(&sc, g);
-        let tgt: Vec<Vec<u32>> = (0..=self.levels()).map(|j| self.ntt_of(&sg, j)).collect(); self.ksk(&tgt)
+        let tgt: Vec<Vec<u32>> = (0..self.levels()).map(|j| self.ntt_of(&sg, j)).collect(); self.ksk(&tgt)
     }
     /// The Galois elements sum_slots needs: 3^(2^i) mod 2N for i < log2(N) - 1, then 2N - 1.
     pub fn sum_elements() -> Vec<usize> { let mut v = vec![]; let mut g = 3usize; for _ in 0..(N.trailing_zeros() - 1) { v.push(g); g = g * g % (2 * N) } v.push(2 * N - 1); v }
@@ -469,6 +504,46 @@ unsafe fn mac2_avx2(o0: &mut [u64], o1: &mut [u64], d: &[u32], b: &[u32], a: &[u
         _mm256_storeu_si256(p0, _mm256_add_epi64(_mm256_loadu_si256(p0), mont!(dv, bv)));
         _mm256_storeu_si256(p1, _mm256_add_epi64(_mm256_loadu_si256(p1), mont!(dv, av)));
         i += 4;
+    }
+    i
+}
+
+/// acc += mont(y * c) for a broadcast constant c < q (u64 accumulators; each term < 2q).
+fn mac_c(acc: &mut [u64], y: &[u32], c: u64, m: M) {
+    let n = y.len(); let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") { i = unsafe { mac_c_avx2(acc, y, c, m) } }
+    while i < n { acc[i] += m.mont(y[i] as u64 * c); i += 1 }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mac_c_avx2(acc: &mut [u64], y: &[u32], c: u64, m: M) -> usize {
+    use std::arch::x86_64::*;
+    let (qv, qnv, cv) = (_mm256_set1_epi64x(m.q as i64), _mm256_set1_epi64x(m.qn as i64), _mm256_set1_epi64x(c as i64)); let n = y.len(); let mut i = 0;
+    while i + 4 <= n {
+        let yv = _mm256_cvtepu32_epi64(_mm_loadu_si128(y.as_ptr().add(i) as *const __m128i));
+        let p = _mm256_mul_epu32(yv, cv); let k = _mm256_mul_epu32(p, qnv); let r = _mm256_srli_epi64(_mm256_add_epi64(p, _mm256_mul_epu32(k, qv)), 32);
+        let a = acc.as_mut_ptr().add(i) as *mut __m256i; _mm256_storeu_si256(a, _mm256_add_epi64(_mm256_loadu_si256(a), r)); i += 4;
+    }
+    i
+}
+/// v := v * w mod q in place (Shoup; inputs < 2^32, outputs in [0, q)).
+fn scale_vec(v: &mut [u32], w: u32, q: u32) {
+    let sh = (((w as u64) << 32) / q as u64) as u32; let n = v.len(); let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") { i = unsafe { scale_vec_avx2(v, w, sh, q) } }
+    while i < n { let x = v[i] as u64; let r = x * w as u64 - ((x * sh as u64) >> 32) * q as u64; v[i] = (if r >= q as u64 { r - q as u64 } else { r }) as u32; i += 1 }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scale_vec_avx2(v: &mut [u32], w: u32, sh: u32, q: u32) -> usize {
+    use std::arch::x86_64::*;
+    let (qv, wv, sv) = (_mm256_set1_epi32(q as i32), _mm256_set1_epi32(w as i32), _mm256_set1_epi32(sh as i32)); let n = v.len(); let mut i = 0;
+    while i + 8 <= n {
+        let p = v.as_mut_ptr().add(i) as *mut __m256i; let x = _mm256_loadu_si256(p);
+        let he = _mm256_srli_epi64(_mm256_mul_epu32(x, sv), 32); let ho = _mm256_mul_epu32(_mm256_srli_epi64(x, 32), sv);
+        let hi = _mm256_blend_epi32(he, ho, 0b1010_1010); let r = _mm256_sub_epi32(_mm256_mullo_epi32(x, wv), _mm256_mullo_epi32(hi, qv));
+        _mm256_storeu_si256(p, _mm256_min_epu32(r, _mm256_sub_epi32(r, qv))); i += 8;
     }
     i
 }
@@ -544,6 +619,9 @@ mod tests {
                 let acc: Vec<u64> = (0..n).map(|i| o0[i] * 3 + i as u64).collect(); let r = reduce_u64(&acc, m);
                 for i in 0..n { assert_eq!(r[i] as u64, acc[i] % q as u64) }
                 let (w1, w2) = (rng.below(q), rng.below(q));
+                let mut a2 = vec![9u64; n]; mac_c(&mut a2, &d, b[0] as u64, m); for i in 0..n { assert_eq!(a2[i], 9 + m.mont(d[i] as u64 * b[0] as u64)) }
+                let mut sv: Vec<u32> = d.iter().map(|&z| z.wrapping_mul(3)).collect(); let orig = sv.clone(); scale_vec(&mut sv, b[1], q);
+                for i in 0..n { assert_eq!(sv[i] as u64, orig[i] as u64 * b[1] as u64 % q as u64) }
                 for cc in [None, Some(&c[..])] { let r = lincomb(cc, &a, w1, &e, w2, q);
                     for i in 0..n { let want = ((cc.map_or(0, |c| c[i] as u64) + a[i] as u64 * w1 as u64 % q as u64 + q as u64 - e[i] as u64 * w2 as u64 % q as u64) % q as u64) as u32; assert_eq!(r[i], want) } }
             } }
@@ -705,7 +783,8 @@ mod tests {
 
 // ---------------- serialization and C ABI (lbgv_*) ----------------
 // Ciphertext "BGL1": N u32, T u32, level u32, parts u32, fac u32, then parts * level * N u32 (NTT form).
-// Evaluation key "BGE1": N, T, levels u32, then for each digit i < levels: b (levels + 1 limbs) and a (levels + 1 limbs).
+// Evaluation key "BGE2": N, T, levels, alpha u32, then for each digit g < ceil(levels / alpha): b and a, each
+// levels + alpha limbs (ciphertext primes then special primes).
 // The moduli are fixed by (levels) and the build, so both sides recompute them; values are range-checked on load.
 impl LCt {
     pub fn clone_ct(&self) -> LCt { LCt { parts: self.parts.clone(), fac: self.fac } }
@@ -727,19 +806,20 @@ impl LCt {
 }
 impl Evk {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut o = vec![]; o.extend_from_slice(b"BGE1"); for v in [N as u32, T, self.b.len() as u32] { o.extend_from_slice(&v.to_le_bytes()) }
+        let lv = self.b[0].len() - self.alpha; let mut o = vec![]; o.extend_from_slice(b"BGE2"); for v in [N as u32, T, lv as u32, self.alpha as u32] { o.extend_from_slice(&v.to_le_bytes()) }
         for (b, a) in self.b.iter().zip(&self.a) { for limb in b.iter().chain(a) { for &z in limb { o.extend_from_slice(&z.to_le_bytes()) } } } o
     }
     pub fn from_bytes(b: &[u8], ctx: &LCtx) -> Option<Evk> {
         let rd = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
         let l = ctx.levels();
-        if b.get(0..4)? != b"BGE1" || rd(4)? as usize != N || rd(8)? != T || rd(12)? as usize != l || b.len() != 16 + l * 2 * (l + 1) * N * 4 { return None }
-        let mut pos = 16; let (mut bs, mut as_) = (vec![], vec![]);
-        for _ in 0..l { let mut two = vec![];
-            for _ in 0..2 { let mut limbs = vec![]; for j in 0..=l { let q = ctx.modulus(j); let mut v = Vec::with_capacity(N);
+        let (al, dg, nm) = (ctx.pp.len(), ctx.digits(), ctx.nmod());
+        if b.get(0..4)? != b"BGE2" || rd(4)? as usize != N || rd(8)? != T || rd(12)? as usize != l || rd(16)? as usize != al || b.len() != 20 + dg * 2 * nm * N * 4 { return None }
+        let mut pos = 20; let (mut bs, mut as_) = (vec![], vec![]);
+        for _ in 0..dg { let mut two = vec![];
+            for _ in 0..2 { let mut limbs = vec![]; for j in 0..nm { let q = ctx.modulus(j); let mut v = Vec::with_capacity(N);
                 for _ in 0..N { let z = rd(pos)?; pos += 4; if z >= q { return None } v.push(z) } limbs.push(v) } two.push(limbs) }
             as_.push(two.pop().unwrap()); bs.push(two.pop().unwrap()); }
-        Some(Evk { b: bs, a: as_ })
+        Some(Evk { b: bs, a: as_, alpha: al })
     }
 }
 impl GKeys {
@@ -791,7 +871,7 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
 /// switched down to the lower one's level first; returns null at level 1 or for non-2-part operands.
 #[no_mangle] pub unsafe extern "C" fn lbgv_mul(c: *const LCtx, x: *const LCt, y: *const LCt, e: *const Evk) -> *mut LCt {
     if c.is_null() || x.is_null() || y.is_null() || e.is_null() { return std::ptr::null_mut() }
-    let (x, y, c) = (&*x, &*y, &*c); if x.level().min(y.level()) < 2 || x.parts.len() != 2 || y.parts.len() != 2 || (*e).b.len() != c.levels() { return std::ptr::null_mut() }
+    let (x, y, c) = (&*x, &*y, &*c); if x.level().min(y.level()) < 2 || x.parts.len() != 2 || y.parts.len() != 2 || (*e).b.len() != c.digits() { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || { let lo = x.level().min(y.level());
         let down = |v: &LCt| { let mut v = LCt { parts: v.parts.clone(), fac: v.fac }; while v.level() > lo { v = c.mod_switch(&v) } v };
         let (xs, ys); let (x, y) = if x.level() == y.level() { (x, y) } else { xs = down(x); ys = down(y); (&xs, &ys) };
@@ -805,7 +885,7 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
     if c.is_null() || xs.is_null() || ys.is_null() || e.is_null() || n == 0 || n > 1 << 20 { return std::ptr::null_mut() }
     let (xs, ys) = (lsl(xs, n), lsl(ys, n)); if xs.iter().chain(ys).any(|p| p.is_null()) { return std::ptr::null_mut() }
     let xs: Vec<&LCt> = xs.iter().map(|&p| &*p).collect(); let ys: Vec<&LCt> = ys.iter().map(|&p| &*p).collect(); let c = &*c;
-    if (*e).b.len() != c.levels() || xs.iter().chain(&ys).any(|v| v.parts.len() != 2 || v.level() < 2) { return std::ptr::null_mut() }
+    if (*e).b.len() != c.digits() || xs.iter().chain(&ys).any(|v| v.parts.len() != 2 || v.level() < 2) { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || Box::into_raw(Box::new(c.dot(&xs, &ys, &*e)))) }
 #[no_mangle] pub unsafe extern "C" fn lbgv_encode_plain(c: *const LCtx, d: *const i32, n: usize) -> *mut LPlain {
     if c.is_null() || n > N { return std::ptr::null_mut() } let m: Vec<i64> = lsl(d, n).iter().map(|&x| x as i64).collect();
@@ -830,11 +910,11 @@ fn out_bytes(v: Vec<u8>, len: *mut usize) -> *mut u8 { let b = v.into_boxed_slic
 #[no_mangle] pub unsafe extern "C" fn lbgv_free_galois(g: *mut GKeys) { if !g.is_null() { drop(Box::from_raw(g)) } }
 /// Every slot := the total of all slots (no level used).
 #[no_mangle] pub unsafe extern "C" fn lbgv_sum_slots(c: *const LCtx, x: *const LCt, g: *const GKeys) -> *mut LCt {
-    if c.is_null() || x.is_null() || g.is_null() || (*x).parts.len() != 2 || (*g).keys.iter().any(|k| k.1.b.len() != (*c).levels()) { return std::ptr::null_mut() }
+    if c.is_null() || x.is_null() || g.is_null() || (*x).parts.len() != 2 || (*g).keys.iter().any(|k| k.1.b.len() != (*c).digits()) { return std::ptr::null_mut() }
     lguard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).sum_slots(&*x, &*g)))) }
 /// sum_i c_i x^i (coefficients mod t); null if the depth does not fit the remaining levels.
 #[no_mangle] pub unsafe extern "C" fn lbgv_poly(c: *const LCtx, x: *const LCt, cs: *const i32, n: usize, e: *const Evk) -> *mut LCt {
-    if c.is_null() || x.is_null() || e.is_null() || n == 0 || n > 1025 || (*x).parts.len() != 2 || (*e).b.len() != (*c).levels() { return std::ptr::null_mut() }
+    if c.is_null() || x.is_null() || e.is_null() || n == 0 || n > 1025 || (*x).parts.len() != 2 || (*e).b.len() != (*c).digits() { return std::ptr::null_mut() }
     let cs: Vec<i64> = lsl(cs, n).iter().map(|&v| v as i64).collect(); let d = cs.iter().rposition(|&v| v.rem_euclid(T as i64) != 0).unwrap_or(0);
     let need = LCtx::poly_depth(d) + 1; // + 1 level left to decrypt
     if (*x).level() < need { return std::ptr::null_mut() }

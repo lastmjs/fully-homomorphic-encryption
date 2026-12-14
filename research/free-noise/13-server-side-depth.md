@@ -115,3 +115,23 @@ Cost: 30 ms per ciphertext at L = 3 and 67 ms at L = 6, against about 1 µs for 
 - **The `dot` fix this needed:** target the *product* factor. In each pair, the operand above the bottom level absorbs the factor correction for free. Per-side targets forced a short-pair scaling at the bottom level, which overflowed for degree 20.
 - Exact for every degree 0–20 with random coefficients.
 - The comparison example went from 8.0 to 4.0 µs per element (PS, then L = 8 → 7).
+
+## Grouped key-switching digits, 2026-12-14
+- **Design.** α = min(L, 14 − L) special primes make up P, and the digits are groups of α primes. The cap keeps 31·(L + α) ≤ 434 bits, inside the 438-bit bound for 128-bit security at N = 2^14.
+- **Mod-up and mod-down use approximate basis conversion, which BGV tolerates:**
+  - the mod-up overflow u·Q_g vanishes because the gadget is ≡ 0 mod every prime outside the group;
+  - the mod-down overflow v·P becomes t·v, a multiple of t, so it adds noise and leaves the message alone.
+- **Kernels:** AVX2 `mac_c` (accumulate y·c for a broadcast constant) and `scale_vec` (Shoup).
+- **Result, honestly:**
+  - relin is about 1.2–1.5× faster, more at high L (L = 10: 556 → about 400 ns/slot);
+  - the end-to-end examples didn't move measurably: the α² basis-conversion work eats much of the NTT saving;
+  - the clear win is **key size**:
+
+| | evk | Galois keys |
+|---|---|---|
+| L = 4 | 2.5 → 1.0 MiB | 14 MiB |
+| L = 7 | ≈ 7 → 1.8 MiB | 24.5 MiB |
+| L = 10 | 5.3 MiB | 73.5 MiB |
+
+- The evaluation-key format is now BGE2 (it carries α).
+- Also fixed: `dot` and `dot_plain` cloned every operand already at the right level (now `Cow`).
