@@ -127,3 +127,17 @@ The noise after each product, relinearization and switch grows with t, and above
 Wide fuzzing (inputs up to ~1500 values, 14 seeds): 133/140 exact (before: 34/40 at t = 65537), 7 refused for values beyond ±393216, none wrong. One bug the fuzzer found: `Math.min(...vals)` over a ~330k-value domain overflowed the stack.
 
 **Beyond 2^19:** CRT over two plans works for ring operations only. Comparisons and tables need the value itself, so they would need digit arithmetic with carries.
+
+## Upload size
+
+Measured on the premium app (3 inputs, 16384 rows, one segment, L5): the client uploads **21.9 MB**, about 1.3 KB per row, against 12 bytes of plaintext. The server computes for about 28 ms. Over a 40 Mbit/s home uplink the upload alone takes about 4 s, so for a remote deployment upload, not server time, is the bottleneck.
+
+- **Size of one ciphertext:** seeded (BGS1), so L × 16384 × 4 bytes = 20·L bytes per row per ciphertext.
+- **Number of ciphertexts:** one per indicator of each one-hot digit. Compact one-hot inputs (k − 1 parts, with the server rebuilding the last as 1 − Σ) are now the default. That cut the premium upload from 76 to 70 ciphertexts.
+- **Tried: charging uploads in the cost model (wide LUTs over raw values instead of digits):** fewer ciphertexts but L5 → L11, because deep LUTs raise every ciphertext's limb count. Upload 29.6 MB (larger), server 12× slower. Rejected: digits are the better choice even counting bandwidth.
+- **Smaller radix:** no effect yet, because the 3-digit limit on nested tables raises the base back to ~15 for 12-bit inputs.
+
+Open directions:
+- **Transciphering** (the client sends values masked by a keystream over F_t; the server evaluates the cipher homomorphically). The upload is then about plaintext size, but it costs depth and server time. Ciphers designed for F_65537 exist (PASTA family); their affine layers are heavy (dense matrices).
+- **Binary or radix-4 digits** with more than 3 digits: an n-bit input then costs n ciphertexts instead of ~15·n/4.
+- **Inputs that are only ever compared with constants:** comparisons need only the client's digit indicators of the top digits.
