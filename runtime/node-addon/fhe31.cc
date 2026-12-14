@@ -200,7 +200,8 @@ static LCtx* lctx(napi_env env, napi_value v) { return argT<LCtx>(env, v, &LCTX_
 // Async variants (lXxxAsync -> Promise): the Rust call runs on the libuv pool (UV_THREADPOOL_SIZE threads), so
 // independent operations of a plan run concurrently. Every JS wrapper the call reads is referenced until it ends.
 struct Job { napi_async_work work; napi_deferred def; std::function<LCt*()> fn; LCt* res = nullptr; std::vector<napi_ref> refs; };
-static void jobExec(napi_env, void* d) { auto* j = static_cast<Job*>(d); j->res = j->fn(); }
+extern "C" void lbgv_job(bool);
+static void jobExec(napi_env, void* d) { auto* j = static_cast<Job*>(d); lbgv_job(true); j->res = j->fn(); lbgv_job(false); }
 static void jobDone(napi_env env, napi_status, void* d) { auto* j = static_cast<Job*>(d);
     for (auto r : j->refs) napi_delete_reference(env, r);
     if (j->res) { napi_value v; if (napi_create_external(env, j->res, finLCt, reinterpret_cast<void*>(size_t(lbgv_parts(j->res)) * lbgv_level(j->res) * LN * 4), &v) == napi_ok) {

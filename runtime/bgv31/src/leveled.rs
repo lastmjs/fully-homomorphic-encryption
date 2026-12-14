@@ -46,9 +46,16 @@ pub struct Evk { b: Vec<Vec<Vec<u32>>>, a: Vec<Vec<Vec<u32>>>, alpha: usize, t: 
 /// Worker threads for the per-limb loops: FHE_THREADS (default 1, i.e. sequential), set once per process.
 /// With 1 (the default) no pool is made and loops run sequentially, so concurrent callers (async calls on the
 /// libuv pool) never queue behind one rayon worker.
-fn par() -> bool { static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn pool() -> bool { static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *P.get_or_init(|| { let n = std::env::var("FHE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 256);
         n > 1 && rayon::ThreadPoolBuilder::new().num_threads(n).build_global().is_ok() }) }
+/// Jobs running now on the caller's own threads (the Node binding counts its async jobs). With FHE_ADAPTIVE set,
+/// per-limb loops use the pool only while at most one job runs (the serial tail of a program), so they never
+/// compete with a busy libuv pool.
+static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[no_mangle] pub extern "C" fn lbgv_job(begin: bool) { use std::sync::atomic::Ordering::Relaxed; if begin { INFLIGHT.fetch_add(1, Relaxed); } else { INFLIGHT.fetch_sub(1, Relaxed); } }
+fn adaptive() -> bool { static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *A.get_or_init(|| std::env::var("FHE_ADAPTIVE").map_or(false, |v| v != "0")) }
+fn par() -> bool { pool() && (!adaptive() || INFLIGHT.load(std::sync::atomic::Ordering::Relaxed) <= 1) }
 fn pmap<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> { use rayon::prelude::*; if par() { (0..n).into_par_iter().map(f).collect() } else { (0..n).map(f).collect() } }
 fn pjoin<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) { if par() { rayon::join(a, b) } else { (a(), b()) } }
 #[derive(Clone)]
@@ -315,6 +322,22 @@ impl LCtx {
         let used: Vec<usize> = (0..xs.len()).filter(|&i| ks[i].rem_euclid(self.t as i64) != 0).collect();
         let lo = used.iter().map(|&i| xs[i].level()).min().unwrap_or(fallback.level());
         if used.is_empty() { let mut z = fallback.clone_ct(); while z.level() > lo { z = self.mod_switch(&z) } let mut z = self.mul_const(&z, 0); z.fac = 1; return self.add_const(&z, c0) }
+        // operands at several levels: combine level by level from the top, switching the partial sum down once per level
+        // (scalars act before the switches, which divide their noise away)
+        if used.iter().any(|&i| xs[i].level() != lo) {
+            let hi = used.iter().map(|&i| xs[i].level()).max().unwrap(); let mut acc: Option<LCt> = None; let mut growth: i64 = 0;
+            for l in (lo..=hi).rev() {
+                let mut f = 1u32; for j in lo..l { f = mm(f, self.qs[j] % self.t, self.t) } // the factor at level l that becomes 1 at lo
+                let ops: Vec<(&LCt, i64)> = used.iter().filter(|&&i| xs[i].level() == l).map(|&i| (xs[i], ctr(mm(ks[i].rem_euclid(self.t as i64) as u32, mm(f, tinv(xs[i].fac as u64, self.t), self.t), self.t), self.t))).collect();
+                let mut g = if ops.is_empty() { None } else { Some(self.lin_raw(&ops, l, f)) };
+                if l == lo { growth = ops.iter().map(|o| o.1.abs()).sum::<i64>() + acc.is_some() as i64 }
+                if let Some(a) = acc.take() { g = Some(match g { Some(x) => self.add(&x, &a), None => a }) }
+                let x = g.unwrap(); acc = Some(if l > lo { self.mod_switch(&x) } else { x });
+            }
+            let a = acc.unwrap();
+            let a = if (switch && growth > 16 || growth > 1 << 12) && a.level() >= if a.parts.len() >= 3 { 3 } else { 2 } { self.mod_switch(&a) } else { a };
+            return self.add_const(&a, c0);
+        }
         // operands at level lo (switched down if needed); scalar per term = k_i / fac_i (target factor 1), centered
         use std::borrow::Cow;
         let sw: Vec<Cow<LCt>> = used.iter().map(|&i| { let mut v: Cow<LCt> = Cow::Borrowed(xs[i]); while v.level() > lo { v = Cow::Owned(self.mod_switch(&v)) } v }).collect();
@@ -334,6 +357,18 @@ impl LCtx {
         let growth: i64 = ops.iter().map(|o| o.1.abs()).sum();
         let a = if (switch && growth > 16 || growth > 1 << 12) && a.level() >= if a.parts.len() >= 3 { 3 } else { 2 } { self.mod_switch(&a) } else { a };
         self.add_const(&a, c0)
+    }
+    /// sum k_i x_i over operands all at level l, result factor `fac` (the scalars already include fac / fac_i)
+    fn lin_raw(&self, ops: &[(&LCt, i64)], l: usize, fac: u32) -> LCt {
+        let np = ops.iter().map(|o| o.0.parts.len()).max().unwrap();
+        let limbs: Vec<Vec<Vec<u32>>> = pmap(l, |j| { let m = self.ms[j]; let rmod = ((1u64 << 32) % m.q as u64) as u32;
+            let cs: Vec<u64> = ops.iter().map(|o| mm(o.1.rem_euclid(m.q as i64) as u32, rmod, m.q) as u64).collect();
+            (0..np).map(|pi| { let mut acc = vec![0u64; N];
+                for (o, &cr) in ops.iter().zip(&cs) { if let Some(p) = o.0.parts.get(pi) { mac_c(&mut acc, &p[j], cr, m) } }
+                reduce_u64(&acc, m) }).collect() });
+        let mut parts: Vec<Vec<Vec<u32>>> = vec![vec![]; np];
+        for l1 in limbs { for (pi, v) in l1.into_iter().enumerate() { parts[pi].push(v) } }
+        LCt { parts, fac }
     }
     /// Paterson-Stockmeyer split for degree d: baby step k (powers x..x^k) and m = ceil((d + 1) / k) blocks,
     /// minimizing relinearizations (k - 1) + (m - 2) + 1.
@@ -434,10 +469,10 @@ impl LCtx {
     /// (acc - t r) / d per limb (+ addend), with one lift + NTT of r per limb and two products per coefficient.
     fn div_round_add(&self, acc: &[Vec<u32>], l: usize, dj: usize, add: Option<&[Vec<u32>]>) -> Vec<Vec<u32>> {
         let d = self.modulus(dj); let mut raw = acc[dj].clone(); self.plans[dj].inv(&mut raw); let r = self.delta(&raw, dj);
-        (0..l).map(|j| { let (m, q) = (self.ms[j], self.qs[j]); let dinv = inv(d as u64, q as u64) as u32; let tdinv = mm(self.t % q, dinv, q);
+        pmap(l, |j| { let (m, q) = (self.ms[j], self.qs[j]); let dinv = inv(d as u64, q as u64) as u32; let tdinv = mm(self.t % q, dinv, q);
             let mut dl: Vec<u32> = r.iter().map(|&v| if v < 0 { (v + q as i64) as u32 } else { v as u32 }).collect(); // |r| <= d/2 < q
             self.plans[j].fwd(&mut dl);
-            let _ = m; lincomb(add.map(|c| &c[j][..]), &acc[j], dinv, &dl, tdinv, q) }).collect()
+            let _ = m; lincomb(add.map(|c| &c[j][..]), &acc[j], dinv, &dl, tdinv, q) })
     }
     /// Relinearize a 3-part ciphertext: c2 s^2 -> (c0', c1') via the evk (hybrid key switching through P).
     pub fn relin(&self, x: &LCt, k: &Evk) -> LCt {
@@ -567,7 +602,7 @@ impl LCtx {
         let l = x.level(); assert!(l >= 2);
         // a 3+-part ciphertext switched into one 31-bit limb carries rounding noise ~ t r s^2: too large (note 13)
         assert!(x.parts.len() < 3 || l >= 3, "cannot switch a 3-part ciphertext to the last level"); let qk = self.qs[l - 1];
-        let parts = x.parts.iter().map(|p| self.div_round(p, l - 1, l - 1)).collect();
+        let parts = pmap(x.parts.len(), |i| self.div_round(&x.parts[i], l - 1, l - 1));
         LCt { parts, fac: mm(x.fac, tinv(qk as u64, self.t), self.t) }
     }
     pub fn mul(&self, x: &LCt, y: &LCt, k: &Evk) -> LCt { self.relin(&self.mul_raw(x, y), k) }
