@@ -198,3 +198,6 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - All outputs were exact (max error 0).
 - **CPU, one core: ≈ 200 µs per slot per Boolean LUT, fully packed.** That is ≈ 700× above the ≈ 0.29 µs-per-slot GPU figure and ≈ 200× above the 1 µs target.
 - Full packing on N = 2^15 fits within the memory cap, unlike plain CKKS bootstrapping at N = 2^16.
+- Thread scaling, fully packed Boolean FBT at N = 2^15: 1 thread 6.5 s, 4 threads 3.4 s, 12 threads 3.1 s. **That is only 2.1× from intra-ciphertext parallelism.**
+- Multi-core throughput should come from independent ciphertexts in parallel. At ≈ 3.4 GB each, that is memory-bound: a 64 GB AWS box holds ≈ 15 at once.
+- **Best case per core ≈ 200 µs per slot**, so ≈ 13 µs per slot on a 16-core box if parallelism is ideal. That is still ≈ 13× above the 1 µs target.
