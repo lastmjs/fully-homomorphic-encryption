@@ -25,3 +25,17 @@ Theorem 11 says the XOR half of strong noise-free FHE is solved, and only by hid
 **Result (2026-12-14):** Rédei matrices, which give the 4-rank of Cl(Δ), have entries that are Legendre symbols among the **prime factors of Δ** (Rédei–Reichardt; e.g., arXiv 2608.00387, 1803.02056). So the 2-part pairings are **private** (trapdoor) data, not public operations. **The class-group lift-back is closed** as far as known theory goes.
 
 **Note:** an efficient discrete log *always* leaks a hidden order. A DL oracle on h = g⁻¹ returns x ≡ −1 (mod n), so n | x + 1, and a gcd of a few such values gives n. So "CDH easy, order hidden" needs CDH easy **without** DL easy. No known group has that, and for known order Maurer–Wolf says CDH ≈ DL. This is the precise mathematical gap.
+
+## Orlandi 2026 (ePrint 2026/3098): CDH easy, DL hard (known order) [abstract via search]
+From any cyclic group of prime order p, Orlandi builds a cyclic group of order p² in which **CDH is easy and DL is exactly as hard** as in the original group. This is the first separation answering the question Ivanyos–Joux–Santha raised.
+
+**Likely mechanism (my reconstruction; verify).** Exponent x = a + p·b mod p², encoded as (a, g^b): the low part is in the clear, the high part hidden.
+- (a + pb)(a′ + pb′) ≡ aa′ + p(ab′ + a′b) (mod p²).
+- The hidden part of the product is (g^{b′})^a · (g^b)^{a′} · g^{carry}, which is computable because a and a′ are public.
+
+The exponent ring is a **square-zero extension** R = A ⊕ I with I² = 0. Multiplication is easy because the hidden part I is nilpotent and only meets the public part A.
+
+**Lemma L6 (nilpotent hiding can't hide a bit).** Every ring homomorphism R → F₂ kills the nilpotent ideal I, so it factors through A. If A is public (as it must be, for the cross terms to be computable), decryption is public.
+- More generally, a homomorphic bit has to live in the **semisimple** quotient R/rad(R). Hiding that requires the hidden-characteristic structure (note 05).
+- **So the Orlandi mechanism doesn't give Route B,** though it is the first natural "CDH easy, DL hard" group.
+- **Open variant:** iterate (nilpotent towers), or combine with a *hidden-order* A. If A = Z_n with n hidden and a ∈ A encoded in a hidden-order group, the cross terms need a^·-exponentiation by the *encoded* a, which is CDH in A again. Circular.
