@@ -114,3 +114,13 @@ Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't inc
   - (b) Cut the CtS/StC rotation count by keeping data in coefficient form between refreshes (slot-less programs).
   - (c) Multi-core: ≈ 16 cores in parallel gives ≈ 3 µs per slot of wall-clock throughput. **On a 64-core AWS box, ≈ 1 µs per slot of throughput is within reach of engineering alone**, with no new idea (memory permitting).
 - **Caveat on (c):** that counts FHE on 64 cores against Node on 1 core. Per-core efficiency stays ≈ 50× off the target. (c) helps a single-threaded Node app's *latency*, not the per-core ratio the goal is about.
+
+### Amortized-LWE refresh vs CKKS FBT (literature + measured)
+| Method | Per bit / LUT |
+|---|---|
+| TFHE PBS (TFHE-rs, measured, 1 thread) | 28.7 ms |
+| Liu–Wang amortized functional bootstrapping (ePrint 2023/910, reported) | < 5 ms per binary gate; ≈ 6.7 ms per 9-bit LUT |
+| **CKKS FBT (OpenFHE, measured, 1 thread, fully packed)** | **0.195 ms per Boolean LUT** |
+
+- Within today's implementations, slot-packed CKKS functional bootstrapping is the best CPU refresh **by ≈ 25×**. Direction (a) of the floor analysis (small-modulus LWE batch refresh) would have to beat it by ≈ 200×, so its asymptotic Õ(1) advantage would need constants far below today's.
+- **Remaining CPU levers, in order:** engineering of the CKKS FBT (≈ 4×); multi-core latency (not per-core); and a new algorithmic idea (≈ 50×, open).
