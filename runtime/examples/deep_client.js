@@ -4,8 +4,9 @@
 const { Client, EncryptedArray } = require('../node-addon/index.js');
 const { compile } = require('../node-addon/trace.js');
 const url = new URL(process.env.FHE_URL || 'http://127.0.0.1:8080');
+const AUTH = process.env.FHE_TOKEN ? { authorization: `Bearer ${process.env.FHE_TOKEN}` } : {};
 const client = new Client();
-const post = async (path, body) => { const r = await fetch(new URL(path, url), { method: 'POST', body }); if (!r.ok) throw new Error(`${r.status} ${await r.text()}`); return Buffer.from(await r.arrayBuffer()); };
+const post = async (path, body) => { const r = await fetch(new URL(path, url), { method: 'POST', body, headers: AUTH }); if (!r.ok) throw new Error(`${r.status} ${await r.text()}`); return Buffer.from(await r.arrayBuffer()); };
 const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
 async function remote(prog, inputs) {
   const json = Buffer.from(JSON.stringify(prog.toJSON()));

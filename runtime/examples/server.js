@@ -52,7 +52,12 @@ function readBody(req) {
     req.on('end', () => res(Buffer.concat(chunks))); req.on('error', rej); });
 }
 const ops = { '/sum': (a) => fhe.sum(a), '/dot': (a, b) => fhe.dot(a, b), '/add': (a, b) => fhe.add(a, b), '/mul': (a, b) => fhe.mul(a, b) };
+// Optional auth: with FHE_TOKEN set, every request needs "Authorization: Bearer <token>" (constant-time compare).
+const TOKEN = process.env.FHE_TOKEN ? crypto.createHash('sha256').update(process.env.FHE_TOKEN).digest() : null;
+const authorized = (req) => { if (!TOKEN) return true; const m = /^Bearer (.+)$/.exec(req.headers.authorization || ''); if (!m) return false;
+  return crypto.timingSafeEqual(crypto.createHash('sha256').update(m[1]).digest(), TOKEN); };
 http.createServer(async (req, res) => {
+  if (!authorized(req)) { res.writeHead(401).end(); return; }
   const reply = (code, bytes) => res.writeHead(code, { 'content-type': 'application/octet-stream' }).end(bytes);
   if (req.method === 'POST' && req.url === '/run') {
     try { const body = await readBody(req); await runProgram(body, (c, b) => reply(c, b)); }

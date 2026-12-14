@@ -3,9 +3,10 @@
 const fhe = require('../node-addon/fhe31.node');
 fhe.init();
 const url = new URL(process.env.FHE_URL || 'http://127.0.0.1:8080');
+const AUTH = process.env.FHE_TOKEN ? { authorization: `Bearer ${process.env.FHE_TOKEN}` } : {};
 async function call(path, a, b) {
   const head = Buffer.alloc(4); head.writeUInt32LE(a.length);
-  const r = await fetch(new URL(path, url), { method: 'POST', body: Buffer.concat(b ? [head, a, b] : [head, a]) });
+  const r = await fetch(new URL(path, url), { method: 'POST', body: Buffer.concat(b ? [head, a, b] : [head, a]), headers: AUTH });
   if (!r.ok) throw new Error(`${r.status} ${await r.text()}`); return Buffer.from(await r.arrayBuffer());
 }
 (async () => {
