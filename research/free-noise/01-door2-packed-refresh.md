@@ -108,3 +108,10 @@ With D_b ≈ 12 and log N = 16: **≈ 10⁴ word operations per slot per level.*
 Door 2 can buy perhaps 10–100× through engineering (constants, NTT, hardware). The last 10²–10³ needs new mathematics, the same conclusion the noise-free track reached from the other side.
 
 **Research question D2-Q1 (constant-depth refresh):** is there a homomorphic evaluation of "x mod q, rounded" whose multiplicative depth doesn't grow with precision? Lookup-table style evaluation via ring automorphisms (as in blind rotation) has depth 1 per secret coordinate but n coordinates sequentially. Could the coordinates be **batched across slots**, so that one automorphism-based step processes coordinate i for all slots at once? Then the cost per slot is n·(one rotation)/S ≈ n·ℓ²·log N/S. For n ≈ 1000 and S ≈ 3·10⁴, that is **≈ ℓ²·log N/30**, potentially far below D_b²·log N. *This is worth checking against the literature (batched blind rotation; Micciancio–Sorrell amortized FHEW; Guimarães et al.; De Micheli et al.).*
+
+**D2-Q1 literature.**
+- **Micciancio–Sorrell (ePrint 2018/532)** and **De Micheli–Kim–Micciancio–Suhl, "Faster Amortized FHEW Bootstrapping using Ring Automorphisms" (ePrint 2023/112, PKC 2024)** batch the blind rotation across many ciphertexts. They get Õ(n^ε) amortized cost per bit, using an NTT whose twiddle-factor multiplications are ring automorphisms, plus a new scheme-switching step.
+- **Their noise grows multiplicatively along the batched transform**, which is why the cost is n^ε rather than polylog.
+- **Their PKC 2024 slides:** "no clear winning candidate in terms of practical performance" among the amortized approaches.
+
+So batched blind rotation is known. The open part is to make it constant-depth *and* low-noise. Concretely: a batched NTT-style decryption whose noise grows additively rather than multiplicatively (as with GSW-type asymmetric products, where noise of a product ≈ noise of the left factor times a small digit expansion, plus the noise of the right factor). Next step: work out the noise recurrence of the automorphism-based NTT and see whether a GSW-style (asymmetric) ordering makes it additive.
