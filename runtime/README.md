@@ -100,7 +100,14 @@ Mean, variance, covariance, correlation and a least-squares line over two encryp
 `Client` (has the key: `encrypt`, `decrypt`) and `Server` (keyless: `add`, `mul`, `scale`, `shift`, `affine`, `mulPlain`, `addPlain`, `sum`, `dot`). Values are `EncryptedArray` and `EncryptedScalar`, with `toBytes()` and `EncryptedArray.fromBytes(buf, seeded)`. See `examples/api_demo.js`: a weighted score over encrypted features plus an encrypted dot, matching plain JS.
 
 ## Tracing compiler (`node-addon/trace.js`)
-`compile(fn, { maxDegree })` traces a JS function over symbolic encrypted vectors (method chaining: `add`, `mul`, `scale`, `shift`, `affine`, `sum`, `dot`). It tracks each value's ciphertext degree and **rejects programs above the build's exact-decryption capacity**, so it never decrypts garbage silently. It then runs the plan on the keyless `Server`, using fused kernels for degree-1 products. `examples/trace_demo.js`: Σx², x·y + 3x + 1 and x²·y + 2y − 5 all match plain JS, and a degree-4 program is rejected at maxDegree 3.
+`compile(fn, opts)` traces a JS function over symbolic encrypted vectors (method chaining: `add`, `mul`, `scale`, `shift`, `affine`, `sum`, `dot`).
+- **It tracks each value's degree *and* a log2 bound on its noise.** Large scalars, products with full-range plaintext vectors and big sums all count, not just ciphertext products. Plans that would not decrypt exactly are rejected. With `{ refresh: true }`, the planner inserts refresh points instead.
+  - Noise model: fresh log2 t + 8 bits; enc×enc adds; enc×plain adds log2 t + 7; scale adds log2|k|; sums add log2(blocks).
+  - Budget: 31·ℓ − 4 bits.
+  - The model was calibrated to measured capacities: degree 3 at ℓ = 3, 5 at ℓ = 4, 6 at ℓ = 5.
+- The parameters come from the addon build (`params()`); override them with `{ params: { t, ell } }`.
+- It then runs the plan on the keyless `Server`, using fused kernels for degree-1 products and freeing each intermediate after its last use.
+- `tests/noise_planner.js`: x·w⁴ (plain w), six scalings by 30001, and x³·30000² are each rejected without refresh and exact with one. Before this fix, all three passed the degree-only check and decrypted to garbage.
 
 **CRT for products (verified 2026-12-14):** `crt.dot` over 2^16 encrypted elements with 20-bit inputs gives an exact result of magnitude ≈ 2^47, matching BigInt plain. Each 30-bit prime alone would wrap.
 
@@ -117,11 +124,24 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
 **Still open by design (understand before deploying):**
 - **No CCA security.** If a malicious server can observe *anything* about what the key holder does with decrypted results, adaptive "reaction" attacks can recover the key in about N queries. This is inherent to FHE schemes. Keys are per-process (`init` generates a fresh key), so rotate keys and never expose decryption outcomes or errors to the server.
 - **No circuit privacy** (server-side plaintexts can leak to the key holder). That's fine in the single-user model.
-- **Secrets aren't zeroized on drop.**
+- Ciphertexts and keys carry a random 64-bit **key id** (formats BGV2, BGS2, BGK2). Mixing ciphertexts under different keys, or decrypting under the wrong key, is refused instead of producing garbage. The id is random, so it reveals nothing about the key.
+- Secrets are wiped when a context is dropped (key replaced, or worker or process exit).
+
+**Second review (2026-12-14), all fixed, with tests in `tests/`:**
+- the planner ignored noise (above);
+- intermediates were kept for the whole run;
+- a duplicated or malformed `/continue` could hang or reach a stale response (sessions are now taken atomically: 410 on reuse, refreshed values must match the shape that was sent);
+- `DATA_DIR` defaulted to shared `/tmp` (now a 0700 directory under the server user's home, ownership-checked, with random `wx` temp files);
+- stored columns could fill plaintext input slots;
+- `Server.*Plain` accepted ciphertexts as plaintext;
+- `deep_client` would refresh as often as the server asked (now bounded by its own plan);
+- the plan DFS was recursive (now iterative);
+- error messages could contain paths;
+- there were no session, plan-size or disk caps (`MAX_SESSIONS`, `MAX_NODES`, `MAX_STORE`, plus `DELETE /col/<name>`).
 
 ## Deep programs over HTTP (`examples/server.js` `/run` + `/continue`, `examples/deep_client.js`)
 - The client writes an ordinary JS function over encrypted values. `trace.js` compiles it to a **plan**: JSON with only op names, operand indices and integer constants, no code.
-- The server validates the plan (`fromJSON`: whitelist, backward references, size limits) and re-plans it with its own `MAX_DEGREE`. It then runs the plan, pausing at each refresh point: it sends that ciphertext to the client and waits for a fresh encryption on `/continue/<128-bit id>`, with a timeout.
+- The server validates the plan (`fromJSON`: whitelist, backward references, size limits) and re-plans it with its own parameters (noise and degree). It then runs the plan, pausing at each refresh point: it sends that ciphertext to the client and waits for a fresh encryption on `/continue/<128-bit id>`, with a timeout.
 - **Measured on loopback** (default build, capacity degree 3), (x·y)⁸ + 2x + 1, so degree 17:
   - exact;
   - 3 refresh round trips;
@@ -141,7 +161,7 @@ An independent static review of `bgv31` and `fhe31.cc` found these problems; all
 **Plaintext inputs in the tracer:** `compile(fn, { plainInputs: [i] })` marks input i as a server-known plaintext (degree 0). `add`, `mul` and `dot` with it lower to `addPlain` / `mulPlain` (no degree growth), and plaintext-only arithmetic is rejected (do that in ordinary JS). Plans carry `plainInputs`. Over HTTP, plaintext inputs are sent as raw Int32 LE and encoded once on the server. Tested: w·x⁴ + x with public w, exact with one refresh round trip.
 
 ## Keys and stored data
-- **Key persistence:** `client.saveKey(path)` writes the secret key (mode 0600; it refuses to overwrite). `new Client({ key: path | Buffer })` loads it in a later process. Format "BGK1": parameters plus ternary coefficients, validated on load. **Anyone with the key file can decrypt everything encrypted under it.**
+- **Key persistence:** `client.saveKey(path)` writes the secret key (mode 0600; it refuses to overwrite). `new Client({ key: path | Buffer })` loads it in a later process. Format "BGK2": parameters, key id, then ternary coefficients, validated on load. **Anyone with the key file can decrypt everything encrypted under it.**
 - **Encrypted column store** (`server.js`, `examples/store_client.js`): `PUT /col/<name>` stores a validated seeded ciphertext in `DATA_DIR`, and plans reference stored columns with `columns: { "<input index>": "<name>" }`. The client uploads once and keeps only its key.
   - Measured on loopback, n = 2^16: 2 columns uploaded in 78 ms; 3 queries on stored data in 40 ms; all exact.
-  - The store has **no authentication**; put it behind TLS and auth before exposing it.
+  - Set `FHE_TOKEN` (bearer auth) and put TLS in front before exposing it. `DELETE /col/<name>` removes a column; the total store is capped by `MAX_STORE` (default 8 GiB).

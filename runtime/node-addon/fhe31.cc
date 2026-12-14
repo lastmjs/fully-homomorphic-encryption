@@ -148,6 +148,8 @@ static napi_value DecryptTotal(napi_env env, napi_callback_info info) {
     napi_value r; napi_create_int64(env, t, &r); return r;
 }
 static napi_value Module(napi_env env, napi_value exports) {
+    // free (and wipe) this thread's context when the environment (main thread or worker) shuts down
+    napi_add_env_cleanup_hook(env, [](void*) { if (G) { bgv_free_ctx(G); G = nullptr; } }, nullptr);
     napi_property_descriptor d[] = {
         {"init", 0, Init, 0, 0, 0, napi_default, 0}, {"encrypt", 0, Encrypt, 0, 0, 0, napi_default, 0}, {"add", 0, Add, 0, 0, 0, napi_default, 0},
         {"dot", 0, Dot, 0, 0, 0, napi_default, 0}, {"sum", 0, Sum, 0, 0, 0, napi_default, 0}, {"decrypt", 0, Decrypt, 0, 0, 0, napi_default, 0},

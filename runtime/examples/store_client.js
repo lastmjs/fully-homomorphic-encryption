@@ -27,5 +27,7 @@ async function query(prog, columns) { // all inputs come from the store
   const q = performance.now() - t1;
   let ps = 0, pc = 0, pq = 0; for (let i = 0; i < n; i++) { ps += spend[i]; pc += age[i] * spend[i]; pq += spend[i] * spend[i]; }
   console.log(`n=${n}: uploaded 2 columns in ${up.toFixed(0)} ms; 3 queries on stored data in ${q.toFixed(0)} ms`);
+  await req('DELETE', '/col/spend'); let gone = false; try { await query(compile((s) => s.sum()), { 0: 'spend' }); } catch { gone = true; }
+  if (!gone) console.log('MISMATCH: deleted column still queryable');
   console.log(`sum ${total} (plain ${c(ps)}), age.spend ${cross} (plain ${c(pc)}), spend.spend ${sq} (plain ${c(pq)}) ${total === c(ps) && cross === c(pc) && sq === c(pq) ? 'all match' : 'MISMATCH'}`);
 })().catch((e) => { console.error(e.message); process.exit(1); });

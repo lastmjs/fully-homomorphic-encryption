@@ -638,6 +638,16 @@ fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.c
 /// Export the secret key (free with bgv_free_bytes). KEEP SECRET.
 #[no_mangle] pub unsafe extern "C" fn bgv_export_key(c: *const Ctx, out_len: *mut usize) -> *mut u8 {
     if c.is_null() || out_len.is_null() { return std::ptr::null_mut() } let b = (*c).export_key().into_boxed_slice(); *out_len = b.len(); Box::into_raw(b) as *mut u8 }
+/// Secret material is wiped when a context is dropped (replaced key, worker exit), not left in freed heap.
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        fn wipe<T: Copy + Default>(v: &mut [T]) { for x in v.iter_mut() { unsafe { std::ptr::write_volatile(x, T::default()) } } }
+        for v in self.s.iter_mut().chain(self.s2.iter_mut()) { wipe(v) }
+        for k in self.spow.iter_mut().chain(self.shared.iter_mut()) { for v in k.iter_mut() { wipe(v) } }
+        for v in self.sk_coeffs.iter_mut() { wipe(v) }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
 #[no_mangle] pub unsafe extern "C" fn bgv_free_ctx(c: *mut Ctx) { if !c.is_null() { drop(Box::from_raw(c)) } }
 #[no_mangle] pub unsafe extern "C" fn bgv_encrypt(c: *mut Ctx, data: *const i32, len: usize) -> *mut EVec {
     if c.is_null() { return std::ptr::null_mut() } let m: Vec<i64> = sl(data, len).iter().map(|&x| x as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).encrypt(&m)))) }

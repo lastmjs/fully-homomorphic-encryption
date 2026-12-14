@@ -15,7 +15,8 @@ const MAX_NODES = +(process.env.MAX_NODES || 2000), MAX_SESSIONS = +(process.env
 let active = 0; // /run programs in flight (including those parked waiting for a refresh)
 const SESSION_MS = +(process.env.SESSION_MS || 60000);
 const fs = require('fs'), path = require('path');
-// Encrypted column store: PUT /col/<name> (seeded ciphertext bytes, validated) -> DATA_DIR/<name>.bgs
+// Encrypted column store: PUT /col/<name> (seeded ciphertext bytes, validated) -> DATA_DIR/<name>.bgs; DELETE /col/<name>.
+// Total size capped by MAX_STORE (507 when full).
 // Plans may reference stored columns: plan.columns = { "<input index>": "<name>" } (those inputs are not in the body).
 // Default: a private directory in the server user's home (not a shared /tmp path another user could pre-create).
 const DATA_DIR = process.env.DATA_DIR || path.join(require('os').homedir(), '.fhe-columns');
@@ -23,6 +24,8 @@ fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 { const st = fs.lstatSync(DATA_DIR);
   if (!st.isDirectory() || (process.getuid && st.uid !== process.getuid()) || (st.mode & 0o077)) throw new Error(`DATA_DIR ${DATA_DIR} must be a directory owned by this user with mode 0700`); }
 const NAME = /^[a-z0-9_-]{1,64}$/;
+const MAX_STORE = +(process.env.MAX_STORE || 8 * 1024 ** 3); // total bytes of stored columns
+const storeBytes = () => fs.readdirSync(DATA_DIR).filter((f) => f.endsWith('.bgs')).reduce((t, f) => t + fs.statSync(path.join(DATA_DIR, f)).size, 0);
 const colPath = (name) => { if (!NAME.test(name)) throw new Error('bad column name'); return path.join(DATA_DIR, name + '.bgs'); };
 const sessions = new Map(); // id -> { resolve, reply, timer }
 // Deep programs: POST /run  body = [u32 jsonLen][plan JSON][u32 len][seeded input]...  -> reply frame
@@ -85,9 +88,15 @@ http.createServer(async (req, res) => {
   const cm = /^\/col\/([a-z0-9_-]{1,64})$/.exec(req.url || '');
   if (req.method === 'PUT' && cm) {
     try { const body = await readBody(req); EncryptedArray.fromBytes(body, true); /* validate before storing */
+      let old = 0; try { old = fs.statSync(colPath(cm[1])).size; } catch {}
+      if (storeBytes() - old + body.length > MAX_STORE) { res.writeHead(507).end('column store quota exceeded'); return; }
       const tmp = path.join(DATA_DIR, `.${crypto.randomBytes(12).toString('hex')}.tmp`);
       fs.writeFileSync(tmp, body, { flag: 'wx', mode: 0o600 }); fs.renameSync(tmp, colPath(cm[1])); res.writeHead(204).end(); }
     catch (e) { res.writeHead(400).end(publicError(e)); }
+    return;
+  }
+  if (req.method === 'DELETE' && cm) {
+    try { fs.unlinkSync(colPath(cm[1])); res.writeHead(204).end(); } catch { res.writeHead(404).end('no such column'); }
     return;
   }
   const m = /^\/continue\/([0-9a-f]{32})$/.exec(req.url || '');
