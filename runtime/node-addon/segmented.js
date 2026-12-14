@@ -119,4 +119,19 @@ class SegClient {
     const r = prog.outs.map((o) => plainVal.get(o)); return prog.multi ? r : r[0];
   }
 }
+/**
+ * Connect a key holder to a keyless server (examples/server.js /leveled routes): uploads each segment's keys once and
+ * returns { run(columns) -> results, close() }. headers: e.g. { authorization: 'Bearer ...' } when the server wants a token.
+ */
+SegClient.prototype.connect = async function connect(baseUrl, { headers = {} } = {}) {
+  const L = require('./leveled.js'); const base = baseUrl.replace(/\/$/, '');
+  const req = async (method, p, body) => { const r = await fetch(base + p, { method, body, headers }); const b = Buffer.from(await r.arrayBuffer());
+    if (!r.ok) throw new Error(`${method} ${p}: ${r.status} ${b.toString().slice(0, 200)}`); return b; };
+  const ids = []; for (let k = 0; k < this.prog.segments.length; k++) ids.push((await req('POST', '/leveled/keys', L.encodeKeys(this.prog.segments[k].plan, this.keys(k)))).toString());
+  const segs = this.prog.segments;
+  return {
+    run: (cols) => this.run(cols, async (k, enc) => L.decodeOut(await req('POST', `/leveled/run/${ids[k]}`, L.encodeRun(segs[k].plan, enc)))),
+    close: async () => { for (const id of ids) await req('DELETE', `/leveled/keys/${id}`).catch(() => {}); },
+  };
+};
 module.exports = { compileSegmented, SegClient };

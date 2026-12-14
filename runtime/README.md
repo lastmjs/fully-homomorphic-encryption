@@ -206,7 +206,8 @@ client.decrypt(out);                                // Int32Array, exact (values
   - `+ - *` on encrypted values are real products, with the value ranges tracked. A possible wrap mod t is refused unless `{ wrap: true }`.
   - Comparisons, ternaries, `&& || !`, `Math.*`, `/` and `%` by constants, and your own functions of one encrypted value build a lazy function. It becomes one table lookup (at most 1025 entries) only when it meets another encrypted value or is returned. A whole loop over one value therefore collapses into a single table, and on a one-hot input everything is free.
   - `if`/`while` on an encrypted value, division by an encrypted value, and tables that are too wide are refused with a hint.
-  - **Digit inputs** (`{ digits: [lo, hi] }`, base `radix` = 16, at most 3 digits) arrive as one-hot digits.
+  - **An app in a few lines** (`examples/js_app.js`). `const remote = await new SegClient(compileJS(fn, { inputs })).connect(url)` uploads the keys of each segment once. `await remote.run(columns)` then returns the plain results, and `remote.close()` deletes the keys from the server. The server only ever holds evaluation keys and ciphertexts.
+- **Digit inputs** (`{ digits: [lo, hi] }`, base `radix` = 16, at most 3 digits) arrive as one-hot digits.
     - Comparisons with constants or with another digit value are digitwise (n − 1 products), and so are `Math.min`/`max`.
     - Any other function of the value is a nested one-hot table, at depth ≤ 2.
     - A *computed* value too wide for a table is cut there, and the key holder re-encodes it as digits during the refresh.
