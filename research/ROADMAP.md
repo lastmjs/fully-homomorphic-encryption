@@ -3,7 +3,8 @@
 ## Measured position (this machine, 1 core, vs warmed plain Node.js for-loops; corrected 2026-12-14)
 | Program feature | Today | Gap to ≤ 10× | Door |
 |---|---|---|---|
-| Sums and dot products with plaintext weights | ≈ 27–32× (OpenFHE; corrected baseline) | ≈ 3× | engineering (tuned kernels) |
+| **Sum, add, encrypted·encrypted dot (bgv31 + Node addon, results to key holder)** | **4–9× (measured end-to-end from JS, verified)** | **done** | — |
+| Sums and dot products via OpenFHE | ≈ 27–85× | — | superseded by bgv31 |
 | Encrypted · encrypted dot products (lazy relin, tuned) | ≈ 12× streaming, 30–70× total | ≈ 1.2–7× | engineering (tuned key switch) |
 | Elementwise encrypted × encrypted (relin) | ≈ 60× (tuned) | ≈ 4× | engineering + compiler (lazy relin) |
 | Polynomial / multiplicative chains (PS-tree, compiler) | CPU boot ≈ 10⁴–10⁵; GPU boot (0.3 µs/slot, published) ≈ 10–50× | CPU 10³; **GPU ≈ 1–5×** | **2** on CPU; GPU path is engineering |
