@@ -43,6 +43,7 @@ class Server {
   affine(a, k, c) { return new EncryptedArray(native.affine(a.handle, k, c), a.length); }
   mulPlain(a, p) { return new EncryptedArray(native.mulPlain(a.handle, toInt32(p)), a.length); }
   addPlain(a, p) { return new EncryptedArray(native.addPlain(a.handle, toInt32(p)), a.length); }
+  mulAny(a, b) { return new EncryptedArray(native.mulAny(a.handle, b.handle), a.length); }
   sum(a) { return new EncryptedScalar(native.sum(a.handle)); }
   dot(a, b) { return new EncryptedScalar(native.dot(a.handle, b.handle)); }
 }

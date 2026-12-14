@@ -79,3 +79,6 @@ Mean, variance, covariance, correlation and a least-squares line over two encryp
 
 ## JavaScript API (`node-addon/index.js`)
 `Client` (has the key: `encrypt`, `decrypt`) and `Server` (keyless: `add`, `mul`, `scale`, `shift`, `affine`, `mulPlain`, `addPlain`, `sum`, `dot`). Values are `EncryptedArray` and `EncryptedScalar`, with `toBytes()` and `EncryptedArray.fromBytes(buf, seeded)`. See `examples/api_demo.js`: a weighted score over encrypted features plus an encrypted dot, matching plain JS.
+
+## Tracing compiler (`node-addon/trace.js`)
+`compile(fn, { maxDegree })` traces a JS function over symbolic encrypted vectors (method chaining: `add`, `mul`, `scale`, `shift`, `affine`, `sum`, `dot`). It tracks each value's ciphertext degree and **rejects programs above the build's exact-decryption capacity**, so it never decrypts garbage silently. It then runs the plan on the keyless `Server`, using fused kernels for degree-1 products. `examples/trace_demo.js`: Σx², x·y + 3x + 1 and x²·y + 2y − 5 all match plain JS, and a degree-4 program is rejected at maxDegree 3.
