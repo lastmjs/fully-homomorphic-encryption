@@ -92,3 +92,15 @@ Below ≈ 10× for multiply-heavy code needs a multiplication that **doesn't inc
 - **CPU:** a reported single-ciphertext CKKS bootstrap takes 8.2 ms (4.6 ms amortized in batches of 64; small/complex-slot setting, platform unstated; ePrint 2026/2119). Mixed-radix rings report ≈ 3× amortized speedups.
 - **Implication for the goal.** On an AWS **GPU** instance (g6/g6e/p5 class), multiplicative code under the cost model gets refresh at ≈ 0.3 µs per slot, which puts PS-tree polynomials and chains at **≈ 10–50× vs Node with no online client.** That is roughly the client-aided row of the table above. On a commodity **CPU**, the gap to target is ≈ 30–3,000×, depending on how far full packing and these optimizations go.
 - **Revised door-2 statement:** the target is already met on GPU hardware. Door 2 remains open for CPU-only deployments, and for data-dependent branches (selector conversion), which this cost model does not cover.
+
+## Branches: comparison cost (cost model; composite minimax sign, 4 stages of degree 15, plus select)
+| Refresh | compare+select per element | vs a native branch | vs a 20-op Node loop body |
+|---|---|---|---|
+| client-aided 0.75 µs | ≈ 22 µs | ≈ 2·10⁴× | ≈ 640× |
+| GPU-class 0.29 µs (kernels still CPU-costed) | ≈ 11 µs | ≈ 10⁴× | ≈ 300× |
+| CPU boot measured | ≈ 70 ms | ≈ 7·10⁷× | ≈ 2·10⁶× |
+
+- **Cheap refresh alone doesn't fix branches.** A comparison in arithmetic FHE costs ≈ 60 ct×ct multiplications (≈ 10 µs even with free refresh).
+- The fix is an **encoding where a comparison is one refresh**: functional bootstrapping / LUT evaluation on small digits (TFHE-style, or CKKS functional bootstrapping as in the 2026 GPU paper). At ≈ 0.3 µs per slot per functional boot, compare+select costs ≈ 1–2 refreshes, **≈ 300–600× vs a native branch** and ≈ 10–20× vs a loop body.
+- **New door-2 subtarget:** functional bootstrapping of a small LUT at refresh cost, on CPU.
+- Branch-heavy code also loses to **predication**: both sides of every branch get evaluated, which multiplies cost by the branch fan-out. A compiler should prefer arithmetic selects and branch-free rewrites (like the PS rewrite for chains).
