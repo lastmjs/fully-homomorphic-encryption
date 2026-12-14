@@ -187,5 +187,10 @@ The one exception is iO-based FHE, which is secure but impractical.</div>
 <li>It is polynomial time (≈ N·k queries, Õ(N²k²) work), which breaks the stated PPT hardness.</li>
 <li>Random-subset variants reduce to a sparse noisy linear system and remain open.</li>
 </ul></div>
+
+<h2>11. Refresh anatomy and the single-user escape hatch</h2>
+<p><b>Bootstrap phases (measured, 1 thread):</b> CoeffToSlot 40%, EvalMod 37%, SlotToCoeff 16%. The SlotsToCoeffs-first variant halves the cost per useful level. No single phase dominates, so a 1000× cheaper refresh needs a different procedure, not tuning.</p>
+<p><b>Client-aided refresh (single user, key holder online):</b> the server masks a ciphertext, the client decrypts and re-encrypts, and the server unmasks. Measured ingredients give ≈ 16 B up and 40 B down per slot and ≈ 10<sup>3</sup> cycles per slot at 1 Gbps. That is <b>≈ 10<sup>3</sup>× cheaper than bootstrapping</b>, but it costs one round trip per refresh and requires an online key holder. It is a usable milestone design; it is not the non-interactive end goal.</p>
+<p><b>More door-1 candidates ruled out:</b> CM-endomorphism encodings (module, torsion-matrix and isogeny-chain forms: they leak trace and norm or are not compact), the Weil representation (linear), and permuted Reed–Solomon codewords (the alphabet permutation that security needs destroys the homomorphism). No ideal self-bilinear map exists in the literature up to 2026.</p>
 <p class="small">Many citations are from abstracts or search summaries. Several key PDFs (on ePrint) were not reachable from this environment. Items marked [cited] should be checked against the full papers before publication.</p>
 </body></html>
