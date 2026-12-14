@@ -41,3 +41,10 @@ So capacity ≈ ℓ + 1 for ℓ ≥ 4, better than the one-limb-per-degree model
 - **The gap is kernel quality:** the generic kernel is ≈ 3× slower than the fused degree-1 kernel, and allocation-heavy. Fused per-degree kernels are the open engineering item.
 
 **Garner decryption.** Mixed-radix reconstruction with u64 arithmetic replaced the u128 CRT. It supports any ℓ and is ≈ 30× faster: the test suite dropped from 6 s to 0.2 s.
+
+## Prior art and novelty
+- Decrypting higher-degree ciphertexts with powers of s is **textbook**. It goes back to Brakerski–Vaikuntanathan (2011), where relinearization was introduced precisely to *avoid* degree growth, and it appears in standard BGV/BFV expositions (e.g. Peikert's BFV notes; the noise-analysis literature treats the critical quantity as a polynomial in s).
+- No novelty is claimed for the idea. What's new here is the **measured trade-off on CPU** for the single-user, results-to-key-holder setting:
+  - capacity ≈ ℓ + 1 degrees at 31-bit limbs;
+  - relin-free products are ≈ 5–13× cheaper than relinearizing at each step up to degree 10 (model);
+  - degree ≤ 4–5 can stay within ≈ 10× of Node once kernels are fused.
