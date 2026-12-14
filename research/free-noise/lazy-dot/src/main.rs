@@ -64,5 +64,29 @@ fn main() {
     let t = Instant::now(); for _ in 0..200 { tens() } let tt = t.elapsed().as_secs_f64() / 200.0;
     println!("relin (dnum=ell={ell}): {:.3} ms per ciphertext; tensor {:.3} ms; ct*ct+relin = {:.1} ns per element ({:.0} cycles)",
         tr * 1e3, tt * 1e3, (tr + tt) * 1e9 / n as f64, (tr + tt) * 3e9 / n as f64);
+    // GSW external product at a single limb (ell = 1): RLWE (2 polys) times RGSW (2*d rows of 2 polys).
+    // Cost: INTT both polys, base-B decomposition into d digits each, NTT the 2d digits, 4d mul-accs.
+    {
+        let d = 4usize; let bits = 8u32; // 4 digits of 8 bits (31-bit modulus)
+        let pl = &plans[0]; let q = ps[0];
+        let ct: Vec<Vec<u32>> = (0..2).map(|_| (0..n).map(|_| rnd(q)).collect()).collect();
+        let gsw: Vec<Vec<Vec<u32>>> = (0..2 * d).map(|_| (0..2).map(|_| (0..n).map(|_| rnd(q)).collect()).collect()).collect();
+        let mut o: Vec<Vec<u32>> = (0..2).map(|_| vec![0u32; n]).collect();
+        let mut ext = || {
+            let mut c = ct.clone();
+            for part in 0..2 { pl.inv(&mut c[part]); pl.normalize(&mut c[part]); }
+            let mut dig = vec![0u32; n];
+            for part in 0..2 { for k in 0..d {
+                for (x, &v) in dig.iter_mut().zip(&c[part]) { *x = (v >> (bits * k as u32)) & ((1 << bits) - 1); }
+                pl.fwd(&mut dig);
+                let row = &gsw[part * d + k];
+                pl.mul_accumulate(&mut o[0], &dig, &row[0]); pl.mul_accumulate(&mut o[1], &dig, &row[1]);
+            } }
+        };
+        ext();
+        let t = Instant::now(); for _ in 0..50 { ext() } let te = t.elapsed().as_secs_f64() / 50.0;
+        println!("GSW external product (ell=1, d={d}): {:.3} ms per ciphertext = {:.1} ns per element ({:.0} cycles); noise grows additively, no refresh",
+            te * 1e3, te * 1e9 / n as f64, te * 3e9 / n as f64);
+    }
     println!("(input data: {:.0} MB; one relinearization + EvalSum at the end are O(1) ciphertext ops, excluded)", (2 * cts * 2 * ell * n * 4) as f64 / 1e6);
 }

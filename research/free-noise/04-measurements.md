@@ -167,3 +167,8 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - **Encrypted × encrypted + relin = 97 ns ≈ 290 cycles per element.** The BGV modulus switch after the product (≈ 2ℓ NTTs, ≈ 0.4 ms) is not included; with it, ≈ 120 ns per element (est.).
 - Against OpenFHE BGV W4 (714 ns per element): **≈ 6–7× faster.** Against Node elementwise multiply (2.3 ns per element): **≈ 42–52×.**
 - **Key switching is 83% of the cost.** Avoiding it (lazy relinearization where the dataflow allows) or making it cheaper (AVX-512 IFMA, fewer NTTs via hoisting) is the lever for the second rung.
+
+### GSW external product at a single 31-bit limb (`lazy-dot/`, N = 2^14, 4 digits of 8 bits)
+- **0.78 ms per ciphertext ≈ 47.5 ns ≈ 142 cycles per coefficient.**
+- **Caveat:** noise grows additively (no modulus consumption, no refresh) only when the GSW plaintext has **small norm**: a bit, a constant, or a monomial (CMux, blind rotation, branching programs). Slot-packed GSW plaintexts have large coefficients and multiply the noise by ≈ N·t.
+- So the refresh-free regime (note 05: input-controlled branching) costs ≈ 50 ns per coefficient per CMux step. Bits processed per step depend on packing: e.g. a CMux over N/2 packed LUT entries (vertical packing) handles one table lookup per ciphertext op.
