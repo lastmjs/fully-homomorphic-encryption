@@ -275,7 +275,8 @@ function decodeKeys(buf, opts) { const r = reader(buf); const jl = r.u32(); if (
 // kind 3 = a stored input, by name: [u16 nameLen][name] (the server resolves it to a stored kind 0/2 input)
 function encodeRun(plan, inputs) { const plain = new Set(plan.plainInputs); const parts = [u32(inputs.length)];
   inputs.forEach((x, i) => { if (x && typeof x.stored === 'string') { const nm = Buffer.from(x.stored); const l = Buffer.alloc(2); l.writeUInt16LE(nm.length); parts.push(Buffer.from([3]), l, nm); return; }
-    if (x && x.onehot) { const lo = Buffer.alloc(4); lo.writeInt32LE(x.onehot.lo); parts.push(Buffer.from([2]), u32(x.length), lo, u32(x.parts.length));
+    if (x && x.onehot) { const lo = Buffer.alloc(4); lo.writeInt32LE(x.onehot.lo); const compact = x.parts.length === x.onehot.k - 1;
+      parts.push(Buffer.from([compact ? 4 : 2]), u32(x.length), lo); if (compact) parts.push(u32(x.onehot.k)); parts.push(u32(x.parts.length));
       for (const p of x.parts) { parts.push(u32(p.blocks.length)); for (const b of p.blocks) parts.push(u32(b.length), b); } return; }
     if (plain.has(i)) { const a = Int32Array.from(x); parts.push(Buffer.from([1]), u32(a.length), Buffer.from(a.buffer, a.byteOffset, a.byteLength)); }
     else { parts.push(Buffer.from([0]), u32(x.length), u32(x.blocks.length)); for (const b of x.blocks) parts.push(u32(b.length), b); } });
@@ -286,9 +287,10 @@ function decodeRun(buf, maxElems = 1 << 24, resolve = null) { const r = reader(b
       const one = decodeRun(Buffer.concat([u32(1), resolve(name)]), maxElems, null); ins.push(one[0]); continue; }
     const len = r.u32(); if (len < 1 || len > maxElems) throw new Error('bad length');
     if (kind === 1) { const b = r.bytes(len * 4); const a = new Int32Array(len); for (let j = 0; j < len; j++) a[j] = b.readInt32LE(4 * j); ins.push(a); }
-    else if (kind === 2) { const lo = r.u32() | 0, k = r.u32(); if (k < 1 || k > 256) throw new Error('bad one-hot size'); const parts = [];
-      for (let t = 0; t < k; t++) { const nb = r.u32(); if (nb !== Math.ceil(len / S)) throw new Error('bad block count'); const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); parts.push({ length: len, blocks }); }
-      ins.push({ length: len, onehot: { lo, k }, parts }); }
+    else if (kind === 2 || kind === 4) { const lo = r.u32() | 0, k = kind === 4 ? r.u32() : null, np = r.u32(); const kk = k ?? np;
+      if (kk < 1 || kk > 256 || (kind === 4 && (kk < 2 || np !== kk - 1))) throw new Error('bad one-hot size'); const parts = [];
+      for (let t = 0; t < np; t++) { const nb = r.u32(); if (nb !== Math.ceil(len / S)) throw new Error('bad block count'); const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); parts.push({ length: len, blocks }); }
+      ins.push({ length: len, onehot: { lo, k: kk }, parts }); }
     else if (kind === 0) { const nb = r.u32(); if (nb !== Math.ceil(len / S)) throw new Error('bad block count'); const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); ins.push({ length: len, blocks }); }
     else throw new Error('bad input kind'); }
   if (!r.done()) throw new Error('trailing bytes'); return ins; }
@@ -310,7 +312,7 @@ class LClient {
     if (onehot) { const [lo, hi] = onehot; const a = arr instanceof Int32Array ? arr : Int32Array.from(arr), len = a.length;
       for (let i = 0; i < len; i++) { const v = a[i]; if (v < lo || v > hi) throw new Error(`one-hot value ${v} outside [${lo}, ${hi}]`); }
       const ind = new Int32Array(len); const parts = [];
-      for (let t = lo; t <= hi; t++) { for (let i = 0; i < len; i++) ind[i] = a[i] === t ? 1 : 0; parts.push(this.encrypt(ind)); }
+      for (let t = lo; t <= (hi > lo ? hi - 1 : hi); t++) { for (let i = 0; i < len; i++) ind[i] = a[i] === t ? 1 : 0; parts.push(this.encrypt(ind)); }
       return { length: len, onehot: { lo, k: hi - lo + 1 }, parts }; }
     const a = Int32Array.from(arr); const blocks = [];
     for (let o = 0; o < Math.max(a.length, 1); o += S) blocks.push(n.lSerialize(n.lEncrypt(this.ctx, a.subarray(o, Math.min(o + S, a.length)))));
@@ -319,7 +321,7 @@ class LClient {
   async encryptAsync(arr, { onehot } = {}) {
     if (onehot) { const [lo, hi] = onehot; const a = arr instanceof Int32Array ? arr : Int32Array.from(arr), len = a.length;
       for (let i = 0; i < len; i++) { const v = a[i]; if (v < lo || v > hi) throw new Error(`one-hot value ${v} outside [${lo}, ${hi}]`); }
-      const parts = []; for (let t = lo; t <= hi; t++) { const ind = new Int32Array(len); for (let i = 0; i < len; i++) ind[i] = a[i] === t ? 1 : 0; parts.push(this.encryptAsync(ind)); }
+      const parts = []; for (let t = lo; t <= (hi > lo ? hi - 1 : hi); t++) { const ind = new Int32Array(len); for (let i = 0; i < len; i++) ind[i] = a[i] === t ? 1 : 0; parts.push(this.encryptAsync(ind)); }
       return { length: len, onehot: { lo, k: hi - lo + 1 }, parts: await Promise.all(parts) }; }
     const a = Int32Array.from(arr); const blocks = [];
     for (let o = 0; o < Math.max(a.length, 1); o += S) blocks.push(n.lEncryptBytesAsync(this.ctx, a.slice(o, Math.min(o + S, a.length))));
@@ -368,10 +370,13 @@ class LServer {
     const fresh = (x) => { if (n.lInfo(x).level !== plan.levels) throw new Error('inputs must be fresh encryptions for this plan'); return x; };
     switch (s.op) {
       case 'ohinput': { const e = args[s.index], d = plan.onehot[s.index];
-        if (!e || !e.onehot || e.onehot.lo !== d[0] || e.onehot.k !== d[1] - d[0] + 1 || e.parts.length !== e.onehot.k) throw new Error(`input ${s.index} must be one-hot over [${d[0]}, ${d[1]}]`);
+        if (!e || !e.onehot || e.onehot.lo !== d[0] || e.onehot.k !== d[1] - d[0] + 1 || !(e.parts.length === e.onehot.k || (e.onehot.k >= 2 && e.parts.length === e.onehot.k - 1))) throw new Error(`input ${s.index} must be one-hot over [${d[0]}, ${d[1]}]`);
         for (const p of e.parts) if (!Array.isArray(p.blocks) || p.blocks.length !== nb) throw new Error('input block count mismatch');
         const flat = yield e.parts.flatMap((p) => p.blocks.map((b) => ['lDeserialize', c, b])); flat.forEach(fresh);
-        return { oh: e.parts.map((_, t) => flat.slice(t * nb, (t + 1) * nb)), bcast: false }; }
+        const oh = e.parts.map((_, t) => flat.slice(t * nb, (t + 1) * nb));
+        if (oh.length === e.onehot.k - 1) { const ks = new Int32Array(oh.length).fill(-1); // compact upload: [x = hi] = 1 - sum of the others
+          oh.push(yield each(nb, (i) => ['lLinComb', c, oh.map((p) => p[i]), ks, 1, false])); }
+        return { oh, bcast: false }; }
       case 'input': { const e = args[s.index]; if (!e || !Array.isArray(e.blocks) || e.blocks.length !== nb) throw new Error('input block count mismatch');
         const blocks = yield e.blocks.map((b) => ['lDeserialize', c, b]); blocks.forEach(fresh); return { blocks, bcast: false }; }
       case 'plain': { const p = Int32Array.from(args[s.index]); const raw = each(nb, (i) => { const q = new Int32Array(S); q.set(p.subarray(i * S, Math.min((i + 1) * S, len))); return q; });

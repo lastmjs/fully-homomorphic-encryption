@@ -260,7 +260,8 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
         // stays a table when already lazy, or when the base is one-hot (any function of it costs no product)
         // (x * x of one small-range value also stays lazy: a later table absorbs it, and an early product would
         // widen the range past what a table can hold)
-        if (l instanceof U && (a instanceof U || b instanceof U || l.base instanceof R || (l.base instanceof E && (l.base.sym.onehot || (isSym(a) && isSym(b) && l.base.hi - l.base.lo < MAX_TABLE))))) return l;
+        // (any function of a raw input also stays lazy: forcing it is free on the client's digits, or affine)
+        if (l instanceof U && (a instanceof U || b instanceof U || l.base instanceof R || (l.base instanceof E && (l.base.sym.onehot || l.base.sym.op === 'input' || (isSym(a) && isSym(b) && l.base.hi - l.base.lo < MAX_TABLE))))) return l;
         return arith(op, a, b); }
       { const rc = radixCmp(op, a, b); if (rc !== null) return rc; }
       if ((op === '/' || op === '%') && isSym(b)) throw new FheError(`dividing by an encrypted value is not supported (${op})`);
