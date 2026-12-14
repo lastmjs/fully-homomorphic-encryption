@@ -186,7 +186,12 @@ impl LCtx {
         LCt { parts, fac: mm(x.fac, y.fac, T) }
     }
     /// Plaintext slots encoded for multiplication: NTT form in every ciphertext limb (public: no secret needed).
-    pub fn encode_plain(&self, m: &[i64]) -> LPlain { let pm = self.encode(m); LPlain { limbs: (0..self.levels()).map(|j| self.ntt_of(&pm, j)).collect() } }
+    pub fn encode_plain(&self, m: &[i64]) -> LPlain {
+        // a constant in every slot is the constant polynomial: its NTT is that constant everywhere (no transform)
+        if m.len() == N && m.iter().all(|&v| v.rem_euclid(T as i64) == m[0].rem_euclid(T as i64)) {
+            let c = m[0].rem_euclid(T as i64); let c = if c > T as i64 / 2 { c - T as i64 } else { c };
+            return LPlain { limbs: (0..self.levels()).map(|j| vec![c.rem_euclid(self.qs[j] as i64) as u32; N]).collect() } }
+        let pm = self.encode(m); LPlain { limbs: (0..self.levels()).map(|j| self.ntt_of(&pm, j)).collect() } }
     /// x * p slotwise, then a mod switch (a plaintext product grows the noise by about log2(t) + 7 bits, about
     /// a limb). Factor unchanged by the product.
     pub fn mul_plain(&self, x: &LCt, p: &LPlain) -> LCt {
@@ -477,6 +482,8 @@ mod tests {
         let ms: Vec<Vec<i64>> = (0..n).map(|r| (0..N as i64).map(|i| (i * (r as i64 + 2)) % 13 - 6).collect()).collect();
         let ws: Vec<Vec<i64>> = (0..n).map(|r| (0..N as i64).map(|i| (i * 31 + r as i64 * 7) % 2001 - 1000).collect()).collect();
         let cs: Vec<LCt> = ms.iter().map(|m| k.encrypt(m)).collect(); let ps: Vec<LPlain> = ws.iter().map(|w| srv.encode_plain(w)).collect();
+        let cst = srv.encode_plain(&vec![-7; N]); assert_eq!(k.decrypt(&srv.mul_plain(&cs[0], &cst)), (0..N).map(|i| c(-7 * ms[0][i] as i128)).collect::<Vec<_>>());
+        assert_eq!(cst.limbs[0], { let pm = srv.encode(&vec![-7; N]); srv.ntt_of(&pm, 0) }); // fast path = general path
         let y = srv.mul_plain(&cs[0], &ps[0]); assert_eq!(k.decrypt(&y), (0..N).map(|i| c(ms[0][i] as i128 * ws[0][i] as i128)).collect::<Vec<_>>());
         let sq = srv.mod_switch(&srv.mul(&cs[1], &cs[1], &ev)); // other level and factor, mixed in below
         let mut xs: Vec<&LCt> = cs.iter().collect(); xs[2] = &sq;

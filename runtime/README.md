@@ -201,4 +201,9 @@ n.lDecrypt(cli, n.lDeserialize(cli, n.lSerialize(y)), 3); // [2, 6, 12]
 - 16384 slots per ciphertext. Plaintext modulus 65537 (default build only; `tbig` builds can't go leveled).
 - Cost: about 150 ns per slot per product at L = 3, 340 at L = 6, 740 at L = 10 (`tests/leveled.js`, `cargo test leveled_bench -- --ignored`).
 
+**Example: `examples/leveled_mlp.js`.** A 2-layer network (8 → 8 → 4, square activation) runs over 16384 encrypted inputs on a server that holds no secret, with L = 4. Results:
+- exact against plain JS;
+- 37 ms for the network, against 9–10 ms for the same loop in plain JS (about 4×, or 2.3 µs per inference);
+- 512 KiB per encrypted input column and a 2.5 MiB evaluation key.
+
 The non-leveled API stays the faster path for shallow programs: about 7× native per op, with the client refreshing.
