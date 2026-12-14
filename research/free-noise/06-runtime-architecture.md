@@ -41,3 +41,12 @@ Known ways out:
 - Chen–Ishai–Jain et al. (2026): candidate secret-key DEPIR with constant storage overhead. **This is the setting that matches the single-user goal.**
 
 **Door 3 ladder today:** linear scan ≈ n·c_slot; DEPIR ≈ 10⁵× per read. Secret-key DEPIR with constant overhead is the most promising lead. *Follow-up: read the Chen–Ishai–Jain et al. construction and its assumptions (it is a "candidate", so it may be attackable — a natural target for this project's attack track).*
+
+**Secret-key DEPIR lead: Chen–Ishai–Jain–Mour–Rosen–Xing (2026).**
+- Built on the "permuted code" blueprint (Boyle–Ishai–Pass–Wootters; Canetti–Holmgren–Richelson 2017).
+- Constant storage overhead (4.2× for a 37 GB database of 18-bit records) and **k^{o(1)} online server work**: under 600 KB read per query.
+- If it is secure, oblivious reads cost ≈ 10³–10⁴× native, not 10⁶×.
+- Its assumptions are **new and unstandard**: hidden permutations of Reed–Muller-type codewords. Earlier permuted-code PIR candidates have been attacked (e.g. Bordage–Lavauzelle-type analyses).
+- **Attack-track target, door 3.** The secret-key setting also needs a full answer to *writes* (updates re-permute).
+
+Also noted: "Doubly-Efficient PIR from Modular Forms" (arXiv 2611.11859), a new algebraic route; to read.
