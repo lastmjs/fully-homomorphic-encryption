@@ -40,6 +40,9 @@ int main() {
     double f5 = bench([&] { auto acc = cc->EvalMultNoRelin(X[0], Y[0]); for (size_t c = 1; c < C; c++) acc = cc->EvalAdd(acc, cc->EvalMultNoRelin(X[c], Y[c])); acc = cc->Relinearize(acc); auto s = cc->EvalSum(acc, S); }, 1);
     // W6: same with relinearization after every product.
     double f6 = bench([&] { auto acc = cc->EvalMult(X[0], Y[0]); for (size_t c = 1; c < C; c++) acc = cc->EvalAdd(acc, cc->EvalMult(X[c], Y[c])); auto s = cc->EvalSum(acc, S); }, 1);
+    auto lazyacc = cc->EvalMultNoRelin(X[0], Y[0]);
+    double f7 = bench([&] { auto r = cc->Relinearize(lazyacc); auto s = cc->EvalSum(r, S); }, 3);
+    printf("W7 final relin + EvalSum (fixed cost): %.1f ms\n", f7 * 1e3);
     auto row = [](const char* name, double f, double nat) { printf("%-28s fhe=%9.1f ms native=%8.3f ms slowdown=%9.0fx\n", name, f * 1e3, nat * 1e3, f / nat); };
     row("W1 sum", f1, n1); row("W2 affine 3x+7", f2, n2); row("W3 dot with plain weights", f3, n3); row("W4 ct*ct elementwise", f4, n4); row("W5 ct.ct dot, lazy relin", f5, n5); row("W6 ct.ct dot, eager relin", f6, n5);
     return 0;
