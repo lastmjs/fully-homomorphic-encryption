@@ -172,3 +172,8 @@ Linear and aggregate JS workloads on encrypted data are **within 10× of plain N
 - **0.78 ms per ciphertext ≈ 47.5 ns ≈ 142 cycles per coefficient.**
 - **Caveat:** noise grows additively (no modulus consumption, no refresh) only when the GSW plaintext has **small norm**: a bit, a constant, or a monomial (CMux, blind rotation, branching programs). Slot-packed GSW plaintexts have large coefficients and multiply the noise by ≈ N·t.
 - So the refresh-free regime (note 05: input-controlled branching) costs ≈ 50 ns per coefficient per CMux step. Bits processed per step depend on packing: e.g. a CMux over N/2 packed LUT entries (vertical packing) handles one table lookup per ciphertext op.
+
+### Correctness check of the fast kernels (`bgv-toy/`, now using tfhe-ntt pointwise ops)
+- With the vectorized mul-acc and in-place digit relinearization, the toy BGV still **decrypts correctly** after mul + relin, and after mul + relin + modulus switch (N = 4096, t = 65537, three 36-bit limbs).
+- Cost: tensor ≈ 130 and relinearization ≈ 450 cycles per coefficient (64-bit NTT plan, 36-bit primes). That is consistent with the 31-bit timing kernel (≈ 290 cycles total) once prime size is accounted for (64-bit plan ≈ 2.5× per NTT, note 04).
+- **The tuned-kernel numbers rest on a correct implementation, not only timing loops.**

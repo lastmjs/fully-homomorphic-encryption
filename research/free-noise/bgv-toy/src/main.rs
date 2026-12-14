@@ -42,7 +42,7 @@ impl Ctx {
     fn uniform(&self, r: &mut Rng, ell: usize) -> Poly { (0..ell).map(|i| (0..self.n).map(|_| r.next() % self.qs[i]).collect()).collect() }
     fn add(&self, a: &Poly, b: &Poly) -> Poly { a.iter().zip(b).enumerate().map(|(i, (x, y))| { let q = self.qs[i]; x.iter().zip(y).map(|(u, v)| { let s = u + v; if s >= q { s - q } else { s } }).collect() }).collect() }
     fn sub(&self, a: &Poly, b: &Poly) -> Poly { a.iter().zip(b).enumerate().map(|(i, (x, y))| { let q = self.qs[i]; x.iter().zip(y).map(|(u, v)| if u >= v { u - v } else { u + q - v }).collect() }).collect() }
-    fn mul(&self, a: &Poly, b: &Poly) -> Poly { a.iter().zip(b).enumerate().map(|(i, (x, y))| { let q = self.qs[i]; x.iter().zip(y).map(|(u, v)| mulmod(*u, *v, q)).collect() }).collect() }
+    fn mul(&self, a: &Poly, b: &Poly) -> Poly { a.iter().zip(b).enumerate().map(|(i, (x, y))| { let mut acc = vec![0u64; self.n]; self.plans[i].mul_accumulate(&mut acc, x, y); acc }).collect() }
     fn scale(&self, a: &Poly, c: &[u64]) -> Poly { a.iter().enumerate().map(|(i, x)| x.iter().map(|u| mulmod(*u, c[i], self.qs[i])).collect()).collect() }
     fn to_coeff(&self, a: &Poly) -> Vec<Vec<u64>> { a.iter().enumerate().map(|(i, x)| { let mut p = x.clone(); self.plans[i].inv(&mut p); self.plans[i].normalize(&mut p); p }).collect() }
     /// CRT-reconstruct centered coefficients (requires Q < 2^126).
@@ -111,15 +111,17 @@ fn main() {
     let tensor = |a: &Ct, b: &Ct| Ct { c: vec![ctx.mul(&a.c[0], &b.c[0]), ctx.add(&ctx.mul(&a.c[0], &b.c[1]), &ctx.mul(&a.c[1], &b.c[0])), ctx.mul(&a.c[1], &b.c[1])] };
     let relin = |ct: &Ct| -> Ct {
         let c2 = ctx.to_coeff(&ct.c[2]);
-        let mut c0 = ct.c[0].clone(); let mut c1 = ct.c[1].clone();
-        for i in 0..ell {
-            // digit i: c2 mod q_i, lifted to all limbs
-            let d: Vec<i64> = c2[i].iter().map(|&x| x as i64).collect();
-            let dp = ctx.from_signed(&d, ell);
-            c0 = ctx.add(&c0, &ctx.mul(&dp, &ksk[i].0));
-            c1 = ctx.add(&c1, &ctx.mul(&dp, &ksk[i].1));
-        }
-        Ct { c: vec![c0, c1] }
+        // Accumulate digit products in place: acc_j += NTT_j(c2 mod q_i) * ksk_i[j].
+        let mut a0: Poly = (0..ell).map(|_| vec![0u64; n]).collect(); let mut a1 = a0.clone();
+        let mut buf = vec![0u64; n];
+        for i in 0..ell { for j in 0..ell {
+            let qj = qs[j];
+            for (b, &x) in buf.iter_mut().zip(&c2[i]) { *b = if x >= qj { x % qj } else { x }; }
+            ctx.plans[j].fwd(&mut buf);
+            ctx.plans[j].mul_accumulate(&mut a0[j], &buf, &ksk[i].0[j]);
+            ctx.plans[j].mul_accumulate(&mut a1[j], &buf, &ksk[i].1[j]);
+        } }
+        Ct { c: vec![ctx.add(&ct.c[0], &a0), ctx.add(&ct.c[1], &a1)] }
     };
     // BGV modulus switch: drop the top limb q_L; message is multiplied by q_L^{-1} mod t.
     let modswitch = |ct: &Ct| -> Ct {
