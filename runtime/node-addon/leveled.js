@@ -36,7 +36,14 @@ const n = !process.env.FHE_JSPROF ? n0 : (() => { const st = {}, w = {}; const t
     v.c++; if (r && typeof r.then === 'function') return r.then((x) => { const e = process.hrtime.bigint(); v.ms += Number(e - t) / 1e6; if (tr) tr.push([k, Number(t) / 1e6, Number(e) / 1e6]); return x; });
     const e = process.hrtime.bigint(); v.ms += Number(e - t) / 1e6; if (tr) tr.push([k, Number(t) / 1e6, Number(e) / 1e6]); return r; }; }
   return w; })();
-const S = 16384, T = 65537, MAX_LEVELS = 13;
+const S = 16384, MAX_LEVELS = 13;
+// plaintext modulus of the plan being built (compileLeveled / compileSegmented set it for the duration of the call)
+let T = 65537;
+const isPrime = (p) => { if (p < 2) return false; for (let d = 2; d * d <= p; d++) if (p % d === 0) return false; return true; };
+const validT = (t) => Number.isInteger(t) && t > 2 && t < 2 ** 20 && t % 32768 === 1 && isPrime(t);
+/** Run f with plaintext modulus t (a prime = 1 mod 2N below 2^20: 65537, 163841, 557057, 786433, ...). */
+function withT(t, f) { if (!validT(t)) throw new Error(`plaintext modulus ${t}: must be a prime = 1 mod 32768 below 2^20 (e.g. 65537, 163841, 557057)`);
+  const prev = T; T = t; try { return f(); } finally { T = prev; } }
 
 const lg = (v) => (v <= 1 ? 0 : Math.ceil(Math.log2(v)));
 function psSplit(d) { let best = null;
@@ -95,7 +102,8 @@ function table(x, y, f, out) {
 const growth = (vals) => vals.reduce((a, v) => a + Math.abs(v), 0);
 const MAP_SWITCH = 16, ROW_NOSWITCH = 1 << 10; // noise growth (sum |k|) thresholds: see lin_comb_sw and note 14
 
-function compileLeveled(fn, { arity, plainInputs = [], onehot = {}, elideRelin = 'auto' } = {}) {
+function compileLeveled(fn, opts = {}) { return withT(opts.t ?? T, () => compileLeveled1(fn, opts)); }
+function compileLeveled1(fn, { arity, plainInputs = [], onehot = {}, elideRelin = 'auto' } = {}) {
   const plainSet = new Set(plainInputs);
   const oh = new Map(Object.entries(onehot).map(([k, d]) => { const i = Number(k);
     if (!Number.isInteger(i) || plainSet.has(i) || !Array.isArray(d) || d.length !== 2 || !d.every(Number.isSafeInteger) || d[1] < d[0] || d[1] - d[0] > 255) throw new Error('onehot: { index: [lo, hi] } with at most 256 values');
@@ -185,7 +193,8 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {}, elideRelin =
     info.set(s, r);
   }
   const depth = Math.max(...order.map((s) => info.get(s).depth));
-  let levels = Math.max(2, depth + 1);
+  // a larger t leaves too little room in the last 31-bit limb: results stay at level >= 2 (bgv31 t_dot test)
+  let levels = Math.max(2, depth + 1 + (T > 65537 ? 1 : 0));
   // relinearization elision: a product whose value flows only through linear ops into results stays 3-part (the key
   // holder decrypts with s^2), so it needs no key switch at all. 3-part values must stay at level >= 2 (a switch into
   // the last 31-bit limb adds noise ~ t r s^2), so each such value needs levels - depth >= 2.
@@ -202,9 +211,9 @@ function compileLeveled(fn, { arity, plainInputs = [], onehot = {}, elideRelin =
     for (const s of order) s.raw = raw.includes(s); }
   if (levels > MAX_LEVELS) throw new Error(`program needs ${depth} levels of depth; at most ${MAX_LEVELS - 1} fit (N = 2^14, 128-bit security). Split it, or refresh through the key holder.`);
   for (const s of order) if (!['ohmap', 'ohmapoh', 'oh2', 'ohgen'].includes(s.op) && s.args.some((a) => a.onehot)) throw new Error('internal: one-hot value used directly');
-  const plan = { levels, depth, usesSum, order, info, outs: out.args, multi, arity: inputs.length, plainInputs: [...plainSet], onehot: Object.fromEntries([...oh].map(([i, d]) => [i, [d.lo, d.hi]])) };
+  const plan = { t: T, levels, depth, usesSum, order, info, outs: out.args, multi, arity: inputs.length, plainInputs: [...plainSet], onehot: Object.fromEntries([...oh].map(([i, d]) => [i, [d.lo, d.hi]])) };
   plan.toJSON = () => { const id = new Map(order.map((s, i) => [s, i]));
-    return { v: 1, kind: 'leveled', inputs: inputs.length, plainInputs: [...plainSet], onehot: plan.onehot, outs: plan.outs.map((s) => id.get(s)), multi, nodes: order.map((s) => {
+    return { v: 1, kind: 'leveled', t: plan.t, inputs: inputs.length, plainInputs: [...plainSet], onehot: plan.onehot, outs: plan.outs.map((s) => id.get(s)), multi, nodes: order.map((s) => {
       const o = { op: s.op, args: s.args.map((a) => id.get(a)) };
       if (s.op === 'input' || s.op === 'plain') o.index = s.index; if (s.op === 'scale' || s.op === 'addc') o.k = s.extra;
       if (s.op === 'lut') { o.lo = s.extra.lo; o.vals = Array.from(s.extra.vals); }
@@ -218,16 +227,17 @@ const ARITY = { dotp: -1, dote: -1, lcomb: -2, input: 0, plain: 0, ohinput: 0, a
 /** Rebuild a plan from toJSON() output (untrusted input: validated, then recompiled with the same checks). */
 function fromJSON(j, { maxNodes = 2000 } = {}) {
   if (!j || j.v !== 1 || j.kind !== 'leveled' || !Number.isInteger(j.inputs) || j.inputs < 1 || j.inputs > 64 || !Array.isArray(j.nodes) || j.nodes.length < 1 || j.nodes.length > maxNodes) throw new Error('bad leveled plan');
+  const t = j.t ?? 65537; if (!validT(t)) throw new Error('bad plaintext modulus'); const H = (t - 1) / 2;
   const plainInputs = j.plainInputs ?? []; if (!Array.isArray(plainInputs) || !plainInputs.every((i) => Number.isInteger(i) && i >= 0 && i < j.inputs)) throw new Error('bad plainInputs');
   const onehot = j.onehot ?? {}; if (typeof onehot !== 'object' || onehot === null || Array.isArray(onehot)) throw new Error('bad onehot');
   j.nodes.forEach((nd, i) => {
     if (!nd || typeof nd !== 'object' || typeof nd.op !== 'string' || !Object.hasOwn(ARITY, nd.op) || !Array.isArray(nd.args) || !nd.args.every((a) => Number.isInteger(a) && a >= 0 && a < i)) throw new Error(`bad node ${i}`);
     if (ARITY[nd.op] >= 0 ? nd.args.length !== ARITY[nd.op] : ARITY[nd.op] === -1 ? (nd.args.length < 2 || nd.args.length % 2 || nd.args.length > 2048) : (nd.args.length < 1 || nd.args.length > 1024)) throw new Error(`bad node ${i}`);
-    if (nd.op === 'lcomb' && (!(nd.c0 === undefined || (Number.isInteger(nd.c0) && Math.abs(nd.c0) <= 32768)) || !Array.isArray(nd.ks) || nd.ks.length !== nd.args.length || !nd.ks.every((v) => Number.isInteger(v) && Math.abs(v) <= 32768))) throw new Error(`bad lcomb at ${i}`);
+    if (nd.op === 'lcomb' && (!(nd.c0 === undefined || (Number.isInteger(nd.c0) && Math.abs(nd.c0) <= H)) || !Array.isArray(nd.ks) || nd.ks.length !== nd.args.length || !nd.ks.every((v) => Number.isInteger(v) && Math.abs(v) <= H))) throw new Error(`bad lcomb at ${i}`);
     if ((nd.op === 'input' || nd.op === 'plain' || nd.op === 'ohinput') && (!Number.isInteger(nd.index) || nd.index < 0 || nd.index >= j.inputs || (nd.op === 'plain') !== plainInputs.includes(nd.index) || (nd.op === 'ohinput') !== Object.hasOwn(onehot, String(nd.index)))) throw new Error(`bad input node ${i}`);
-    if (['ohmap', 'oh2', 'ohmapoh', 'ohgen'].includes(nd.op) && (!Array.isArray(nd.vals) || !nd.vals.every((v) => Number.isInteger(v) && Math.abs(v) <= 32768))) throw new Error(`bad table at ${i}`);
+    if (['ohmap', 'oh2', 'ohmapoh', 'ohgen'].includes(nd.op) && (!Array.isArray(nd.vals) || !nd.vals.every((v) => Number.isInteger(v) && Math.abs(v) <= H))) throw new Error(`bad table at ${i}`);
     if ((nd.op === 'scale' || nd.op === 'addc') && !Number.isSafeInteger(nd.k)) throw new Error(`bad constant at ${i}`);
-    if (nd.op === 'lut' && (!Number.isSafeInteger(nd.lo) || !Array.isArray(nd.vals) || nd.vals.length < 1 || nd.vals.length > 1025 || !nd.vals.every((v) => Number.isInteger(v) && Math.abs(v) <= 32768))) throw new Error(`bad table at ${i}`);
+    if (nd.op === 'lut' && (!Number.isSafeInteger(nd.lo) || !Array.isArray(nd.vals) || nd.vals.length < 1 || nd.vals.length > 1025 || !nd.vals.every((v) => Number.isInteger(v) && Math.abs(v) <= H))) throw new Error(`bad table at ${i}`);
   });
   const fn = (...ins) => { const v = [];
     for (const nd of j.nodes) { const a = (k) => v[nd.args[k]];
@@ -247,7 +257,7 @@ function fromJSON(j, { maxNodes = 2000 } = {}) {
     if (j.outs === undefined) return v[v.length - 1];
     if (!Array.isArray(j.outs) || !j.outs.length || j.outs.length > 256 || !j.outs.every((i) => Number.isInteger(i) && i >= 0 && i < v.length)) throw new Error('bad outs');
     const o = j.outs.map((i) => v[i]); return j.multi ? o : (o.length === 1 ? o[0] : (() => { throw new Error('bad outs'); })()); };
-  return compileLeveled(fn, { arity: j.inputs, plainInputs, onehot });
+  return compileLeveled(fn, { arity: j.inputs, plainInputs, onehot, t });
 }
 // Wire formats (little endian). Keys: [u32 jsonLen][plan JSON][u32 evkLen][evk][u32 galLen][galois]
 // Run request: [u32 count] then per input: [u8 kind 0 = encrypted, 1 = plaintext Int32][u32 length]
@@ -294,7 +304,7 @@ function decodeOut(buf) { if (buf.length >= 4 && buf.readUInt32LE(0) === 0xfffff
   const blocks = []; for (let j = 0; j < nb; j++) blocks.push(r.bytes(r.u32())); if (!r.done()) throw new Error('trailing bytes'); return { length, blocks }; }
 
 class LClient {
-  constructor(plan) { this.plan = plan; this.ctx = n.lContext(plan.levels); }
+  constructor(plan) { this.plan = plan; this.ctx = n.lContext(plan.levels, false, plan.t ?? 65537); }
   keys() { return { levels: this.plan.levels, evk: n.lEvk(this.ctx), galois: this.plan.usesSum ? n.lGaloisKeys(this.ctx) : null }; }
   encrypt(arr, { onehot } = {}) {
     if (onehot) { const [lo, hi] = onehot; const a = arr instanceof Int32Array ? arr : Int32Array.from(arr), len = a.length;
@@ -321,7 +331,7 @@ class LClient {
 class LServer {
   constructor(plan, keys) {
     if (keys.levels !== plan.levels) throw new Error('keys were made for a different plan depth');
-    this.plan = plan; this.ctx = n.lContext(plan.levels, true); this.evk = n.lLoadEvk(this.ctx, keys.evk);
+    this.plan = plan; this.ctx = n.lContext(plan.levels, true, plan.t ?? 65537); this.evk = n.lLoadEvk(this.ctx, keys.evk);
     this.gk = plan.usesSum ? n.lLoadGaloisKeys(this.ctx, keys.galois) : null;
     this.full = new Map();
   }
@@ -426,4 +436,4 @@ class LServer {
   }
 }
 
-module.exports = { LSym, compileLeveled, fromJSON, select, table, ohDomain, encodeInput, checkInput, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };
+module.exports = { withT, validT, LSym, compileLeveled, fromJSON, select, table, ohDomain, encodeInput, checkInput, LClient, LServer, polyDepth, lutDepth, encodeKeys, decodeKeys, encodeRun, decodeRun, encodeOut, decodeOut };

@@ -8,7 +8,7 @@
 //   const client = new SegClient(prog);                       // keys for every segment
 //   const servers = prog.segments.map((s, k) => new LServer(s.plan, client.keys(k)));
 //   const out = await client.run([xs], (k, enc) => servers[k].runAsync(...enc));
-const { LSym, compileLeveled, table, LClient, lutDepth } = require('./leveled.js');
+const { LSym, compileLeveled, table, LClient, lutDepth, withT } = require('./leveled.js');
 
 const LEAF = new Set(['input', 'plain', 'ohinput']);
 // depth estimate of one op on the unfused graph (>= what compileLeveled will find after fusion)
@@ -36,7 +36,11 @@ function rebuild(s, a) {
   throw new Error(`cannot segment op ${s.op}`);
 }
 
-function compileSegmented(fn, { arity, plainInputs = [], onehot = {}, maxDepth = 6, maxSegments = 64 } = {}) {
+// deepest exact chain of worst-case products per plaintext modulus (bgv31 t_depth test: 12, 8, 6, 6), less a margin
+const DEPTH_FOR_T = { 65537: 12, 163841: 7, 557057: 5, 786433: 5 };
+function compileSegmented(fn, opts = {}) { const t = opts.t ?? 65537; const cap = DEPTH_FOR_T[t] ?? 4;
+  return withT(t, () => compileSegmented1(fn, { ...opts, maxDepth: Math.min(opts.maxDepth ?? 6, cap) })); }
+function compileSegmented1(fn, { arity, plainInputs = [], onehot = {}, maxDepth = 6, maxSegments = 64, t = 65537 } = {}) {
   if (!Number.isInteger(maxDepth) || maxDepth < 2 || maxDepth > 12) throw new Error('maxDepth: 2..12');
   const plainSet = new Set(plainInputs);
   const ohd = new Map(Object.entries(onehot).map(([k, d]) => [Number(k), d]));
@@ -83,10 +87,10 @@ function compileSegmented(fn, { arity, plainInputs = [], onehot = {}, maxDepth =
       for (const s of body) val.set(s, rebuild(s, s.args.map((a) => val.get(a))));
       // one-hot values handed to a later segment travel as their value (the client re-encodes them)
       return outList.map((s) => (s.onehot ? val.get(s).map((u) => u) : val.get(s))); };
-    const plan = compileLeveled(f, { arity: ins.length, plainInputs: segPlain, onehot: segOH });
+    const plan = compileLeveled(f, { arity: ins.length, plainInputs: segPlain, onehot: segOH, t });
     segments.push({ plan, ins, outs: outList });
   }
-  return { segments, outs, multi, arity: n, plainInputs: [...plainSet], onehot: Object.fromEntries(ohd) };
+  return { t, segments, outs, multi, arity: n, plainInputs: [...plainSet], onehot: Object.fromEntries(ohd) };
 }
 
 /** Key holder for a segmented program: keys per segment; run() drives the segments, refreshing between them. */

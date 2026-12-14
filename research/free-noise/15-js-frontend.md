@@ -106,3 +106,24 @@ What remains:
 **Known limit:** values must fit in 16 bits signed. The ways past it are:
 - CRT over several plaintext moduli, with one plan per t (needs leveled builds for other t);
 - digit arithmetic with carries, so that a wide value never exists as one slot value.
+
+## Wider values: the plaintext modulus per plan
+
+The leveled backend now takes t at runtime: `LCtx::new_t`, `lContext(levels, public, t)`, `compileLeveled(fn, { t })`, with `plan.t` carried in the plan JSON. t must be a prime ≡ 1 mod 2N below 2^20, i.e. one of 65537, 163841, 557057, 786433.
+
+`compileJS` (`t: 'auto'`) tries these in order and keeps the first whose ±(t−1)/2 holds every value the range analysis finds.
+
+The cost is depth, measured in the bgv31 `t_depth` test as a chain of worst-case squarings on 13 levels:
+
+| t | exact to depth | segment depth cap |
+|---|---|---|
+| 65537 | 12 | 12 |
+| 163841 | 8 | 7 |
+| 557057 | 6 | 5 |
+| 786433 | 6 | 5 |
+
+The noise after each product, relinearization and switch grows with t, and above 65537 it no longer settles at a floor. In addition, the last 31-bit limb is too small to decrypt at t > 65537 (`t_dot`), so those plans get one extra level and end at level ≥ 2.
+
+Wide fuzzing (inputs up to ~1500 values, 14 seeds): 133/140 exact (before: 34/40 at t = 65537), 7 refused for values beyond ±393216, none wrong. One bug the fuzzer found: `Math.min(...vals)` over a ~330k-value domain overflowed the stack.
+
+**Beyond 2^19:** CRT over two plans works for ring operations only. Comparisons and tables need the value itself, so they would need digit arithmetic with carries.

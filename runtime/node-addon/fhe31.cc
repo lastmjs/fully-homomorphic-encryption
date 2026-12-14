@@ -27,7 +27,7 @@ EVec* bgv_mul_plain_enc(const Ctx*, const EVec*, const PVec*); EVec* bgv_add_pla
 bool bgv_decrypt(const Ctx*, const EVec*, int32_t*); int64_t bgv_decrypt_total(const Ctx*, const EVec*, bool*);
 // leveled BGV (relinearization + modulus switching; one block of up to 16384 slots per ciphertext)
 struct LCtx; struct LCt; struct Evk;
-LCtx* lbgv_new(uint32_t); LCtx* lbgv_new_public(uint32_t); LCtx* lbgv_new_from_key(const uint8_t*, size_t); void lbgv_free_ctx(LCtx*); uint32_t lbgv_levels(const LCtx*);
+LCtx* lbgv_new(uint32_t); LCtx* lbgv_new_public(uint32_t); LCtx* lbgv_new_t(uint32_t, uint32_t, bool); uint32_t lbgv_t(const LCtx*); LCtx* lbgv_new_from_key(const uint8_t*, size_t); void lbgv_free_ctx(LCtx*); uint32_t lbgv_levels(const LCtx*);
 uint8_t* lbgv_export_key(const LCtx*, size_t*); uint8_t* lbgv_evk(LCtx*, size_t*); Evk* lbgv_load_evk(const LCtx*, const uint8_t*, size_t); void lbgv_free_evk(Evk*);
 LCt* lbgv_encrypt(LCtx*, const int32_t*, size_t); bool lbgv_decrypt(const LCtx*, const LCt*, int32_t*, size_t); void lbgv_free(LCt*);
 uint32_t lbgv_level(const LCt*); uint32_t lbgv_parts(const LCt*);
@@ -190,11 +190,12 @@ static napi_value bufOut(napi_env env, uint8_t* p, size_t n, bool wipe) {
     bgv_free_bytes(p, n); if (st != napi_ok) return err(env, "buffer"); return b; }
 // lContext(levels) -> client context (fresh secret); lContext(levels, true) -> keyless server context; lContext(keyBytes) -> client from key
 static napi_value LContext(napi_env env, napi_callback_info info) {
-    napi_value a[2]; size_t argc = args(env, info, a, 2); if (argc < 1) return err(env, "lContext(levels | key)");
+    napi_value a[3]; size_t argc = args(env, info, a, 3); if (argc < 1) return err(env, "lContext(levels | key[, public, t])");
     void* d; size_t n; if (bytesArg(env, a[0], &d, &n)) return wrapT(env, lbgv_new_from_key(static_cast<uint8_t*>(d), n), &LCTX_TAG, finLCtx, 0, "invalid leveled key");
     uint32_t lv = 0; if (napi_get_value_uint32(env, a[0], &lv) != napi_ok) return err(env, "levels must be an integer");
     bool pub = false; if (argc >= 2) napi_get_value_bool(env, a[1], &pub);
-    return wrapT(env, pub ? lbgv_new_public(lv) : lbgv_new(lv), &LCTX_TAG, finLCtx, 0, "levels must be in [2, 13]"); }
+    uint32_t t = 65537; if (argc >= 3 && napi_get_value_uint32(env, a[2], &t) != napi_ok) return err(env, "t must be an integer");
+    return wrapT(env, t == 65537 ? (pub ? lbgv_new_public(lv) : lbgv_new(lv)) : lbgv_new_t(lv, t, pub), &LCTX_TAG, finLCtx, 0, "levels must be in [2, 13] and t a prime = 1 mod 32768 below 2^20"); }
 static LCtx* lctx(napi_env env, napi_value v) { return argT<LCtx>(env, v, &LCTX_TAG); }
 // Async variants (lXxxAsync -> Promise): the Rust call runs on the libuv pool (UV_THREADPOOL_SIZE threads), so
 // independent operations of a plan run concurrently. Every JS wrapper the call reads is referenced until it ends.

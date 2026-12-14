@@ -19,7 +19,10 @@ const acorn = require('acorn');
 const { compileSegmented } = require('./segmented.js');
 const { table, LSym } = require('./leveled.js');
 
-const T = 65537, HALF = 32768, MAX_TABLE = 1025;
+const MAX_TABLE = 1025;
+// plaintext moduli tried in order (t = 'auto'): the smallest whose +-(t-1)/2 holds every value of the program
+const T_CHOICES = [65537, 163841, 557057, 786433];
+let T = 65537, HALF = 32768;
 class FheError extends Error {}
 
 // ---------- source rewriting ----------
@@ -85,7 +88,7 @@ const num = (v) => (typeof v === 'boolean' ? +v : v);
 
 function makeRuntime({ wrap, maxLength, radix = 16 }) {
   const check = (lo, hi, what) => {
-    if (!wrap && (lo < -HALF || hi > HALF)) throw new FheError(`${what}: the value may lie in [${lo}, ${hi}], outside +-${HALF} (plaintext modulus ${T}), so it could wrap. Narrow the input ranges, rescale, or pass { wrap: true } for modular arithmetic`);
+    if (!wrap && (lo < -HALF || hi > HALF)) throw wrapErr(`${what}: the value may lie in [${lo}, ${hi}], outside +-${HALF} (plaintext modulus ${T}), so it could wrap. Narrow the input ranges, rescale, or pass { wrap: true } for modular arithmetic`);
     return [Math.max(lo, -HALF), Math.min(hi, HALF)]; };
   const mk = (sym, lo, hi, what) => { const [a, b] = check(lo, hi, what); return new E(sym, a, b); };
   // turn a lazy U into an encrypted table lookup
@@ -101,7 +104,7 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     const vals = []; for (let x = r.lo; x <= r.hi; x++) { const y = num(f(x)); if (!Number.isInteger(y)) throw new FheError(`a function of an encrypted value gave ${y} for input ${x}: only integers can be encrypted (use Math.floor/Math.round)`); vals.push(y); }
     if (vals.every((y) => y === vals[0])) return vals[0];
     if (vals.every((y, i) => y === r.lo + i)) return toE(r);
-    const lo = Math.min(...vals), hi = Math.max(...vals);
+    const lo = vals.reduce((m, v) => (v < m ? v : m), Infinity), hi = vals.reduce((m, v) => (v > m ? v : m), -Infinity);
     // piecewise linear with few pieces (min, max, clamp, relu, steps, ternaries with linear branches):
     // f = lin_0(x) + sum_p [x >= start_p] (lin_p - lin_{p-1})(x), each indicator digitwise (n - 1 products).
     // Intermediate values may wrap mod t; the result is exact because it lies in range.
@@ -218,7 +221,7 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
     if (vals.length >= 2) { const sl = vals[1] - vals[0]; if (vals.every((r, i) => r === vals[0] + sl * i)) { const c0 = vals[0] - sl * b.lo;
         const lo2 = Math.min(vals[0], vals[vals.length - 1]), hi2 = Math.max(vals[0], vals[vals.length - 1]);
         if (sl === 1 && c0 === 0) return b; return mk(sl === 1 ? b.sym.add(c0) : c0 ? b.sym.mul(sl).add(c0) : b.sym.mul(sl), lo2, hi2, 'affine'); } }
-    const lo = Math.min(...vals), hi = Math.max(...vals);
+    const lo = vals.reduce((m, v) => (v < m ? v : m), Infinity), hi = vals.reduce((m, v) => (v > m ? v : m), -Infinity);
     if (vals.every((r, i) => r === b.lo + i)) return b; // identity
     return mk(b.sym.lut(b.lo, b.hi, (x) => vals[x - b.lo]), lo, hi, 'table');
   };
@@ -310,7 +313,16 @@ function makeRuntime({ wrap, maxLength, radix = 16 }) {
  * scope:  { name: value } plain constants and helper functions the source refers to (the source is recompiled,
  *         so it does not see the variables around it).
  */
-function compileJS(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, scope = {}, radix = 16 } = {}) {
+const wrapErr = (m) => Object.assign(new FheError(m), { wrapError: true });
+function compileJS(fn, opts = {}) {
+  const { t = 'auto', wrap = false } = opts;
+  const ts = t === 'auto' ? (wrap ? [65537] : T_CHOICES) : [t];
+  for (let i = 0; i < ts.length; i++) { const [pT, pH] = [T, HALF]; T = ts[i]; HALF = (T - 1) / 2;
+    try { const prog = compileJS1(fn, opts); prog.t = T; return prog; }
+    catch (e) { if (!(e instanceof FheError && e.wrapError && i + 1 < ts.length)) throw e; }
+    finally { T = pT; HALF = pH; } }
+}
+function compileJS1(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, scope = {}, radix = 16 } = {}) {
   if (!Number.isInteger(radix) || radix < 2 || radix > 64) throw new FheError('radix: 2..64');
   const source = typeof fn === 'function' ? fn.toString() : String(fn);
   const { code, params } = rewrite(source);
@@ -337,7 +349,7 @@ function compileJS(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, sc
     const r = user(...args); const outs = Array.isArray(r) ? r : [r];
     const syms2 = outs.map((o, i) => { let v = rt.force(o);
       if (isNum(v)) { // constant on the declared ranges: still an encrypted result (input * 0 + k; reveals nothing)
-        const k = num(v); if (!Number.isInteger(k) || Math.abs(k) > HALF) throw new FheError(`result ${i} is the constant ${k}: only integers within +-${HALF}`);
+        const k = num(v); if (!Number.isInteger(k) || Math.abs(k) > HALF) throw wrapErr(`result ${i} is the constant ${k}: only integers within +-${HALF}`);
         const e = args.find((x) => x instanceof E && !(decl[args.indexOf(x)] && decl[args.indexOf(x)].plain)); const r = args.find((x) => x instanceof R);
         if (e) v = new E(e.sym.onehot ? e.sym.map(() => k) : e.sym.mul(0).add(k), k, k); else if (r) v = new E(r.digits[0].map(() => k), k, k);
         else throw new FheError(`result ${i} is the constant ${k} and there is no encrypted input`); }
@@ -345,7 +357,7 @@ function compileJS(fn, { inputs = {}, maxDepth = 12, maxLength, wrap = false, sc
       // an input returned as is still needs one node (the key holder decrypts the server's result)
       if (['input', 'plain', 'ohinput'].includes(v.sym.op)) return v.sym.onehot ? v.sym.map((u) => u) : v.sym.add(0); return v.sym; });
     return Array.isArray(r) ? syms2 : syms2[0];
-  }, { arity: nl, plainInputs: leafPlain, onehot: leafOH, maxDepth });
+  }, { arity: nl, plainInputs: leafPlain, onehot: leafOH, maxDepth, t: T });
   void plainInputs; void onehot;
   prog.inputNames = params;
   // user columns -> leaf columns (digit inputs are split into digits on the client)
