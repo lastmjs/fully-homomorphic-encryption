@@ -226,7 +226,7 @@ n.lDecrypt(cli, n.lDeserialize(cli, n.lSerialize(y)), 3); // [2, 6, 12]
 
 **Example: `examples/leveled_mlp.js`.** A 2-layer network (8 → 8 → 4, square activation) runs over 16384 encrypted inputs on a server that holds no secret, with L = 4. Results:
 - exact against plain JS;
-- 37 ms for the network, against 9–10 ms for the same loop in plain JS (about 4×, or 2.3 µs per inference);
+- against a **warmed** single-threaded JS loop (2.9–3.0 ms; the earlier 9–10 ms figure was a cold, unwarmed loop): 35–38 ms on one thread (**about 12×**), and 13.9–14.5 ms with the independent products on 4 pool threads (**about 4.6–4.9×**, 0.85 µs per inference). The weights are encoded once, at model load;
 - 512 KiB per encrypted input column and a 2.5 MiB evaluation key.
 
 The non-leveled API stays the faster path for shallow programs: about 7× native per op, with the client refreshing.

@@ -149,3 +149,19 @@ Cost: 30 ms per ciphertext at L = 3 and 67 ms at L = 6, against about 1 µs for 
   - **Fix:** v = round(Σ r_d/d) in f64 per coefficient, as in HPS exact conversion, subtracted as v·D before the forward NTT. It costs one scalar MAC per limb, and noise matches the separate path exactly (log2 |phase| 23.0 against 23.0).
 - **Threads** (`FHE_THREADS`, rayon, default 1): limbs in parallel in key switching, conversion, dot tensors and scalar combinations. Relin at L=5 takes 3.4 ms on 1 thread and 1.8 ms on 4. Whole programs gain little (24-bit compare: 12.9 µs per element on 1 thread, 10.9 on 4), because each op is only a few limbs and about 1 ms. Parallelism has to come **across** independent ops and blocks instead: async native calls, or batched entry points.
 - **Where a compare's time goes** (per 16384-element block, L=5): 15 dots 82 ms, 120 scalar combinations 59 ms (now fewer: a lone-1 table row is the indicator itself), input deserialization 47 ms, 11 products 42 ms.
+
+## Concurrency, and the first workload under 10× (2026-12-14)
+- **Async native ops.** Products, dots, plaintext dots, scalar combinations, tables, slot sums and deserialization each have a Promise variant that runs on the libuv pool.
+  - `LServer` evaluates each node as a generator that yields batches of heavy calls. `run` answers each batch synchronously; `runAsync` runs batches concurrently, and independent nodes overlap.
+  - rayon is used only when `FHE_THREADS` > 1. A 1-thread rayon pool would serialize all the concurrent callers.
+- **24-bit compare** (one-hot digits, per 16384 elements): 13.4 µs per element with `run`, 6.0 µs on 4 threads, 5.4 µs on 12. The sequential merge chain caps the speedup.
+- **8 → 8 → 4 MLP with square activation**, 16384 inferences, exact, against a **warmed** single-threaded JS loop (2.9–3.0 ms):
+
+| pool threads | encrypted | ratio to JS |
+|---|---|---|
+| 1 | 35–38 ms | 12× |
+| 4 | 13.9–14.5 ms | **4.6–4.9×** |
+| 8 | 13.2 ms | 4.5× |
+
+  An earlier note compared against an unwarmed loop (9–10 ms). That comparison flattered nothing, but it was wrong; this one replaces it.
+- **Honest framing.** Below 10× holds for arithmetic-dense, SIMD-packed integer work, and only when FHE gets 4 cores against JS's 1. On equal cores it is about 12×. Logic (comparisons) remains 10³–10⁴×.
