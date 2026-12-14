@@ -21,6 +21,39 @@ pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
 /// 8 consecutive blocks (counters ctr..ctr+8) computed lane-parallel (auto-vectorizes to AVX2 with
 /// target-cpu=native). Output is identical to calling `block` eight times.
 fn block8(key: &[u8; 32], ctr: u32, nonce: &[u8; 12], out: &mut [u32; 128]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))] { unsafe { block8_avx2(key, ctr, nonce, out) } }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))] { block8_generic(key, ctr, nonce, out) }
+}
+/// AVX2: the 16 state words of 8 blocks as 16 vectors (lane = block); rotations by 16 and 8 are byte shuffles.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+unsafe fn block8_avx2(key: &[u8; 32], ctr: u32, nonce: &[u8; 12], out: &mut [u32; 128]) {
+    use core::arch::x86_64::*;
+    let k: [u32; 8] = core::array::from_fn(|i| u32::from_le_bytes(key[4 * i..4 * i + 4].try_into().unwrap()));
+    let nn: [u32; 3] = core::array::from_fn(|i| u32::from_le_bytes(nonce[4 * i..4 * i + 4].try_into().unwrap()));
+    let c = [0x61707865u32, 0x3320646e, 0x79622d32, 0x6b206574];
+    let mut init = [_mm256_setzero_si256(); 16];
+    for i in 0..4 { init[i] = _mm256_set1_epi32(c[i] as i32) } for i in 0..8 { init[4 + i] = _mm256_set1_epi32(k[i] as i32) }
+    init[12] = _mm256_add_epi32(_mm256_set1_epi32(ctr as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    for i in 0..3 { init[13 + i] = _mm256_set1_epi32(nn[i] as i32) }
+    let r16 = _mm256_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    let r8 = _mm256_setr_epi8(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14, 3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+    let mut w = init;
+    macro_rules! qr { ($a:expr, $b:expr, $c:expr, $d:expr) => {
+        w[$a] = _mm256_add_epi32(w[$a], w[$b]); w[$d] = _mm256_shuffle_epi8(_mm256_xor_si256(w[$d], w[$a]), r16);
+        w[$c] = _mm256_add_epi32(w[$c], w[$d]); { let x = _mm256_xor_si256(w[$b], w[$c]); w[$b] = _mm256_or_si256(_mm256_slli_epi32(x, 12), _mm256_srli_epi32(x, 20)); }
+        w[$a] = _mm256_add_epi32(w[$a], w[$b]); w[$d] = _mm256_shuffle_epi8(_mm256_xor_si256(w[$d], w[$a]), r8);
+        w[$c] = _mm256_add_epi32(w[$c], w[$d]); { let x = _mm256_xor_si256(w[$b], w[$c]); w[$b] = _mm256_or_si256(_mm256_slli_epi32(x, 7), _mm256_srli_epi32(x, 25)); }
+    } }
+    for _ in 0..10 { qr!(0, 4, 8, 12); qr!(1, 5, 9, 13); qr!(2, 6, 10, 14); qr!(3, 7, 11, 15);
+                     qr!(0, 5, 10, 15); qr!(1, 6, 11, 12); qr!(2, 7, 8, 13); qr!(3, 4, 9, 14); }
+    // out[lane * 16 + i] = word i of block lane: transpose 16 vectors of 8 lanes
+    let mut t = [[0u32; 8]; 16];
+    for i in 0..16 { _mm256_storeu_si256(t[i].as_mut_ptr() as *mut __m256i, _mm256_add_epi32(w[i], init[i])) }
+    for lane in 0..8 { for i in 0..16 { out[lane * 16 + i] = t[i][lane] } }
+}
+#[allow(dead_code)]
+fn block8_generic(key: &[u8; 32], ctr: u32, nonce: &[u8; 12], out: &mut [u32; 128]) {
     let mut init = [[0u32; 8]; 16];
     let k: [u32; 8] = core::array::from_fn(|i| u32::from_le_bytes(key[4 * i..4 * i + 4].try_into().unwrap()));
     let nn: [u32; 3] = core::array::from_fn(|i| u32::from_le_bytes(nonce[4 * i..4 * i + 4].try_into().unwrap()));
@@ -50,10 +83,25 @@ impl Stream {
     #[inline(always)] pub fn below(&mut self, q: u32) -> u32 { let lim = u32::MAX - rem_small(u32::MAX, q); // no division for q > 2^30
         loop { let x = self.next(); if x < lim { return rem_small(x, q) } } }
 }
+impl Stream {
+    /// out[i] uniform in [0, q), the same values as calling `below(q)` out.len() times (same keystream, same
+    /// rejections), generated 8 blocks at a time.
+    pub fn fill_below(&mut self, q: u32, out: &mut [u32]) {
+        let lim = u32::MAX - rem_small(u32::MAX, q); let mut k = 0;
+        while k < out.len() {
+            if self.pos == 128 { assert!(self.ctr <= u32::MAX - 8, "stream exhausted"); block8(&self.key, self.ctr, &self.nonce, &mut self.buf); self.ctr += 8; self.pos = 0 }
+            let take = (128 - self.pos).min(out.len() - k); // words available; rejections may need more
+            let mut w = self.pos; let end = self.pos + take;
+            while w < end && k < out.len() { let x = self.buf[w]; w += 1; if x < lim { out[k] = rem_small(x, q); k += 1 } }
+            self.pos = w;
+        }
+    }
+}
 /// x mod q without division when q > 2^30 (else falls back to %). Bit-identical to x % q.
 #[inline(always)] pub fn rem_small(mut x: u32, q: u32) -> u32 {
     if q <= (1 << 30) { return x % q }
-    if x >= q { x -= q } if x >= q { x -= q } if x >= q { x -= q } x
+    // branch-free (x >= q is a coin flip for q near 2^31): min(x, x - q) subtracts exactly when x >= q
+    x = x.min(x.wrapping_sub(q)); x = x.min(x.wrapping_sub(q)); x.min(x.wrapping_sub(q))
 }
 #[cfg(test)]
 mod t {
@@ -67,6 +115,8 @@ mod t {
         // 8-lane path produces the same keystream as the scalar block function
         let mut b8 = [0u32; 128]; super::block8(&key, 1, &nonce, &mut b8); assert_eq!(b8[..16], want);
         for j in 0..8 { assert_eq!(b8[16 * j..16 * j + 16], super::block(&key, 1 + j as u32, &nonce)) }
+        { let q = 2147352577u32; let mut a = super::Stream::new(key, nonce); let mut b = super::Stream::new(key, nonce); let mut v = vec![0u32; 1000]; a.fill_below(q, &mut v[..333]); a.fill_below(q, &mut v[333..]);
+          for i in 0..1000 { assert_eq!(v[i], b.below(q)) } }
         let mut st = super::Stream::new(key, nonce); for c in 0..20u32 { let b = super::block(&key, c, &nonce); for i in 0..16 { assert_eq!(st.next(), b[i]) } }
         for x in [0u32, 5, (1 << 31) - 1, 1 << 31, u32::MAX, 3_000_000_000] { for q in [1_073_643_521u32, 2_147_352_577] { assert_eq!(super::rem_small(x, q), x % q) } }
     }

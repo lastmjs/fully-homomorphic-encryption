@@ -119,7 +119,7 @@ impl LCtx {
     /// Mask limbs expanded from a 32-byte seed (ChaCha20, nonce = limb index): fresh ciphertexts travel as seed + c0.
     fn expand_mask(&self, seed: &[u8; 32], lv: usize) -> Vec<Vec<u32>> {
         (0..lv).map(|j| { let mut nonce = [0u8; 12]; nonce[0] = j as u8; let mut st = crate::chacha::Stream::new(*seed, nonce); let q = self.qs[j];
-            (0..N).map(|_| st.below(q)).collect() }).collect() }
+            let mut v = vec![0u32; N]; st.fill_below(q, &mut v); v }).collect() }
     /// Fresh encryption serialized compactly (BGS1: the mask as its seed, half the bytes). Reads the context only.
     pub fn encrypt_seeded_bytes(&self, m: &[i64], rng: &mut Rng) -> Vec<u8> {
         let seed: [u8; 32] = core::array::from_fn(|_| rng.u32() as u8);
@@ -1147,5 +1147,15 @@ mod enc_prof {
         let q = c.qs[0]; let t = std::time::Instant::now(); for _ in 0..50 { for _ in 0..6 { let a: Vec<u32> = (0..N).map(|_| c.rng.below(q)).collect(); std::hint::black_box(a); } } let tr = t.elapsed().as_secs_f64() * 20.0;
         let v: Vec<i64> = (0..N as i64).collect(); let t = std::time::Instant::now(); for _ in 0..50 { for j in 0..6 { std::hint::black_box(c.ntt_of(&v, j)); } } let tn = t.elapsed().as_secs_f64() * 20.0;
         eprintln!("L6 encrypt {:.2} ms: encode {:.2}, uniform 6 limbs {:.2}, ntt_of 6 limbs {:.2}", te, tc, tr, tn);
+    }
+}
+#[cfg(test)]
+mod mask_prof {
+    use super::*;
+    #[test] #[ignore] fn mask_profile() {
+        let c = LCtx::new(4); let seed = [7u8; 32];
+        let t = std::time::Instant::now(); for _ in 0..200 { std::hint::black_box(c.expand_mask(&seed, 4)); } eprintln!("expand_mask L4 {:.3} ms", t.elapsed().as_secs_f64() * 5.0);
+        let mut st = crate::chacha::Stream::new(seed, [0u8; 12]); let mut v = vec![0u32; N];
+        let t = std::time::Instant::now(); for _ in 0..800 { st = crate::chacha::Stream::new(seed, [0u8; 12]); st.fill_below(2147352577, &mut v); std::hint::black_box(&v); } eprintln!("fill_below one limb {:.4} ms", t.elapsed().as_secs_f64() * 1000.0 / 800.0);
     }
 }
