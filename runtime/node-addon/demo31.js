@@ -24,6 +24,11 @@ const rows = [];
   const [, tp] = time(() => { for (let i = 0; i < n; i++) out[i] = a[i] * x[i] + b[i]; return out; }, 200);
   const [c, tc] = time(() => fhe.addPlain(fhe.mulPlain(X, a), b), 3); const d = fhe.decrypt(c); let ok = true; for (let i = 0; i < n; i++) if (d[i] !== mod(3 * x[i] + 7)) { ok = false; break; }
   rows.push(['affine a*x+b (plain a,b)', tc, tp, ok]); }
+{ const out = new Int32Array(n); const a = Int32Array.from({ length: n }, (_, i) => (i % 5) + 1), b = Int32Array.from({ length: n }, (_, i) => i % 9);
+  const A = fhe.encodePlain(a), B = fhe.encodePlain(b); // encoded once, reused (encoding not timed; the plain loop reuses a, b too)
+  const [, tp] = time(() => { for (let i = 0; i < n; i++) out[i] = a[i] * x[i] + b[i]; return out; }, 200);
+  const [c, tc] = time(() => fhe.addPlain(fhe.mulPlain(X, A), B), 5); const d = fhe.decrypt(c); let ok = true; for (let i = 0; i < n; i++) if (d[i] !== mod(a[i] * x[i] + b[i])) { ok = false; break; }
+  rows.push(['affine a*x+b (pre-encoded a,b)', tc, tp, ok]); }
 { const out = new Int32Array(n);
   const [, tp] = time(() => { for (let i = 0; i < n; i++) out[i] = 3 * x[i] + 7; return out; }, 200);
   const [c, tc] = time(() => fhe.addScalar(fhe.mulScalar(X, 3), 7), 5); const d = fhe.decrypt(c); let ok = true; for (let i = 0; i < n; i++) if (d[i] !== mod(3 * x[i] + 7)) { ok = false; break; }

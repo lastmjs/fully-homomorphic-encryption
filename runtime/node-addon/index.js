@@ -21,6 +21,8 @@ class EncryptedArray {
     return new EncryptedArray(h, undefined, false);
   }
 }
+/** A plaintext vector encoded once for reuse in mulPlain/addPlain (keyless; server-side). */
+class EncodedPlain { constructor(handle, length) { this.handle = handle; this.length = length; } }
 class EncryptedScalar { constructor(handle) { this.handle = handle; } toBytes() { return native.serialize(this.handle); } }
 
 const toInt32 = (v) => (v instanceof Int32Array ? v : Int32Array.from(v));
@@ -43,11 +45,12 @@ class Server {
   scale(a, k) { return new EncryptedArray(native.mulScalar(a.handle, k), a.length); }
   shift(a, k) { return new EncryptedArray(native.addScalar(a.handle, k), a.length); }
   affine(a, k, c) { return new EncryptedArray(native.affine(a.handle, k, c), a.length); }
-  mulPlain(a, p) { return new EncryptedArray(native.mulPlain(a.handle, toInt32(p)), a.length); }
-  addPlain(a, p) { return new EncryptedArray(native.addPlain(a.handle, toInt32(p)), a.length); }
+  encodePlain(p) { const v = toInt32(p); return new EncodedPlain(native.encodePlain(v), v.length); }
+  mulPlain(a, p) { return new EncryptedArray(native.mulPlain(a.handle, p instanceof EncodedPlain ? p.handle : toInt32(p)), a.length); }
+  addPlain(a, p) { return new EncryptedArray(native.addPlain(a.handle, p instanceof EncodedPlain ? p.handle : toInt32(p)), a.length); }
   mulAny(a, b) { return new EncryptedArray(native.mulAny(a.handle, b.handle), a.length); }
   sum(a) { return new EncryptedScalar(native.sum(a.handle)); }
   dot(a, b) { return new EncryptedScalar(native.dot(a.handle, b.handle)); }
 }
 
-module.exports = { Client, Server, EncryptedArray, EncryptedScalar };
+module.exports = { Client, Server, EncryptedArray, EncryptedScalar, EncodedPlain };

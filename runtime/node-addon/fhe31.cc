@@ -18,12 +18,15 @@ EVec* bgv_affine_scalar(const Ctx*, const EVec*, int64_t, int64_t);
 uint8_t* bgv_serialize(const EVec*, size_t*); void bgv_free_bytes(uint8_t*, size_t); EVec* bgv_deserialize(const Ctx*, const uint8_t*, size_t);
 uint8_t* bgv_serialize_seeded(const EVec*, size_t*); EVec* bgv_deserialize_seeded(const Ctx*, const uint8_t*, size_t);
 EVec* bgv_mul_any(const Ctx*, const EVec*, const EVec*);
+struct PVec; PVec* bgv_encode_plain(const Ctx*, const int32_t*, size_t); void bgv_free_plain(PVec*); size_t bgv_plain_bytes(const PVec*);
+EVec* bgv_mul_plain_enc(const Ctx*, const EVec*, const PVec*); EVec* bgv_add_plain_enc(const Ctx*, const EVec*, const PVec*);
 bool bgv_decrypt(const Ctx*, const EVec*, int32_t*); int64_t bgv_decrypt_total(const Ctx*, const EVec*, bool*);
 }
 // One context (key + RNG) per JS thread: worker_threads each get their own, so no RNG state is shared
 // across threads. (Ciphertexts can't cross workers anyway: externals are per-environment.)
 static thread_local Ctx* G = nullptr;
 static const napi_type_tag EVEC_TAG = {0x6267763331657663ULL, 0x8f1d2c3b4a596877ULL};
+static const napi_type_tag PVEC_TAG = {0x6267763331707663ULL, 0x1c2d3e4f5a6b7c8dULL};
 static napi_value err(napi_env env, const char* m) { napi_throw_error(env, nullptr, m); return nullptr; }
 // Tell V8 how much native memory each ciphertext holds, so GC runs before memory balloons.
 static void fin(node_api_basic_env env, void* d, void* hint) { int64_t adj; napi_adjust_external_memory(env, -static_cast<int64_t>(reinterpret_cast<size_t>(hint)), &adj); bgv_free(static_cast<EVec*>(d)); }
@@ -49,14 +52,29 @@ static napi_value Encrypt(napi_env env, napi_callback_info info) {
 static napi_value Add(napi_env env, napi_callback_info info) { napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "add(x, y)"); EVec *x = arg(env, a[0]), *y = arg(env, a[1]); if (!x || !y) return err(env, "add expects encrypted vectors"); return wrap(env, bgv_add(G, x, y)); }
 static napi_value Dot(napi_env env, napi_callback_info info) { napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "dot(x, y)"); EVec *x = arg(env, a[0]), *y = arg(env, a[1]); if (!x || !y) return err(env, "dot expects encrypted vectors"); return wrap(env, bgv_dot(G, x, y)); }
 static napi_value Mul(napi_env env, napi_callback_info info) { napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "mul(x, y)"); EVec *x = arg(env, a[0]), *y = arg(env, a[1]); if (!x || !y) return err(env, "mul expects encrypted vectors"); return wrap(env, bgv_mul(G, x, y)); }
-template <class F> static napi_value PlainOp(napi_env env, napi_callback_info info, F f) {
-    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "expects (encrypted, Int32Array)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "first argument must be encrypted");
+static void finPlain(node_api_basic_env env, void* d, void* hint) { int64_t adj; napi_adjust_external_memory(env, -static_cast<int64_t>(reinterpret_cast<size_t>(hint)), &adj); bgv_free_plain(static_cast<PVec*>(d)); }
+static PVec* parg(napi_env env, napi_value x) {
+    bool ok = false; if (napi_check_object_type_tag(env, x, &PVEC_TAG, &ok) != napi_ok || !ok) return nullptr;
+    void* d = nullptr; if (napi_get_value_external(env, x, &d) != napi_ok) return nullptr; return static_cast<PVec*>(d); }
+static napi_value EncodePlain(napi_env env, napi_callback_info info) {
+    if (!G) return err(env, "call init first"); napi_value a[1];
+    napi_typedarray_type t; size_t len; void* data; napi_value ab; size_t off;
+    if (args(env, info, a, 1) < 1 || napi_get_typedarray_info(env, a[0], &t, &len, &data, &ab, &off) != napi_ok || t != napi_int32_array) return err(env, "encodePlain expects an Int32Array");
+    PVec* p = bgv_encode_plain(G, static_cast<int32_t*>(data), len); if (!p) return err(env, "encode failed");
+    size_t bytes = bgv_plain_bytes(p); napi_value r;
+    if (napi_create_external(env, p, finPlain, reinterpret_cast<void*>(bytes), &r) != napi_ok) { bgv_free_plain(p); return err(env, "external"); }
+    int64_t adj; napi_adjust_external_memory(env, static_cast<int64_t>(bytes), &adj);
+    if (napi_type_tag_object(env, r, &PVEC_TAG) != napi_ok) return err(env, "tag"); return r;
+}
+template <class F, class G2> static napi_value PlainOp(napi_env env, napi_callback_info info, F f, G2 fenc) {
+    napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "expects (encrypted, Int32Array or encoded plaintext)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "first argument must be encrypted");
+    if (PVec* p = parg(env, a[1])) return wrap(env, fenc(x, p));
     napi_typedarray_type t; size_t len; void* data; napi_value ab; size_t off;
     if (napi_get_typedarray_info(env, a[1], &t, &len, &data, &ab, &off) != napi_ok || t != napi_int32_array) return err(env, "second argument must be an Int32Array");
     return wrap(env, f(x, static_cast<int32_t*>(data), len));
 }
-static napi_value MulPlain(napi_env env, napi_callback_info info) { return PlainOp(env, info, [](EVec* x, int32_t* p, size_t n) { return bgv_mul_plain(G, x, p, n); }); }
-static napi_value AddPlain(napi_env env, napi_callback_info info) { return PlainOp(env, info, [](EVec* x, int32_t* p, size_t n) { return bgv_add_plain(G, x, p, n); }); }
+static napi_value MulPlain(napi_env env, napi_callback_info info) { return PlainOp(env, info, [](EVec* x, int32_t* p, size_t n) { return bgv_mul_plain(G, x, p, n); }, [](EVec* x, PVec* p) { return bgv_mul_plain_enc(G, x, p); }); }
+static napi_value AddPlain(napi_env env, napi_callback_info info) { return PlainOp(env, info, [](EVec* x, int32_t* p, size_t n) { return bgv_add_plain(G, x, p, n); }, [](EVec* x, PVec* p) { return bgv_add_plain_enc(G, x, p); }); }
 template <class F> static napi_value ScalarOp(napi_env env, napi_callback_info info, F f) {
     napi_value a[2]; if (args(env, info, a, 2) < 2) return err(env, "expects (encrypted, number)"); EVec* x = arg(env, a[0]); if (!x) return err(env, "first argument must be encrypted");
     int64_t k; if (napi_get_value_int64(env, a[1], &k) != napi_ok) return err(env, "second argument must be a number"); return wrap(env, f(x, k));
@@ -105,7 +123,7 @@ static napi_value Module(napi_env env, napi_value exports) {
         {"dot", 0, Dot, 0, 0, 0, napi_default, 0}, {"sum", 0, Sum, 0, 0, 0, napi_default, 0}, {"decrypt", 0, Decrypt, 0, 0, 0, napi_default, 0},
         {"decryptTotal", 0, DecryptTotal, 0, 0, 0, napi_default, 0}, {"mul", 0, Mul, 0, 0, 0, napi_default, 0},
         {"mulPlain", 0, MulPlain, 0, 0, 0, napi_default, 0}, {"addPlain", 0, AddPlain, 0, 0, 0, napi_default, 0},
-        {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0}, {"mulAny", 0, MulAny, 0, 0, 0, napi_default, 0},
+        {"mulScalar", 0, MulScalar, 0, 0, 0, napi_default, 0}, {"addScalar", 0, AddScalar, 0, 0, 0, napi_default, 0}, {"affine", 0, Affine, 0, 0, 0, napi_default, 0}, {"mulAny", 0, MulAny, 0, 0, 0, napi_default, 0}, {"encodePlain", 0, EncodePlain, 0, 0, 0, napi_default, 0},
         {"serialize", 0, SerializeT<false>, 0, 0, 0, napi_default, 0}, {"deserialize", 0, DeserializeT<false>, 0, 0, 0, napi_default, 0},
         {"serializeSeeded", 0, SerializeT<true>, 0, 0, 0, napi_default, 0}, {"deserializeSeeded", 0, DeserializeT<true>, 0, 0, 0, napi_default, 0}};
     napi_define_properties(env, exports, sizeof(d) / sizeof(d[0]), d); return exports;

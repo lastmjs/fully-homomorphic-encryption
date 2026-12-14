@@ -64,6 +64,8 @@ pub struct Ctx {
 }
 
 /// An encrypted vector: `cts[k][part][limb][coeff]`, degree 1 (2 parts) or 2 (3 parts).
+/// An encoded plaintext vector: per block, per limb, NTT form (reusable operand for plain ops).
+pub struct PVec { pub len: usize, pub blocks: Vec<Vec<Vec<u32>>> }
 pub struct EVec { pub len: usize, pub cts: Vec<Vec<Vec<Vec<u32>>>>,
     /// For fresh ordinary encryptions only: the 32-byte ChaCha20 seed each block's mask c1 was expanded from.
     pub seeds: Option<Vec<[u8; 32]>> }
@@ -318,6 +320,25 @@ impl Ctx {
             ct.iter().map(|part| (0..ELL).map(|l| { let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &part[l], &pt[l]); let q = self.qs[l]; for z in o.iter_mut() { *z %= q } o }).collect()).collect()
         }).collect();
         EVec { len: x.len, cts, seeds: None }
+    }
+    /// Encode a plaintext vector once (NTT form per block and limb) for reuse across many plain ops.
+    pub fn encode_plain(&self, p: &[i64]) -> PVec {
+        let blocks: Vec<&[i64]> = if p.is_empty() { vec![&[][..]] } else { p.chunks(N).collect() };
+        PVec { len: p.len(), blocks: blocks.into_iter().map(|b| self.lift_ntt(&self.encode(b))).collect() }
+    }
+    /// x * p for an encoded plaintext of the same length (padding slots stay 0). Any degree.
+    pub fn mul_plain_enc(&self, x: &EVec, p: &PVec) -> Option<EVec> {
+        if p.len != x.len || p.blocks.len() != x.cts.len() { return None }
+        let cts = x.cts.iter().zip(&p.blocks).map(|(ct, pt)| ct.iter().map(|part| (0..ELL).map(|l| {
+            let mut o = vec![0u32; N]; self.plans[l].mul_accumulate(&mut o, &part[l], &pt[l]); o }).collect()).collect()).collect();
+        Some(EVec { len: x.len, cts, seeds: None })
+    }
+    /// x + p for an encoded plaintext of the same length. Any degree (adds to part 0).
+    pub fn add_plain_enc(&self, x: &EVec, p: &PVec) -> Option<EVec> {
+        if p.len != x.len || p.blocks.len() != x.cts.len() { return None }
+        let cts = x.cts.iter().zip(&p.blocks).map(|(ct, pt)| { let mut c = ct.clone();
+            for l in 0..ELL { let q = self.qs[l]; for (z, &v) in c[0][l].iter_mut().zip(&pt[l]) { let s = *z + v; *z = if s >= q { s - q } else { s } } } c }).collect();
+        Some(EVec { len: x.len, cts, seeds: None })
     }
     /// Multiply every slot by a constant c (the constant polynomial c: scale all coefficients). Any degree.
     pub fn mul_scalar(&self, x: &EVec, c: i64) -> EVec {
@@ -600,6 +621,15 @@ fn same_shape(x: &EVec, y: &EVec) -> bool { x.len == y.len && x.cts.len() == y.c
     if c.is_null() || x.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).mul_plain(&*x, &p)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_add_plain(c: *const Ctx, x: *const EVec, p: *const i32, len: usize) -> *mut EVec {
     if c.is_null() || x.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect(); guard(std::ptr::null_mut(), || boxed(Some((*c).add_plain(&*x, &p)))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_encode_plain(c: *const Ctx, p: *const i32, len: usize) -> *mut PVec {
+    if c.is_null() { return std::ptr::null_mut() } let p: Vec<i64> = sl(p, len).iter().map(|&v| v as i64).collect();
+    guard(std::ptr::null_mut(), || Box::into_raw(Box::new((*c).encode_plain(&p)))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_free_plain(p: *mut PVec) { if !p.is_null() { drop(Box::from_raw(p)) } }
+#[no_mangle] pub unsafe extern "C" fn bgv_plain_bytes(p: *const PVec) -> usize { if p.is_null() { 0 } else { (*p).blocks.len() * ELL * N * 4 } }
+#[no_mangle] pub unsafe extern "C" fn bgv_mul_plain_enc(c: *const Ctx, x: *const EVec, p: *const PVec) -> *mut EVec {
+    if c.is_null() || x.is_null() || p.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed((*c).mul_plain_enc(&*x, &*p))) }
+#[no_mangle] pub unsafe extern "C" fn bgv_add_plain_enc(c: *const Ctx, x: *const EVec, p: *const PVec) -> *mut EVec {
+    if c.is_null() || x.is_null() || p.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed((*c).add_plain_enc(&*x, &*p))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_mul_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).mul_scalar(&*x, k)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_add_scalar(c: *const Ctx, x: *const EVec, k: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).add_scalar(&*x, k)))) }
 #[no_mangle] pub unsafe extern "C" fn bgv_affine_scalar(c: *const Ctx, x: *const EVec, a: i64, b: i64) -> *mut EVec { if c.is_null() || x.is_null() { return std::ptr::null_mut() } guard(std::ptr::null_mut(), || boxed(Some((*c).affine_scalar(&*x, a, b)))) }
@@ -654,6 +684,15 @@ mod tests {
             assert!(bgv_deserialize(cp, std::ptr::null(), 0).is_null());
             let e0 = bgv_encrypt(&mut c, std::ptr::null(), 0); assert!(!e0.is_null()); assert!(bgv_decrypt(cp, e0, std::ptr::null_mut())); bgv_free(e0);
         }
+    }
+    #[test] fn encoded_plain() {
+        let mut c = Ctx::new(); let n = N + 77; let x: Vec<i64> = (0..n as i64).map(|i| i % 300 - 150).collect(); let p: Vec<i64> = (0..n as i64).map(|i| (i * 7) % 90 - 45).collect();
+        let ex = c.encrypt(&x); let pv = c.encode_plain(&p);
+        let m = c.mul_plain_enc(&ex, &pv).unwrap(); assert_eq!(c.decrypt(&m), x.iter().zip(&p).map(|(a, b)| Ctx::reduce_t(a * b)).collect::<Vec<_>>());
+        assert_eq!(c.decrypt(&m), c.decrypt(&c.mul_plain(&ex, &p)));
+        let a = c.add_plain_enc(&ex, &pv).unwrap(); assert_eq!(c.decrypt(&a), x.iter().zip(&p).map(|(a, b)| a + b).collect::<Vec<_>>());
+        assert_eq!(c.decrypt_total(&c.sum(&a)), Ctx::reduce_t(x.iter().zip(&p).map(|(a, b)| a + b).sum()));
+        assert!(c.mul_plain_enc(&ex, &c.encode_plain(&p[..10])).is_none());
     }
     #[test] fn shared_mask() {
         let mut c = Ctx::new(); let n = 2 * SK * N + 123;

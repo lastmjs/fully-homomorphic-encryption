@@ -35,7 +35,7 @@ Two Node.js N-API addons. They have the same API shape, except that `fhe31` retu
 | encrypted × encrypted (elementwise) | **5.3×** (was 8.8×) |
 | 3·x + 7 (fused) | **5.7×** (was 8.4×) |
 | 3·x + 7 (two scalar ops) | 7.8× |
-| a·x + b with plaintext arrays | 21× (plaintext re-encoded every call) |
+| a·x + b with plaintext arrays | 21× (re-encoded every call); **6.2× pre-encoded** (`encodePlain`) |
 
 All results are verified equal to plain JS (mod t). Tests: `cargo test --release --offline` in `bgv31/`.
 
